@@ -2848,13 +2848,14 @@ const char *renderer_stats(void) {
         stat_counters_gpu = stat_pace_over = 0;
         {
             extern uint64_t prof_vc_hits, prof_vc_bypass, prof_vc_copied, prof_vc_queries, prof_vc_scan_pages, prof_vc_scan_ns,
-                prof_gres_vtx, prof_vc_why[7];
+                prof_gres_vtx, prof_vc_why[8];
             n = strlen(stats_text);
-            snprintf(stats_text + n, sizeof stats_text - n,  " | vcache %llu hit %llu in place %.1f MB copied, %llu queries %.2f ms, %llu pages written, %.1f MB of vertices from the arena, turned away MB: big %.1f out %.1f pend %.1f slot %.1f budget %.1f alloc %.1f gpu %.1f",
+            snprintf(stats_text + n, sizeof stats_text - n,  " | vcache %llu hit %llu in place %.1f MB copied, %llu queries %.2f ms, %llu pages written, %.1f MB of vertices from the arena, turned away MB: big %.1f out %.1f pend %.1f slot %.1f budget %.1f alloc %.1f gpu %.1f hot %.1f",
                      (unsigned long long)prof_vc_hits, (unsigned long long)prof_vc_bypass, prof_vc_copied / 1048576.0,
                      (unsigned long long)prof_vc_queries, prof_vc_scan_ns / 1e6, (unsigned long long)prof_vc_scan_pages,
                      prof_gres_vtx / 1048576.0, prof_vc_why[0] / 1048576.0, prof_vc_why[1] / 1048576.0, prof_vc_why[2] / 1048576.0,
-                     prof_vc_why[3] / 1048576.0, prof_vc_why[4] / 1048576.0, prof_vc_why[5] / 1048576.0, prof_vc_why[6] / 1048576.0);
+                     prof_vc_why[3] / 1048576.0, prof_vc_why[4] / 1048576.0, prof_vc_why[5] / 1048576.0, prof_vc_why[6] / 1048576.0,
+                     prof_vc_why[7] / 1048576.0);
             prof_vc_hits = prof_vc_bypass = prof_vc_copied = prof_vc_queries = prof_vc_scan_pages = prof_vc_scan_ns = 0;
             prof_gres_vtx = 0;
             memset(prof_vc_why, 0, sizeof prof_vc_why);
@@ -9849,7 +9850,22 @@ static uint64_t vc_budget(void) {
 // (frame: the presented frame it was last drawn from. An entry drawn from in this frame or the last isn't evicted: with
 // more ranges in use than the budget holds, the least recently used went every frame and came back copied whole - on a
 // Dimensity 9500 in 0.3.1's copy mode, 5-8 GB a 2 s window, 2-3 fps. Those draws are copied per draw instead.)
-typedef struct { uint64_t lo, hi, used_seq, frame; uint32_t gen, epoch; VkBuffer buf; VmaAllocation mem; bool gpu; } VcEnt;
+typedef struct {
+    uint64_t lo, hi, used_seq, frame;
+    uint32_t gen, epoch;
+#ifdef __ANDROID__
+    uint32_t fault_frame, hot_until, hot_epoch;
+    uint8_t fault_streak;
+#endif
+    VkBuffer buf;
+    VmaAllocation mem;
+    bool gpu;
+} VcEnt;
+#ifdef __ANDROID__
+#define VC_HOT_BYPASS_MAX (4ull << 20)  // larger pools stay cached (hot pages inside still cool per page in android.c)
+#define VC_HOT_STREAK 3u                // distinct frames with direct write faults before entering cooldown
+#define VC_HOT_GAP 4u                   // max frame gap between faults in a streak (covers single/double/triple rings)
+#endif
 #define VC_KEEP_FRAMES 2
 static VcEnt vc_tab[VC_TAB];
 static uint32_t vc_pend[VC_TAB];  // entries the pending submission draws from (vc_flush brings them up to date)
@@ -9866,8 +9882,9 @@ static int vc_on = -1;
 uint64_t prof_vc_hits, prof_vc_bypass, prof_vc_copied, prof_vc_queries, prof_vc_scan_pages, prof_vc_scan_ns;
 uint64_t prof_gres_vtx;  // (vertices bound in the arena: gres_vertex, Android's copy mode)
 // (bytes the cache turned away, by why: 0 over 64 MB, 1 outside the heap / region, 2 pending list full, 3 no table slot,
-// 4 over budget with everything drawn in the last 2 frames, 5 buffer creation, 6 pages the GPU writes)
-uint64_t prof_vc_why[7];
+// 4 over budget with everything drawn in the last 2 frames, 5 buffer creation, 6 pages the GPU writes, 7 hot cooldown)
+uint64_t prof_vc_why[8];
+static bool vc_any_gpu(uint64_t addr, uint64_t size);
 
 static void vc_free_dead(bool all) {
     uint64_t done = vk_completed_seq();
@@ -9911,6 +9928,9 @@ static bool pt_init(void) {
 // *now: the generation to pass next time.
 int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
     if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return -1;
+#ifdef __ANDROID__
+    if (plat_wt_hot_cooldown()) plat_wt_set_frame((uint32_t)renderer_present_count() + 1u);
+#endif
     uint64_t lo = (addr - VC_BASE) & ~(VC_PAGE - 1), hi = (addr - VC_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     static uint64_t pages[4096];
     uint64_t pg = VC_PAGE;
@@ -10009,6 +10029,12 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     if (!in_heap && !in_alias) { prof_vc_why[1] += size; return false; }
     uint64_t lo = (addr - VC_BASE) & ~(VC_PAGE - 1), hi = (addr - VC_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     uint64_t pend = vk_pending_seq(), frame = renderer_present_count();
+#ifdef __ANDROID__
+    bool cpu_wt = cpu_fill || (alias_fill && in_alias);
+    uint32_t hot_cd = cpu_wt ? plat_wt_hot_cooldown() : 0;
+    uint32_t frame_id = (uint32_t)frame + 1u;
+    if (hot_cd) plat_wt_set_frame(frame_id);
+#endif
     uint64_t h = (lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full);
     uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VC_TAB - 1), free_slot = ~0u, old_slot = ~0u;
     VcEnt *e = NULL;
@@ -10019,6 +10045,18 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         if (c->buf && c->used_seq < pend && c->frame + VC_KEEP_FRAMES <= frame &&
             (old_slot == ~0u || c->used_seq < vc_tab[old_slot].used_seq)) old_slot = slot;
     }
+#ifdef __ANDROID__
+    uint32_t init_hot_epoch = 0;
+    if (!e && hot_cd && (hi - lo) <= VC_HOT_BYPASS_MAX && !vc_any_gpu(addr, size)) {
+        uint32_t he = plat_wt_hot_epoch();
+        if (he && plat_wt_range_cool_until(VC_BASE + lo, hi - lo, frame_id) > frame_id) {
+            plat_wt_note_hot_bypass();
+            prof_vc_why[7] += size;
+            return false;
+        }
+        init_hot_epoch = he;
+    }
+#endif
     if (!e) {  // a new range: its own device-local buffer (gen 0: copied whole at the submission)
         if (vc_npend == VC_TAB) { prof_vc_why[2] += size; return false; }
         if (vc_ndead) vc_free_dead(false);
@@ -10039,6 +10077,9 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->buf, &e->mem, NULL) != VK_SUCCESS) { memset(e, 0, sizeof *e); prof_vc_why[5] += size; return false; }
         e->lo = lo; e->hi = hi;
+#ifdef __ANDROID__
+        e->hot_epoch = init_hot_epoch;
+#endif
         vc_bytes += hi - lo;
     }
     if (e->epoch != vc_epoch) {  // (pages turned GPU-written since: is this range one of them?)
@@ -10063,6 +10104,23 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
 #endif
         { prof_vc_bypass++; prof_vc_why[6] += size; return false; }
     }
+#ifdef __ANDROID__
+    if (hot_cd && e->used_seq != pend && (hi - lo) <= VC_HOT_BYPASS_MAX) {
+        if (e->hot_until <= frame_id) {
+            uint32_t he = plat_wt_hot_epoch();
+            if (e->hot_epoch != he) {
+                e->hot_epoch = he;
+                uint32_t cu = plat_wt_range_cool_until(VC_BASE + lo, hi - lo, frame_id);
+                if (cu > frame_id) { e->hot_until = cu; e->gen = 0; }
+            }
+        }
+        if (e->hot_until > frame_id) {
+            plat_wt_note_hot_bypass();
+            prof_vc_why[7] += size;
+            return false;
+        }
+    }
+#endif
     if (e->used_seq != pend) {  // first use in this submission: brought up to date by vc_flush before it runs
         e->used_seq = pend;
         vc_pend[vc_npend++] = (uint32_t)(e - vc_tab);
@@ -10085,13 +10143,22 @@ static int vc_pend_cmp(const void *a, const void *b) {
 void vc_flush(void) {
     if (!vc_npend) return;
     qsort(vc_pend, (size_t)vc_npend, sizeof vc_pend[0], vc_pend_cmp);
+#ifdef __ANDROID__
+    uint32_t hot_cd = plat_wt_hot_cooldown();
+    uint32_t frame_id = (uint32_t)renderer_present_count() + 1u;
+    if (hot_cd) plat_wt_set_frame(frame_id);
+#endif
     uint32_t g = ++vc_gen;
     static uint64_t pages[4096];
     uint64_t t0 = SDL_GetTicksNS();
+    uint64_t gap = 64 * VC_PAGE;
+#ifdef __ANDROID__
+    if (hot_cd) gap = 0;  // avoid re-protecting bypassed hot ranges or unrelated CPU data in gaps
+#endif
     for (int i = 0; i < vc_npend;) {
         uint64_t lo = vc_tab[vc_pend[i]].lo, hi = vc_tab[vc_pend[i]].hi;
         int j = i + 1;
-        for (; j < vc_npend && vc_tab[vc_pend[j]].lo <= hi + 64 * VC_PAGE; j++)
+        for (; j < vc_npend && vc_tab[vc_pend[j]].lo <= hi + gap; j++)
             if (vc_tab[vc_pend[j]].hi > hi) hi = vc_tab[vc_pend[j]].hi;
         uint64_t pg = VC_PAGE;
         int n = plat_written_pages(VC_BASE + lo, hi - lo, pages, 4096, &pg);
@@ -10131,6 +10198,27 @@ void vc_flush(void) {
         }
         for (int k = 0; k < nc; k++) prof_vc_copied += cp[k].size;
         e->gen = g;
+#ifdef __ANDROID__
+        if (hot_cd && nc && !e->gpu && (!gmem_buf || e->lo < VC_HEAP_OFF) && (e->hi - e->lo) <= VC_HOT_BYPASS_MAX) {
+            int hs = plat_wt_check_range(VC_BASE + e->lo, e->hi - e->lo, frame_id);
+            uint32_t until = 0;
+            if ((hs & 1) && frame_id > e->fault_frame) {
+                e->fault_streak = (e->fault_frame && frame_id - e->fault_frame <= VC_HOT_GAP)
+                                      ? (uint8_t)(e->fault_streak < 255u ? e->fault_streak + 1u : 255u)
+                                      : 1u;
+                e->fault_frame = frame_id;
+                if (e->fault_streak >= VC_HOT_STREAK) until = frame_id + hot_cd;
+            }
+            if (!until && (hs & 2)) until = plat_wt_range_cool_until(VC_BASE + e->lo, e->hi - e->lo, frame_id);
+            if (until > frame_id) {
+                e->hot_until = until;
+                e->fault_streak = 0;
+                e->gen = 0;  // force full refresh if/when this entry re-enters the cache after cooldown
+                plat_wt_cooldown_range(VC_BASE + e->lo, e->hi - e->lo, until);
+                e->hot_epoch = plat_wt_hot_epoch();
+            }
+        }
+#endif
     }
     vc_npend = 0;
 }

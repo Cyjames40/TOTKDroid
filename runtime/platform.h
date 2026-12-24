@@ -117,6 +117,16 @@ void plat_adpf_stats(PlatAdpfStats *out);
 // pinned to the fastest cores (platform/android.c)
 void plat_thread_unpin(void);
 void plat_render_follow_clock(void);  // (Android: the render thread on the cores clocked higher now)
+// Page write tracking hot-write cooldown (platform/android.c, exec.c vertex cache):
+// LARECOMP_VC_HOT_COOLDOWN (default 90 frames, 0 off): streaming ranges that fault repeatedly over consecutive
+// frames stop being re-protected for a cooldown window and bypass the vertex cache straight to transient copies.
+uint32_t plat_wt_hot_cooldown(void);
+uint32_t plat_wt_hot_epoch(void);
+void plat_wt_set_frame(uint32_t frame);
+void plat_wt_note_hot_bypass(void);
+void plat_wt_cooldown_range(uint64_t addr, uint64_t size, uint32_t until_frame);
+int plat_wt_check_range(uint64_t addr, uint64_t size, uint32_t frame);
+uint32_t plat_wt_range_cool_until(uint64_t addr, uint64_t size, uint32_t frame);
 #endif
 #endif
 

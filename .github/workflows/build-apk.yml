@@ -52,6 +52,12 @@ jobs:
           bash android/deps/build_deps.sh
           bash android/deps/build_ffmpeg.sh
 
+      - name: Install stable debug signing key
+        run: |
+          mkdir -p "$HOME/.android"
+          cp android/totkrecompandroid/bench-debug.keystore "$HOME/.android/debug.keystore"
+          keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey
+
       - name: Build Bench Debug APK
         run: |
           chmod +x android/totkrecompandroid/gradlew
