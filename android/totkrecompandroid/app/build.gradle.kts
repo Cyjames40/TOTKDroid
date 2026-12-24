@@ -51,6 +51,25 @@ android {
         }
     }
 
+    // Two packages of the same app (mirrored from BOTWRecompAndroid): "standard" (com.totkrecompandroid) and "bench",
+    // under 3DMark's package name (com.futuremark.dmandroid.application) so Samsung GOS leaves GPU clocks alone without
+    // conflicting with com.antutu.ABenchMark. The bench flavor is a separate app with its own data folder
+    // (Android/data/com.futuremark.dmandroid.application/files).
+    flavorDimensions += "package"
+    productFlavors {
+        create("standard") {
+            dimension = "package"
+            applicationId = "com.totkrecompandroid"
+            manifestPlaceholders["appLabel"] = "TOTKDroid"
+        }
+        create("bench") {
+            dimension = "package"
+            applicationId = "com.futuremark.dmandroid.application"
+            versionNameSuffix = "-bench"
+            manifestPlaceholders["appLabel"] = "TOTKDroid (Bench)"
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -104,6 +123,28 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+// The launcher shortcuts (res/xml/shortcuts.xml) name their own package, and the launcher takes targetPackage as plain
+// text (a @string there stays "@2130837504"): written per build from src/main/shortcuts.xml with its package
+abstract class ShortcutsXml : DefaultTask() {
+    @get:InputFile abstract val template: RegularFileProperty
+    @get:Input abstract val appId: Property<String>
+    @get:OutputDirectory abstract val resDir: DirectoryProperty
+    @TaskAction fun write() {
+        val out = resDir.get().asFile.resolve("xml/shortcuts.xml")
+        out.parentFile.mkdirs()
+        out.writeText(template.get().asFile.readText().replace("@APPLICATION_ID@", appId.get()))
+    }
+}
+androidComponents {
+    onVariants { v ->
+        val t = tasks.register<ShortcutsXml>("write${v.name.replaceFirstChar { it.uppercase() }}Shortcuts") {
+            template.set(file("src/main/shortcuts.xml"))
+            appId.set(v.applicationId)
+        }
+        v.sources.res?.addGeneratedSourceDirectory(t, ShortcutsXml::resDir)
     }
 }
 

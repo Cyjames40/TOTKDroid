@@ -1,0 +1,63 @@
+name: Build Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-bench-debug:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK, NDK, and CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --channel=3 --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;30.0.16248370" \
+            "cmake;3.30.4"
+
+      - name: Cache prebuilt Android native dependencies
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            android/deps/out
+            android/deps/ffmpeg
+          key: android-deps-arm64-${{ hashFiles('android/deps/build_deps.sh', 'android/deps/build_ffmpeg.sh', 'android/deps/sdl-aaudio-resume.patch') }}
+
+      - name: Build Android native dependencies
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          export ANDROID_NDK="$ANDROID_HOME/ndk/30.0.16248370"
+          export ANDROID_NDK_LINUX="$ANDROID_HOME/ndk/30.0.16248370"
+          bash android/deps/build_deps.sh
+          bash android/deps/build_ffmpeg.sh
+
+      - name: Build Bench Debug APK
+        run: |
+          chmod +x android/totkrecompandroid/gradlew
+          cd android/totkrecompandroid && ./gradlew assembleBenchDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: totkdroid-bench-debug-apk
+          path: android/totkrecompandroid/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error

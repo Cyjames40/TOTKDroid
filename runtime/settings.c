@@ -63,6 +63,7 @@ Settings g_settings = {
     .inplace_reads = -1,
     .turnip_lrz = -1,
     .fps_mode = 1,  // (30: the game's own choice dropped the overworld to 20, where the GPU's clocks settled low)
+    .gpu_floor = 0,  // (vulkan/gpu_floor.c: off - the GPU clock dominates the watts)
     .res_mode = 1,  // (1x: the Switch's 900p scene, the HUD at the screen's resolution - Match display drew the scene at
                     // 2560x1440 on the POCO F7 Ultra: 22 fps)
 #else
@@ -252,6 +253,7 @@ void settings_reset_defaults(void) {
     g_settings.overlay_fps_color = d->overlay_fps_color;
     g_settings.overlay_items = d->overlay_items;
     g_settings.fps_mode = d->fps_mode;
+    g_settings.gpu_floor = d->gpu_floor;
     g_settings.fps60_hysteresis = d->fps60_hysteresis;
     g_settings.shader_int32 = d->shader_int32;
     g_settings.sync_lag = d->sync_lag;
@@ -319,6 +321,7 @@ void settings_load(void) {
         else if (!strcmp(key, "touch_controls")) g_settings.touch_controls = atoi(val) != 0;
         else if (!strcmp(key, "fps60_hysteresis")) g_settings.fps60_hysteresis = atoi(val) != 0;
         else if (!strcmp(key, "frame_rate")) g_settings.fps_mode = !strcmp(val, "30") ? 1 : !strcmp(val, "60") ? 2 : !strcmp(val, "20") ? 3 : (!strcmp(val, "40") || !strcmp(val, "45")) ? 4 : !strcmp(val, "unlocked") ? 5 : 0;
+        else if (!strcmp(key, "gpu_floor")) g_settings.gpu_floor = atoi(val) < 0 ? 0 : atoi(val) > 2 ? 2 : atoi(val);
         else if (!strcmp(key, "shader_int32")) g_settings.shader_int32 = atoi(val) != 0;
         else if (!strcmp(key, "sync_lag")) g_settings.sync_lag = atoi(val) != 0;
         else if (!strcmp(key, "pipe_prewarm")) g_settings.pipe_prewarm = atoi(val) != 0;
@@ -460,6 +463,7 @@ void settings_save(void) {
     fprintf(f, "touch_controls = %d\n", g_settings.touch_controls);
     fprintf(f, "fps60_hysteresis = %d\n", g_settings.fps60_hysteresis);
     fprintf(f, "frame_rate = %s\n", g_settings.fps_mode == 1 ? "30" : g_settings.fps_mode == 2 ? "60" : g_settings.fps_mode == 3 ? "20" : g_settings.fps_mode == 4 ? "45" : g_settings.fps_mode == 5 ? "unlocked" : "auto");
+    fprintf(f, "gpu_floor = %d\n", g_settings.gpu_floor);
     fprintf(f, "shader_int32 = %d\nsync_lag = %d\nfiles_in_place = %d\nnative_code = %d\n", g_settings.shader_int32,
             g_settings.sync_lag, g_settings.files_in_place, g_settings.native_code);
     fprintf(f, "pipe_prewarm = %d\nshader_wait = %d\n", g_settings.pipe_prewarm ? 1 : 0, g_settings.shader_wait ? 1 : 0);

@@ -1832,9 +1832,8 @@ static void present_game_half(void) {
     fnprof_frame(renderer_present_count());
     extern void reboot_test_frame(uint64_t frame);  // runtime/main.c (LARECOMP_REBOOT_AT)
     reboot_test_frame(renderer_present_count());
-    extern void vk_gpu_floor_frame(uint64_t frame), vk_gpu_floor_clock_log(void);  // (gpu_floor.c)
+    extern void vk_gpu_floor_frame(uint64_t frame);  // (gpu_floor.c: the GPU clock floor's policy)
     vk_gpu_floor_frame(renderer_present_count());
-    vk_gpu_floor_clock_log();
 }
 
 void vk_present_now(NvnTexture *t);
