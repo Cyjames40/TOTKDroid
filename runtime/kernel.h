@@ -49,9 +49,14 @@ struct KThread {
     volatile uint64_t svc_since, svc_args[4], svc_lr;
 #ifdef __ANDROID__
     void *dcache;          // dispatch.c: this thread's guest -> host function cache (TLS is slow in a dlopened library)
-    bool core0_held;       // kernel.c: this thread has core 0 (it runs; the others of core 0 wait)
+    bool core0_held;       // kernel.c: this thread has its core's turn (core lock_core: the others of that core wait)
     bool core0_evicted;    // atomic request to reconcile core ownership at the next guest safe point
-    KThread *core0_next;   // core-0 runnable queue (c0_m)
+    int lock_core;         // (core0_held) whose turn it holds: 0, or 1-3 with LARECOMP_CORE_LOCKS
+    KThread *core0_next;   // a core's runnable queue (c0_m)
+    int hle_depth;         // kernel.c kernel_hle_enter: host functions the game has called and not returned from
+    bool turn_owed;        // ... and a wait ended inside one: its core's turn is taken back on the way out
+    int turn_inh;          // kernel.c turn_inherit: a priority taken from a thread waiting for this one's mutex (0: none)
+    bool turn_yield;       // kernel.c: a thread of higher priority waits for this one's core (c0_m; read atomically)
     int32_t tid;           // the host thread's id (kernel_hot_tids: the performance hint session)
     uint64_t cpu_ticks;    // its user + system time when kernel_hot_tids last looked
 #endif

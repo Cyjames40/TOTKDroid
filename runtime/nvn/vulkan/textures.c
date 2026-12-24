@@ -3,6 +3,7 @@
 #include <SDL3/SDL_timer.h>
 #include <errno.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include "vk_fpenv.h"
@@ -277,6 +278,7 @@ static bool format_supports(VkFormat f, VkFormatFeatureFlags want) {
 #include "../bc1_astc.h"
 #include "../bc3_astc.h"
 #include "../bc_eac.h"
+#include "bc_parallel.h"
 
 // BC1 (most of BOTW's textures: ~150 MB of them around a village, ~1.1 GB as RGBA8 - the Mali phones' "low memory"
 // kills and 1-5 fps after a few minutes, #143 #155 #162) into ASTC 4x4 instead where the GPU samples it (every Mali):
@@ -364,87 +366,17 @@ static void bc_transcode(VkFormat bc, const uint8_t *blocks, uint8_t *out, uint6
     }
 }
 
-// wb x hb blocks (bsize bytes each, rows of blocks) -> texels, rows of wb * 4 texels of bpp bytes
-static void bc_decode_rows(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t hb, uint32_t bsize, uint8_t *out, uint32_t bpp);
-// ---- BC decode in four parts at once (GPUs without BC: Mali, and the tests' LARECOMP_NO_BC): rows of blocks split
-// between three helper threads and the caller (the render thread), each writing its own rows of the output. The decode
-// ran on the render thread alone - on the Great Sky Island in the Mali simulation ~490 ms of its every 2 s went to the
-// texture uploads, most of it this (2026-11-21). Under BC_PAR_MIN blocks: in one piece. LARECOMP_BC_THREADS=0: one
-// piece always, the default on Mali with little cores (cpu_capacity < 300): on the Pixel 9 Pro (Tensor G4) the helpers run on the little A520 cores (cap 188, 71% of
-// their samples) while the render thread is on the X4, so each split level waited for a slow straggler woken from
-// idle - camera pans had 4 frames > 50 ms a run with the helpers, 0 without (route replay, 3 + 3 runs, 2026-11-28;
-// GPU unchanged). A 300 cutoff keeps helpers on Dimensity 9300/9400 Cortex-A720 cores (cap ~494-509). LARECOMP_BC_THREADS=1: the helpers on any GPU.
-#include <semaphore.h>
-enum { BC_PARTS = 4, BC_PAR_MIN = 1024 };
-static struct {
-    pthread_t th;
-    sem_t go;
-    VkFormat bc;
-    const uint8_t *blocks;
-    uint32_t wb, hb, bsize, bpp;
-    uint8_t *out;
-} bc_job[BC_PARTS - 1];
-static sem_t bc_done;
-static int bc_par = -1;
-static void *bc_worker(void *arg) {
-    int i = (int)(intptr_t)arg;
-    vk_fp_thread("vk-bcdec");
-    for (;;) {
-        sem_wait(&bc_job[i].go);
-        if (bc_job[i].bpp) bc_decode_rows(bc_job[i].bc, bc_job[i].blocks, bc_job[i].wb, bc_job[i].hb, bc_job[i].bsize, bc_job[i].out, bc_job[i].bpp);
-        else bc_transcode(bc_job[i].bc, bc_job[i].blocks, bc_job[i].out, (uint64_t)bc_job[i].wb * bc_job[i].hb);
-        sem_post(&bc_done);
-    }
-    return NULL;
-}
-// wb x hb blocks -> the decoded output (bpp bytes a texel; 0: blocks transcoded, bc_transcode), split by rows
-static void bc_decode_par(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t hb, uint32_t bsize, uint8_t *out, uint32_t bpp) {
-    if (bc_par < 0) {
-        bool little_cores = false;
-#ifdef __ANDROID__
-        for (int c = 0; c < 64 && !little_cores; c++) {
-            char path[96];
-            long cap = 0;
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
-            FILE *f = fopen(path, "re");
-            if (f) { if (fscanf(f, "%ld", &cap) == 1 && cap > 0 && cap < 300) little_cores = true; fclose(f); }
-        }
-#endif
-        const char *e = getenv("LARECOMP_BC_THREADS");
-        bc_par = e ? atoi(e) != 0 : !(g_vk.props.vendorID == 0x13B5 && little_cores);
-        if (bc_par) {
-            sem_init(&bc_done, 0, 0);
-            for (int i = 0; i < BC_PARTS - 1 && bc_par; i++) {
-                sem_init(&bc_job[i].go, 0, 0);
-                if (pthread_create(&bc_job[i].th, NULL, bc_worker, (void *)(intptr_t)i)) bc_par = 0;
-                else pthread_setname_np(bc_job[i].th, "bc decode");
-            }
-        }
-    }
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;  // (the helpers serve one caller at a time; another: alone)
-    uint64_t row_out = bpp ? (uint64_t)wb * 4 * bpp * 4 : (uint64_t)wb * bc_out_block(bc);  // (one row of blocks, decoded)
-    if (!bc_par || (uint64_t)wb * hb < BC_PAR_MIN || hb < BC_PARTS || pthread_mutex_trylock(&mu)) {
-        if (bpp) bc_decode_rows(bc, blocks, wb, hb, bsize, out, bpp);
-        else bc_transcode(bc, blocks, out, (uint64_t)wb * hb);
+// wb x hb blocks (bsize bytes each, rows [y0, y1)) -> texels, rows of wb * 4 texels of bpp bytes
+static void bc_decode_rows(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t y0, uint32_t y1, uint32_t bsize,
+                           uint8_t *out, uint32_t bpp) {
+    uint64_t pitch64 = (uint64_t)wb * 4 * bpp;
+    if (pitch64 > INT_MAX) {
+        static int logged;
+        if (logged++ < 4) LOG("[vk] bc_decode_rows: pitch overflow (wb=%u bpp=%u)\n", wb, bpp);
         return;
     }
-    uint32_t part = hb / BC_PARTS;
-    for (int i = 0; i < BC_PARTS - 1; i++) {
-        uint32_t y0 = part * (uint32_t)(i + 1), n = i == BC_PARTS - 2 ? hb - y0 : part;
-        bc_job[i].bc = bc, bc_job[i].wb = wb, bc_job[i].hb = n, bc_job[i].bsize = bsize, bc_job[i].bpp = bpp;
-        bc_job[i].blocks = blocks + (uint64_t)y0 * wb * bsize;
-        bc_job[i].out = out + (uint64_t)y0 * row_out;
-        sem_post(&bc_job[i].go);
-    }
-    if (bpp) bc_decode_rows(bc, blocks, wb, part, bsize, out, bpp);
-    else bc_transcode(bc, blocks, out, (uint64_t)wb * part);
-    for (int i = 0; i < BC_PARTS - 1; i++) sem_wait(&bc_done);
-    pthread_mutex_unlock(&mu);
-}
-
-static void bc_decode_rows(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t hb, uint32_t bsize, uint8_t *out, uint32_t bpp) {
-    int pitch = (int)(wb * 4 * bpp);
-    for (uint32_t y = 0; y < hb; y++)
+    int pitch = (int)pitch64;
+    for (uint32_t y = y0; y < y1; y++)
         for (uint32_t x = 0; x < wb; x++) {
             const uint8_t *b = blocks + ((uint64_t)y * wb + x) * bsize;
             uint8_t *o = out + (uint64_t)y * 4 * (uint64_t)pitch + (uint64_t)x * 4 * bpp;
@@ -474,6 +406,109 @@ static void bc_decode_rows(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint
             default: bcdec_bc7(b, o, pitch); break;
             }
         }
+}
+
+// ---- Dynamic work-stealing + fast-core-pinned parallel BC decode/transcode pool (from BOTWRecomp bc_parallel.h).
+static VkBcPool g_bc_pool;
+
+static bool bc_off(void) {
+    static int off = -1;
+    if (off < 0) {
+        // PanVK (faux123 v1.1.8 / v1.1.9, Mali-G68 on kbase r32p1) lists BC, but draws into its BC textures hang
+        // the GPU: decoded on the CPU there (LARECOMP_NO_BC=0: the driver's BC).
+        extern bool vk_driver_is_panvk(void);
+        const char *e = getenv("LARECOMP_NO_BC");
+        off = e ? atoi(e) != 0 || !*e : g_vk.phys && vk_driver_is_panvk();
+        if (off && !e) LOG("[vk] PanVK: BC textures decoded on the CPU (its BC hangs the GPU when drawn into)\n");
+    }
+    return off;
+}
+
+static bool bc_cpu_device(void) {
+    if (!g_vk.phys) return true;
+    VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    return !format_supports(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, need) ||
+           !format_supports(VK_FORMAT_BC7_UNORM_BLOCK, need) || bc_off();
+}
+
+static int bc_parallel_threads_cfg(void) {
+    static _Atomic int cached = -1;
+    int n = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (n > 0) return n;
+    const char *no_e = getenv("LARECOMP_NO_BC_PARALLEL");
+    bool no_env = no_e && atoi(no_e) != 0;
+    bool cpu_bc = !no_env && bc_cpu_device();
+    const char *e = no_env ? NULL : getenv("LARECOMP_BC_THREADS");
+    bool from_env = false;
+    int env_n = e ? vk_bc_parallel_threads(e, false, false, 1, &from_env) : 1;
+    bool mali_little = false;
+    if (cpu_bc && !from_env && g_vk.props.vendorID == 0x13B5) {
+        for (int c = 0; c < 64 && !mali_little; c++) {
+            char path[96];
+            long cap = 0;
+            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
+            FILE *f = fopen(path, "re");
+            if (f) { if (fscanf(f, "%ld", &cap) == 1 && cap > 0 && cap < 300) mali_little = true; fclose(f); }
+        }
+    }
+    int def_threads = (cpu_bc && !from_env && !mali_little) ? vk_bc_detect_default_threads() : 1;
+    n = from_env ? env_n : vk_bc_parallel_threads(e, no_env, cpu_bc, def_threads, &from_env);
+    if (atomic_exchange_explicit(&cached, n, memory_order_relaxed) < 0 && (cpu_bc || n > 1 || no_env)) {
+        const char *why = no_env ? "LARECOMP_NO_BC_PARALLEL"
+            : from_env ? "LARECOMP_BC_THREADS"
+            : mali_little ? "Mali little-core default" : "driver default";
+        LOG("[vk] parallel BC CPU decode: %d thread%s (%s)\n", n, n == 1 ? "" : "s", why);
+    }
+    return n;
+}
+
+typedef struct {
+    VkFormat bc;
+    const uint8_t *blocks;
+    uint32_t wb;
+    uint32_t bsize;
+    uint8_t *out;
+    uint32_t bpp;
+} BcDecodeTask;
+
+static void bc_decode_task(void *ctx, uint32_t start, uint32_t count) {
+    const BcDecodeTask *t = (const BcDecodeTask *)ctx;
+    bc_decode_rows(t->bc, t->blocks, t->wb, start, start + count, t->bsize, t->out, t->bpp);
+}
+
+typedef struct {
+    VkFormat bc;
+    const uint8_t *blocks;
+    uint8_t *out;
+    uint32_t bsize;
+    uint32_t obsize;
+} BcTranscodeTask;
+
+static void bc_transcode_task(void *ctx, uint32_t start, uint32_t count) {
+    const BcTranscodeTask *t = (const BcTranscodeTask *)ctx;
+    bc_transcode(t->bc, t->blocks + (uint64_t)start * t->bsize, t->out + (uint64_t)start * t->obsize, count);
+}
+
+// wb x hb blocks -> the decoded output (bpp bytes a texel; 0: blocks transcoded, bc_transcode), dynamic chunk stealing
+static void bc_decode_par(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t hb, uint32_t bsize, uint8_t *out, uint32_t bpp) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;  // (pool serves one caller at a time; concurrent caller runs inline)
+    int threads = bc_parallel_threads_cfg();
+    bool is_transcode = bpp == 0;
+    uint64_t nblocks = (uint64_t)wb * hb;
+    bool split = vk_bc_parallel_should_split(bc, wb, hb, is_transcode, threads) && (!is_transcode || nblocks <= UINT32_MAX);
+    if (!split || pthread_mutex_trylock(&mu)) {
+        if (bpp) bc_decode_rows(bc, blocks, wb, 0, hb, bsize, out, bpp);
+        else bc_transcode(bc, blocks, out, nblocks);
+        return;
+    }
+    if (bpp) {
+        BcDecodeTask task = {bc, blocks, wb, bsize, out, bpp};
+        vk_bc_pool_run(&g_bc_pool, bc_decode_task, &task, hb, 2, threads);
+    } else {
+        BcTranscodeTask task = {bc, blocks, out, bsize, bc_out_block(bc)};
+        vk_bc_pool_run(&g_bc_pool, bc_transcode_task, &task, (uint32_t)nblocks, 256, threads);
+    }
+    pthread_mutex_unlock(&mu);
 }
 #endif
 
@@ -755,17 +790,9 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     b->astc_bw = b->astc_bh = 0;
 #ifdef __ANDROID__
     b->bc_vf = VK_FORMAT_UNDEFINED;
-    static int no_bc = -1, no_astc;  // LARECOMP_NO_BC=1 / LARECOMP_NO_ASTC=1 (tests): as a GPU without BC / ASTC -
-    if (no_bc < 0) {                 // the CPU decode on an Adreno
-        // PanVK (faux123 v1.1.8 / v1.1.9, Mali-G68 on kbase r32p1, 2026-12-11) lists BC, but the game's draws into its
-        // BC textures (nvn 0x49, 64x64 passes at the boot logo) hang the GPU: decoded on the CPU there, as on Arm's own
-        // driver, which has no BC (LARECOMP_NO_BC=0: the driver's BC)
-        extern bool vk_driver_is_panvk(void);
-        const char *e = getenv("LARECOMP_NO_BC");
-        no_bc = e ? atoi(e) != 0 || !*e : vk_driver_is_panvk();
-        if (no_bc && !e) LOG("[vk] PanVK: BC textures decoded on the CPU (its BC hangs the GPU when drawn into)\n");
-        no_astc = getenv("LARECOMP_NO_ASTC") != NULL;
-    }
+    static int no_astc = -1;
+    if (no_astc < 0) no_astc = getenv("LARECOMP_NO_ASTC") != NULL;
+    bool no_bc = bc_off();
     if (!format_supports(vf, need) || (no_bc && is_bc(vf)) ||
         (no_astc && vf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && vf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK)) {
 #else

@@ -316,7 +316,8 @@ void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
         long kb = e ? atol(e) : 1024;
         wt_frun = kb < 4 ? 1 : (uint64_t)kb >> 2;  // (at least the next page: a store across a boundary, wt_fault)
     }
-    fprintf(stderr, "[android] page write tracking on %#llx-%#llx\n", (unsigned long long)lo, (unsigned long long)hi);
+    fprintf(stderr, "[android] page write tracking on %#llx-%#llx (a fault reopens up to %llu KB each way)\n",
+            (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)wt_frun << 2);
 }
 
 // (signal handler) a write to a page made read-only here: true when handled
@@ -466,16 +467,19 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
                 len += snprintf(most + len, sizeof most - len, "%s%s %d", r ? ", " : "", top[best].name, top[best].n);
                 top[best].n = -top[best].n;
             }
-            fprintf(stderr, "[android] memory mappings: %d (the game's memory %d, the GPU driver's %d, other %d; most: %s)\n", n,
-                    in_window, gpu, n - in_window - gpu, most);
+            fprintf(stderr, "[android] memory mappings: %d (the game's memory %d, the GPU driver's %d, other %d; most: %s); "
+                    "write faults %llu, reopening %llu pages\n", n, in_window, gpu, n - in_window - gpu, most,
+                    (unsigned long long)wt_n_runs, (unsigned long long)wt_n_run_pages);
             {   // whose the mallocs are (#249: [anon:scudo:secondary] grew ~2000 every 5 minutes on a Mali)
                 extern int g_cmd_shadow_pages, g_cmd_host_chunks, vk_live_counts(char *out, int cap);
                 struct mallinfo mi = mallinfo();
-                char vk[256] = "";
+                char vk[768] = "";
                 vk_live_counts(vk, sizeof vk);
-                fprintf(stderr, "[android] malloc %zu MB in use (%zu MB mapped by large blocks); command shadow pages %d, host "
-                        "command chunks %d; %s\n", (size_t)mi.uordblks >> 20, (size_t)mi.hblkhd >> 20, g_cmd_shadow_pages,
-                        g_cmd_host_chunks, vk);
+                long long hb = (long long)mi.hblkhd;
+                char hbs[48] = "";
+                if (hb >= 0) snprintf(hbs, sizeof hbs, " (%lld MB mapped by large blocks)", hb >> 20);
+                fprintf(stderr, "[android] malloc %zu MB in use%s; command shadow pages %d, host command chunks %d; %s\n",
+                        (size_t)mi.uordblks >> 20, hbs, g_cmd_shadow_pages, g_cmd_host_chunks, vk);
             }
         }
     }

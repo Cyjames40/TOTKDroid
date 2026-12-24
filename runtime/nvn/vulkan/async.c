@@ -41,8 +41,8 @@ static int q_presents;            // PRESENT requests queued and not finished (t
 static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t q_more = PTHREAD_COND_INITIALIZER, q_less = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t p_lock = PTHREAD_MUTEX_INITIALIZER;  // producers: an id, its list's fences and its push together
-static pthread_t render_thread;
-static bool started;
+__attribute__((visibility("hidden"))) pthread_t g_vk_render_thread;  // (also read by device.c renderer_present_count, many times a draw)
+__attribute__((visibility("hidden"))) bool g_vk_render_started;
 static int on = -1;
 
 // The game's thread may run this many frames ahead of the render thread (the translation of one frame overlaps the
@@ -72,7 +72,7 @@ bool vk_async_on(void) {
     return on;
 }
 
-bool vk_async_is_render_thread(void) { return started && pthread_equal(pthread_self(), render_thread); }
+bool vk_async_is_render_thread(void) { return g_vk_render_started && pthread_equal(pthread_self(), g_vk_render_thread); }
 
 // Thread CPU time excludes GPU fences, swapchain acquisition and time descheduled by Android.
 static uint64_t render_cpu_ns(void) {
@@ -136,9 +136,9 @@ static void *render_main(void *arg) {
 
 static uint64_t push(int type, uint64_t a, void *p) {
     pthread_mutex_lock(&q_lock);
-    if (!started) {
-        started = true;
-        pthread_create(&render_thread, NULL, render_main, NULL);
+    if (!g_vk_render_started) {
+        g_vk_render_started = true;
+        pthread_create(&g_vk_render_thread, NULL, render_main, NULL);
     }
     if (q_tail - q_head >= QN || (type == REQ_PRESENT && q_presents >= ahead)) {
         pthread_mutex_unlock(&q_lock);
@@ -178,7 +178,7 @@ static void push_texregs(void) {
 // does), only when there is something to wait for: a core-0 thread whose sleep ended waited behind the render thread's
 // whole backlog (from BOTWRecomp 1a6b7f5, #497: a 100 ms sleep 10 s long).
 void vk_async_wait_id(uint64_t id) {
-    if (!id || !started || vk_async_is_render_thread()) return;
+    if (!id || !g_vk_render_started || vk_async_is_render_thread()) return;
     pthread_mutex_lock(&q_lock);
     bool waits = q_done < id;
     if (!waits) {
@@ -208,7 +208,7 @@ void vk_async_wd_info(uint64_t *queued, uint64_t *done, int *presents) {
 
 // Until every request queued so far has run (the render thread is idle after it).
 void vk_async_drain(void) {
-    if (!started || vk_async_is_render_thread()) return;
+    if (!g_vk_render_started || vk_async_is_render_thread()) return;
     pthread_mutex_lock(&p_lock);
     push_texregs();
     pthread_mutex_unlock(&p_lock);
@@ -217,24 +217,27 @@ void vk_async_drain(void) {
     bool waits = q_done < id;
     pthread_mutex_unlock(&q_lock);
     extern void vk_tl(const char *what, uint64_t a, uint64_t b);  // (LARECOMP_FRAME_TIMELINE: who waits, from where)
+    extern void vk_rp_drain_at(void *ra);
     if (waits) {
         Dl_info di = {0};
         void *ra = __builtin_return_address(0);
         dladdr(ra, &di);  // (the caller as an offset in libmain.so, for llvm-symbolizer)
         vk_tl("host: drain wait (caller offset, guest thread)", (uint64_t)((uintptr_t)ra - (uintptr_t)di.dli_fbase),
               kernel_current_thread() ? kernel_current_thread()->id : 0);
+        WdMark wm = vk_wd_enter(WD_G_DRAIN, id);  // (freeze watchdog)
         kernel_blocking_begin();
+        pthread_mutex_lock(&q_lock);
+        while (q_done < id) pthread_cond_wait(&q_less, &q_lock);
+        pthread_mutex_unlock(&q_lock);
+        vk_wd_leave(wm);
+        // Keep core 0 released while draining the replay thread's packets too.
+        vk_rp_drain_at(ra);
+        kernel_blocking_end();
+        vk_tl("host: drain wait end", id, 0);
+        return;
     }
-    WdMark wm = vk_wd_enter(WD_G_DRAIN, id);  // (freeze watchdog)
-    pthread_mutex_lock(&q_lock);
-    while (q_done < id) pthread_cond_wait(&q_less, &q_lock);
-    pthread_mutex_unlock(&q_lock);
-    vk_wd_leave(wm);
-    if (waits) kernel_blocking_end();
-    // and the replay thread done with the draws' packets (replay.h): what runs next here may destroy what they bind
-    extern void vk_rp_drain_at(void *ra);
+    // Queue already idle: still ensure any published replay packets have landed (releases core 0 if it waits).
     vk_rp_drain_at(__builtin_return_address(0));
-    if (waits) vk_tl("host: drain wait end", id, 0);
 }
 
 // The fences a command list signals (CMD_FENCE_SYNC, in it or in the lists it calls) get the list's request: a wait
@@ -261,10 +264,9 @@ static void mark_fences(uint64_t p, uint64_t id, int depth) {
 // A copy of a submitted list, the lists it calls inlined: NVN reads the lists (in control memory) when they are
 // submitted, so a game may record over them right after (BOTW does), while the render thread runs them later.
 // The list's fences are noted on the way (one walk instead of a second one, mark_fences, on the game's submitting
-// thread: ~0.15 ms a frame of TOTK's).
-// (deep: a call deeper than 8 was copied as a record, its lists' fences not noted - the copy is walked for them, as
-// mark_fences does; from BOTWRecomp b6c0499)
-typedef struct { uint8_t *b; size_t n, cap; uint64_t *f; size_t nf, capf; bool deep, hist; } Snap;
+// thread: ~0.15 ms a frame of TOTK's; nfence -1: more than 64 fences, or a call deeper than 8 copied as a record,
+// walk the copy as mark_fences does; from BOTWRecomp b2384c5 / b6c0499).
+typedef struct { uint8_t *b; size_t n, cap; size_t fence[64]; int nfence; bool hist; } Snap;
 
 // LARECOMP_CMD_HIST=1 (G06, docs/TODO-GERAL-CLAUDE.md): the records copied per opcode - how many, their bytes, the
 // bytes past the fixed header (copied data) and the largest - logged every 3000 lists with the frames in between.
@@ -314,10 +316,11 @@ static void hist_report(uint64_t lists) {
 // far, and freed by munmap; a simpleperf of Lookout Landing had the submitting thread spend 2/3 of its time in those
 // copies (2026-11-28). A buffer starts at the last list's size. LARECOMP_AB=<n>:snappool, side 0: a buffer per list.
 #define SNAP_HDR 16  // (the buffer's capacity, before its data)
+#define SNAP_KEEP_MAX (8u << 20)
 static pthread_mutex_t snap_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *snap_pool[8];
 static int snap_npool;
-static size_t snap_hint = 0x10000;
+static size_t snap_hint = 0x10000;  // (snap_pool_lock)
 static size_t snap_cap(const uint8_t *b) { return *(const size_t *)(b - SNAP_HDR); }
 static bool snap_pool_on(void) { extern int vk_ab(const char *what); return vk_ab("snappool") != 0; }
 static uint8_t *snap_buf_grow(uint8_t *b, size_t want) {
@@ -326,9 +329,9 @@ static uint8_t *snap_buf_grow(uint8_t *b, size_t want) {
     *(size_t *)h = want;
     return h + SNAP_HDR;
 }
-static uint8_t *snap_buf_get(size_t want) {
+static uint8_t *snap_buf_get(size_t want, bool pool) {
     uint8_t *b = NULL;
-    if (snap_pool_on()) {
+    if (pool) {
         pthread_mutex_lock(&snap_pool_lock);
         for (int i = 0; i < snap_npool; i++)
             if (snap_cap(snap_pool[i]) >= want) { b = snap_pool[i]; snap_pool[i] = snap_pool[--snap_npool]; break; }
@@ -338,12 +341,31 @@ static uint8_t *snap_buf_get(size_t want) {
 }
 static void snap_buf_put(uint8_t *b) {  // (the render thread, a list run)
     if (!b) return;
-    if (snap_pool_on()) {
+    if (snap_pool_on() && snap_cap(b) <= SNAP_KEEP_MAX) {
         pthread_mutex_lock(&snap_pool_lock);
-        if (snap_npool < 8) { snap_pool[snap_npool++] = b; b = NULL; }
+        if (snap_npool < (int)(sizeof snap_pool / sizeof *snap_pool)) {
+            snap_pool[snap_npool++] = b;
+            b = NULL;
+        } else {  // (full: the smallest one goes instead, so a load's small lists don't keep the large ones out)
+            int least = 0;
+            for (int i = 1; i < snap_npool; i++)
+                if (snap_cap(snap_pool[i]) < snap_cap(snap_pool[least])) least = i;
+            if (snap_cap(b) > snap_cap(snap_pool[least])) {
+                uint8_t *old = snap_pool[least];
+                snap_pool[least] = b;
+                b = old;
+            }
+        }
         pthread_mutex_unlock(&snap_pool_lock);
     }
     if (b) free(b - SNAP_HDR);
+}
+
+static void mark_fence(const CmdRec *r, uint64_t id) {
+    NvnSync *s = HOST(NvnSync, r->x[1]);
+    if (!s) { s = calloc(1, sizeof *s); SET_HOST(r->x[1], s); }
+    s->signaled = 1;
+    s->lseq = id;
 }
 
 static void snap_add(Snap *s, uint64_t p, int depth) {
@@ -356,19 +378,14 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
             const uint64_t *h = (const uint64_t *)r->extra;
             for (uint64_t i = 0; i < r->x[0]; i++) snap_add(s, h[i], depth + 1);
         } else {
-            if (r->op == CMD_CALL) s->deep = true;
-            if (r->op == CMD_FENCE_SYNC && r->x[1]) {
-                if (s->nf == s->capf) {
-                    s->capf = s->capf ? s->capf * 2 : 16;
-                    s->f = realloc(s->f, s->capf * sizeof *s->f);
-                    if (!s->f) FATAL("vk: out of memory for a command list copy\n");
-                }
-                s->f[s->nf++] = r->x[1];
-            }
             if (s->n + r->size > s->cap) {
                 s->cap = (s->n + r->size) * 2 > 0x10000 ? (s->n + r->size) * 2 : 0x10000;
                 s->b = snap_buf_grow(s->b, s->cap);
             }
+            if (r->op == CMD_FENCE_SYNC && r->x[1] && s->nfence >= 0) {
+                if (s->nfence < (int)(sizeof s->fence / sizeof *s->fence)) s->fence[s->nfence++] = s->n;
+                else s->nfence = -1;
+            } else if (r->op == CMD_CALL) s->nfence = -1;
             memcpy(s->b + s->n, r, r->size);
             s->n += r->size;
             if (s->hist) hist_note(r->op, r->size);
@@ -376,33 +393,40 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
         p += r->size;
     }
 }
-static uint8_t *snap_list(uint64_t handle, Snap *fences) {
+static uint8_t *snap_list(uint64_t handle, Snap *s) {
     static int hist = -1;
     if (hist < 0) hist = getenv("LARECOMP_CMD_HIST") && atoi(getenv("LARECOMP_CMD_HIST")) != 0;
-    Snap s = {0};
-    s.hist = hist;
+    s->hist = hist;
     bool pool = snap_pool_on();
-    s.b = snap_buf_get(pool ? snap_hint : 0x10000);
-    s.cap = snap_cap(s.b);
-    snap_add(&s, handle, 0);
-    fences->f = s.f, fences->nf = s.nf, fences->deep = s.deep;
-    if (s.n + sizeof(CmdRec) > s.cap) s.b = snap_buf_grow(s.b, s.cap = s.n + sizeof(CmdRec));
-    if (pool) snap_hint = (s.n + sizeof(CmdRec)) + (s.n + sizeof(CmdRec)) / 4;  // (the next list: about this one's size)
-    memset(s.b + s.n, 0, sizeof(CmdRec));  // CMD_END
-    ((CmdRec *)(s.b + s.n))->size = sizeof(CmdRec);
-    return s.b;
+    pthread_mutex_lock(&snap_pool_lock);
+    size_t want = pool ? snap_hint : 0x10000;
+    pthread_mutex_unlock(&snap_pool_lock);
+    s->b = snap_buf_get(want, pool);
+    s->cap = snap_cap(s->b);
+    snap_add(s, handle, 0);
+    size_t need = s->n + sizeof(CmdRec);
+    if (need > s->cap) s->b = snap_buf_grow(s->b, s->cap = need);
+    if (pool) {  // (the next list: about this one's size)
+        pthread_mutex_lock(&snap_pool_lock);
+        snap_hint = need + need / 4;
+        pthread_mutex_unlock(&snap_pool_lock);
+    }
+    memset(s->b + s->n, 0, sizeof(CmdRec));  // CMD_END
+    ((CmdRec *)(s->b + s->n))->size = sizeof(CmdRec);
+    return s->b;
 }
 
 void vk_async_execute(uint64_t handle) {
-    Snap fences = {0};
     static int no_copy = -1;  // (LARECOMP_NO_LIST_COPY, read once: this runs for every list)
     if (no_copy < 0) no_copy = getenv("LARECOMP_NO_LIST_COPY") != NULL;
-    uint64_t snap_t0 = plat_now_ns();
-    uint8_t *copy = no_copy ? NULL : snap_list(handle, &fences);
-    {   // (the copies' time on this thread, per LARECOMP_AB side, logged every 300 lists)
-        extern int vk_ab(const char *what);
+    extern int vk_ab(const char *what);
+    int ab_side = vk_ab(NULL);
+    uint64_t snap_t0 = ab_side >= 0 ? plat_now_ns() : 0;
+    Snap s = {0};
+    uint8_t *copy = no_copy ? NULL : snap_list(handle, &s);
+    if (ab_side >= 0) {   // (the copies' time on this thread, per LARECOMP_AB side, logged every 300 lists)
         static uint64_t ns[3], nl[3], total;
-        int side = vk_ab(NULL) + 1;
+        int side = ab_side + 1;
         ns[side] += plat_now_ns() - snap_t0, nl[side]++;
         if (!(++total % 300)) {
             LOG("[vk] list copies: off %llu lists %.1f ms | ab0 %llu lists %.1f ms | ab1 %llu lists %.1f ms\n",
@@ -425,14 +449,9 @@ void vk_async_execute(uint64_t handle) {
     pthread_mutex_lock(&q_lock);
     uint64_t next = q_tail + 1;  // (the id the push gets: the list's fences carry it before the render thread sees them)
     pthread_mutex_unlock(&q_lock);
-    if (!copy || fences.deep) mark_fences(handle, next, 0);  // (deep: the copy holds a call as a record, walk it)
-    for (size_t i = 0; i < fences.nf; i++) {  // (as mark_fences)
-        NvnSync *sy = HOST(NvnSync, fences.f[i]);
-        if (!sy) { sy = calloc(1, sizeof *sy); SET_HOST(fences.f[i], sy); }
-        sy->signaled = 1;
-        sy->lseq = next;
-    }
-    free(fences.f);
+    if (copy && s.nfence >= 0)
+        for (int i = 0; i < s.nfence; i++) mark_fence((const CmdRec *)(copy + s.fence[i]), next);
+    else mark_fences(handle, next, 0);
     push(REQ_EXEC, handle, copy);  // (the render thread frees the copy once run)
     pthread_mutex_unlock(&p_lock);
 }

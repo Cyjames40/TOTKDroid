@@ -2,12 +2,14 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __ANDROID__
+#include <sys/resource.h>
 #include <sys/system_properties.h>
 #endif
 
@@ -18,6 +20,7 @@
 #include "s2nsr.h"
 #include "s2nfg.h"
 #include "dyn_vi.h"
+#include "warm_cache_fastpath.h"
 #include "replay.h"
 #include "timing_trace.h"
 #include "device_compat.h"
@@ -28,6 +31,10 @@ VkG g_vk;
 static SDL_Window *window;
 static atomic_bool ui_ready;
 static VkDebugUtilsMessengerEXT messenger;
+static pthread_mutex_t g_pcache_io_lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef __ANDROID__
+static size_t g_pcache_loaded_bytes;
+#endif
 
 // Diagnostic byte search helper used on request (e.g. LARECOMP_FIND_HEX).
 static const void *rt_memmem(const void *data, size_t size, const void *pattern, size_t length) {
@@ -1027,6 +1034,19 @@ static void create_device(void) {
         vids.pNext = f.pNext;
         f.pNext = &vids;
     }
+    // Enable Vulkan 1.3 pipelineCreationCacheControl on verified Mali r49+ and RADV drivers so warm cache hits
+    // resolve inline without skipping frames (LARECOMP_VK_CACHE_CTRL=1/0 overrides, LARECOMP_VK_NO_CACHE_CTRL=1: off).
+    const char *pcc_env = getenv("LARECOMP_VK_CACHE_CTRL");
+    bool no_pcc = env_on("LARECOMP_VK_NO_CACHE_CTRL");
+    bool no_pcache = getenv("LARECOMP_VK_NO_PIPELINE_CACHE") != NULL;
+    VkBool32 pcc_enable_v13 = VK_FALSE;
+    const char *pcc_why = NULL;
+    g_vk.pipe_cache_ctrl = vk_pipe_cache_ctrl_select(
+        g_vk.api, h13.pipelineCreationCacheControl, (uint32_t)driver.driverID, driver.driverInfo,
+        driver_props, pcc_env, no_pcc, no_pcache, &pcc_enable_v13, &pcc_why);
+    if (g_vk.api >= VK_API_VERSION_1_3)
+        f13.pipelineCreationCacheControl = pcc_enable_v13;
+    LOG("[vk-cap] pipeline cache control: %s (%s)\n", g_vk.pipe_cache_ctrl ? "on" : "off", pcc_why);
 #endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
@@ -1110,15 +1130,36 @@ static void create_device(void) {
 #endif
         pc.initialDataSize = 0;
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
+        sz = 0;
     }
+#ifdef __ANDROID__
+    g_pcache_loaded_bytes = sz;
+#endif
     free(data);
 }
 
 void vk_pipeline_cache_save(void) {
-    if (getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return;
+    if (!g_vk.dev || !g_vk.pcache || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return;
+    pthread_mutex_lock(&g_pcache_io_lock);
     size_t sz = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) {
+        pthread_mutex_unlock(&g_pcache_io_lock);
+        return;
+    }
+#ifdef __ANDROID__
+    if (sz > VK_BACKEND_PIPELINE_CACHE_MAX) {
+        static bool told;
+        if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit\n", sz); }
+        pthread_mutex_unlock(&g_pcache_io_lock);
+        return;
+    }
+#endif
     void *data = malloc(sz);
+    if (!data) {
+        LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", sz);
+        pthread_mutex_unlock(&g_pcache_io_lock);
+        return;
+    }
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
         mkdir("cache", 0755);
         FILE *f = fopen("cache/vk_pipelines.bin.tmp", "wb");
@@ -1129,6 +1170,7 @@ void vk_pipeline_cache_save(void) {
         }
     }
     free(data);
+    pthread_mutex_unlock(&g_pcache_io_lock);
 }
 
 // ================================================================== swapchain
@@ -1795,7 +1837,15 @@ bool vk_async_on(void);
 bool vk_async_is_render_thread(void);
 void vk_async_present(NvnTexture *t);
 void vk_async_drain(void);
-uint64_t renderer_present_count(void) { return vk_async_on() && !vk_async_is_render_thread() ? g_game_frames : total_frames; }
+// (asked many times a draw, mostly by the render thread: its test first, from async.c's variables - the calls to
+// vk_async_on and vk_async_is_render_thread were ~4% of the render thread, simpleperf 2026-10-31; a thread-local
+// costs a dynamic TLS resolve per read in this dlopened library)
+extern __attribute__((visibility("hidden"))) pthread_t g_vk_render_thread;
+extern __attribute__((visibility("hidden"))) bool g_vk_render_started;
+uint64_t renderer_present_count(void) {
+    if (g_vk_render_started && pthread_equal(pthread_self(), g_vk_render_thread)) return total_frames;
+    return vk_async_on() ? g_game_frames : total_frames;
+}
 #else
 uint64_t renderer_present_count(void) { return total_frames; }
 #endif
@@ -2853,6 +2903,77 @@ void vk_wait_ready(void) {
 }
 #endif
 
+#ifdef __ANDROID__
+// The pipeline cache to disk off the UI thread (from BOTWRecomp 5082a5e): vkGetPipelineCacheData and the file write
+// stalled touch/window events and held the driver's cache lock against pipeline creation.
+static pthread_mutex_t pcs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
+static bool pcs_req, pcs_up;
+static size_t pcs_saved;      // (the cache's size at the last read or save)
+static uint64_t pcs_saved_ms;
+static unsigned pcs_big_mb(void) {
+    const char *e = getenv("LARECOMP_PCACHE_BIG_MB");
+    return e && *e ? (unsigned)strtoul(e, NULL, 10) : 32u;
+}
+static uint64_t pcs_big_wait_ms(void) {
+    const char *e = getenv("LARECOMP_PCACHE_SAVE_BIG_S");
+    return (e && *e ? (uint64_t)strtoull(e, NULL, 10) : 150ull) * 1000ull;
+}
+static void pcs_save_if_grown(void) {
+    if (!g_vk.dev || !g_vk.pcache || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return;
+    uint64_t t0 = SDL_GetTicks();
+    size_t sz = 0;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
+    if (!pcs_saved) pcs_saved = g_pcache_loaded_bytes;
+    size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
+    if (grown <= 65536) return;
+    // (a large cache with little new in it: later, a rewrite is all of it)
+    if (pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < (1u << 20) && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
+    vk_pipeline_cache_save();
+    pcs_saved = sz;
+    pcs_saved_ms = SDL_GetTicks();
+    LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", sz >> 10, grown >> 10,
+        (unsigned long long)(pcs_saved_ms - t0), (int)pcs_up);
+}
+static void *pcache_saver(void *a) {
+    (void)a;
+    vk_fp_thread("vk-pcache");
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    for (;;) {
+        pthread_mutex_lock(&pcs_lock);
+        while (!pcs_req) pthread_cond_wait(&pcs_cond, &pcs_lock);
+        pcs_req = false;
+        pthread_mutex_unlock(&pcs_lock);
+        pcs_save_if_grown();
+    }
+    return NULL;
+}
+static void pcache_autosave_poll(void) {
+    static uint64_t last;
+    uint64_t now = SDL_GetTicks();
+    if (!g_vk.dev || !g_vk.pcache || now - last <= 30000 || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return;
+    last = now;
+    static int thread_ok = -1;
+    if (thread_ok < 0) {
+        const char *e = getenv("LARECOMP_PCACHE_SAVE_THREAD");
+        thread_ok = !(e && *e && atoi(e) == 0);
+        pthread_t t;
+        if (thread_ok && pthread_create(&t, NULL, pcache_saver, NULL) == 0) {
+            pthread_detach(t);
+            pcs_up = true;
+        }
+    }
+    if (pcs_up) {
+        pthread_mutex_lock(&pcs_lock);
+        pcs_req = true;
+        pthread_cond_signal(&pcs_cond);
+        pthread_mutex_unlock(&pcs_lock);
+    } else {
+        pcs_save_if_grown();
+    }
+}
+#endif
+
 int ui_run(void) {
     ui_window_init();
     atomic_store(&ui_ready, true);
@@ -2888,21 +3009,7 @@ int ui_run(void) {
         input_rumble_tick();
         menu_apply_window_requests(window);
 #ifdef __ANDROID__
-        {   // the pipeline cache to disk now and then while it grows: an app is killed rather than exited, so
-            // quick_exit_handler never saves it (every start compiled every shader again: missing objects at first)
-            static uint64_t last;
-            static size_t saved;
-            uint64_t now = SDL_GetTicks();
-            if (g_vk.dev && now - last > 30000 && !getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) {
-                last = now;
-                size_t sz = 0;
-                if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS && sz > saved + 65536) {
-                    vk_pipeline_cache_save();
-                    saved = sz;
-                    LOG("[vk] pipeline cache saved (%zu KB)\n", sz >> 10);
-                }
-            }
-        }
+        pcache_autosave_poll();
 #endif
     }
 }

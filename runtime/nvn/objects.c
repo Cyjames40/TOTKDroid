@@ -1389,18 +1389,22 @@ static void texreg_dead(NvnTexture *t) {
         g_texreg_dead = realloc(g_texreg_dead, g_texreg_capdead * sizeof *g_texreg_dead);
         if (!g_texreg_dead) FATAL("nvn: out of memory releasing textures\n");
     }
-    g_texreg_dead[g_texreg_ndead++] = t;
+    g_texreg_dead[g_texreg_ndead] = t;
+    __atomic_store_n(&g_texreg_ndead, g_texreg_ndead + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_texreg_lock);
 }
 void *nvn_texreg_take(void) {
+    if (!__atomic_load_n(&g_texreg, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_texreg_ndead, __ATOMIC_ACQUIRE)) return NULL;
     pthread_mutex_lock(&g_texreg_lock);
     TexRegBatch *b = g_texreg;
     if (!b && g_texreg_ndead) b = calloc(1, sizeof *b);
     if (b) {
         b->dead = g_texreg_dead, b->ndead = g_texreg_ndead;
-        g_texreg_dead = NULL, g_texreg_ndead = g_texreg_capdead = 0;
+        g_texreg_dead = NULL, g_texreg_capdead = 0;
+        __atomic_store_n(&g_texreg_ndead, 0, __ATOMIC_RELEASE);
     }
-    g_texreg = NULL, g_texreg_cap = 0;
+    __atomic_store_n(&g_texreg, NULL, __ATOMIC_RELEASE);
+    g_texreg_cap = 0;
     pthread_mutex_unlock(&g_texreg_lock);
     return b;
 }
@@ -1443,13 +1447,15 @@ static void texreg_retire_out(void) {
 }
 static void texreg_queue(NvnTexEntry *slot, const NvnTexEntry *v) {
     pthread_mutex_lock(&g_texreg_lock);
-    if (!g_texreg || g_texreg->n == g_texreg_cap) {
+    TexRegBatch *b = g_texreg;
+    if (!b || b->n == g_texreg_cap) {
         g_texreg_cap = g_texreg_cap ? g_texreg_cap * 2 : 64;
-        g_texreg = realloc(g_texreg, sizeof *g_texreg + g_texreg_cap * sizeof(TexRegOp));
-        if (!g_texreg) FATAL("nvn: out of memory queueing texture registrations\n");
-        if (g_texreg_cap == 64) g_texreg->n = 0;
+        b = realloc(b, sizeof *b + g_texreg_cap * sizeof(TexRegOp));
+        if (!b) FATAL("nvn: out of memory queueing texture registrations\n");
+        if (g_texreg_cap == 64) b->n = 0;
+        __atomic_store_n(&g_texreg, b, __ATOMIC_RELEASE);
     }
-    g_texreg->op[g_texreg->n++] = (TexRegOp){slot, *v};
+    b->op[b->n++] = (TexRegOp){slot, *v};
     pthread_mutex_unlock(&g_texreg_lock);
 }
 

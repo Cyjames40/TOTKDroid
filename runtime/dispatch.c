@@ -72,6 +72,22 @@ void hle_override(uint64_t addr, HostFn fn, const char *name) {
 
 static __thread uint64_t unimpl_pc;
 static int unimpl_counts[MAX_HLE];
+#ifdef __ANDROID__
+// Wrap HLE calls from lifted code so blocking waits inside host functions defer core turn re-acquisition until the
+// host function returns (no host lock held), and priority-yield safe points run on exit (from BOTWRecomp).
+bool kernel_hle_tracking(void);
+__attribute__((visibility("hidden"))) void kernel_hle_enter(Cpu *c);
+__attribute__((visibility("hidden"))) void kernel_hle_leave(Cpu *c);
+static void hle_counted(Cpu *c) {
+    int i = (int)((c->pc - HLE_BASE) / 16);
+    GuestFn f = hle_slots[i].fn;
+    if (!f) unimpl_pc = c->pc, f = hle_unimplemented;
+    kernel_hle_enter(c);
+    f(c);
+    kernel_hle_leave(c);
+}
+#endif
+
 static void hle_unimplemented(Cpu *c) {
     int i = (int)((unimpl_pc - HLE_BASE) / 16);
     if (unimpl_counts[i]++ < 3)
@@ -184,6 +200,9 @@ static GuestFn dispatch_slow(Cpu *c) {
         rt_unwind_point();  // (HLE calls aren't cached below, so every one passes here: a reboot's safe point)
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
+#ifdef __ANDROID__
+            if (kernel_hle_tracking()) return hle_counted;
+#endif
             if (hle_slots[i].fn) return hle_slots[i].fn;
             unimpl_pc = pc;
             return hle_unimplemented;

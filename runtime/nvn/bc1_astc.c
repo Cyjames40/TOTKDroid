@@ -14,9 +14,11 @@
 #include <string.h>
 
 typedef struct { uint64_t w[2]; } Bits;
-static void put(Bits *b, int pos, int n, uint32_t v) {  // bits [pos, pos + n), LSB first
-    for (int i = 0; i < n; i++, pos++)
-        if (v >> i & 1) b->w[pos >> 6] |= 1ull << (pos & 63);
+static inline void put(Bits *b, int pos, int n, uint32_t v) {  // bits [pos, pos + n), LSB first
+    uint64_t val = (uint64_t)v & ((1ull << n) - 1ull);
+    int wi = pos >> 6, bit = pos & 63;
+    b->w[wi] |= val << bit;
+    if (bit + n > 64) b->w[wi + 1] |= val >> (64 - bit);
 }
 
 // Five BC1 texels have 10 index bits. They form one ASTC trit group for RGB,

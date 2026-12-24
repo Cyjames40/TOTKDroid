@@ -76,20 +76,24 @@ void rp_wrap(uint32_t idx) {
 
 void vk_rp_drain_at(void *ra) {
     uint64_t w = rp_w;
+    bool is_owner = rp_owner == &rp_tls_mark;
     // the packets not seen yet: published now by the thread that wrote them; another thread waits for what is published
-    if (rp_owner == &rp_tls_mark) { if (atomic_load_explicit(&rp_wpub, memory_order_relaxed) != w) rp_commit(); }
+    if (is_owner) { if (atomic_load_explicit(&rp_wpub, memory_order_relaxed) != w) rp_commit(); }
     else w = atomic_load_explicit(&rp_wpub, memory_order_acquire);
     if (atomic_load_explicit(&rp_rpos, memory_order_acquire) == w) return;
     uint64_t t0 = plat_now_ns();
     st_backlog += w - atomic_load_explicit(&rp_rpos, memory_order_relaxed);
     // (up to w, not exactly w: a caller other than the producer may hold an older w while the ring moves on)
     WdMark wm = vk_wd_enter(WD_RP_DRAIN, w);  // (freeze watchdog)
+    extern void kernel_blocking_begin(void), kernel_blocking_end(void);
+    if (!is_owner) kernel_blocking_begin();  // (game thread waiting on replay: do not hold core 0)
     for (unsigned i = 0; (int64_t)(atomic_load_explicit(&rp_rpos, memory_order_acquire) - w) < 0; i++) {
         cpu_relax();
         // (no sched_yield: the scheduler then ran a game thread on the render thread's core for a whole slice - the
         // render thread was off its core ~40% of the time, 2026-11-15)
         if (i > 2000000) sched_yield();
     }
+    if (!is_owner) kernel_blocking_end();
     vk_wd_leave(wm);
     uint64_t ns = plat_now_ns() - t0;
     st_drains++, st_drain_ns += ns;

@@ -100,10 +100,14 @@ void native_svc_c(Cpu *c, uint32_t imm) { rt_svc(c, imm, c->x[30]); }
 // (hidden: called for every call into the runtime, and a call through the PLT costs ~1% of the game's threads;
 // the unwind flag is checked in place, rt_unwind_point's own test only matters while a reboot stops the threads)
 __attribute__((visibility("hidden"))) HostFn hle_slot_fn(uint64_t pc);  // dispatch.c
+__attribute__((visibility("hidden"))) void kernel_hle_enter(Cpu *c);    // kernel.c
+__attribute__((visibility("hidden"))) void kernel_hle_leave(Cpu *c);
 void native_hle_c(Cpu *c, uint32_t i) {
     if (__builtin_expect(g_rt_unwind, 0)) rt_unwind_point();
     HostFn f = hle_slot_fn(HLE_BASE + 16ull * i);
+    kernel_hle_enter(c);
     f(c);
+    kernel_hle_leave(c);
 }
 
 // ---- the rewriter

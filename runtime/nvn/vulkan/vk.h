@@ -66,6 +66,7 @@ typedef struct {
     bool dyn_vi;                  // VK_EXT_vertex_input_dynamic_state in use: vertex attributes / bindings set per draw, not in
                                   // the pipeline (dyn_vi.h; from BOTWRecomp 8146cfa)
 #ifdef __ANDROID__
+    bool pipe_cache_ctrl;         // Vulkan 1.3 pipelineCreationCacheControl enabled for inline warm pipeline hits
     bool mem_dmabuf;              // external memory may be exported as DMA-BUF instead of OPAQUE_FD
     bool mem_ahb;                 // Android hardware buffers may be imported (the heap from gralloc: exec.c heap_ahb_place)
     bool mem_fd;                  // VK_KHR_external_memory_fd: the same through an exported file mapped there (vk_heap_place)

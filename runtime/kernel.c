@@ -349,10 +349,22 @@ void rt_unwind_point(void) {
 // renderer: kernel_blocking_begin / _end). Cores 1-3 stay parallel, as on the Switch.
 static pthread_mutex_t c0_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t c0_cv = PTHREAD_COND_INITIALIZER;
-static KThread *c0_head, *c0_tail;
+static struct { KThread *head, *tail, *holder; uint64_t since; } cq[4];  // (c0_m) each core's queue and its holder
+#define c0_head cq[0].head
+#define c0_tail cq[0].tail
+#define c0_holder cq[0].holder  // (c0_m) the thread that has core 0, since c0_since
+#define c0_since cq[0].since
 static int c0_on = -1;
-static KThread *c0_holder;  // (c0_m) the thread that has core 0, since c0_since
-static uint64_t c0_since;
+static unsigned core_locks = 1;  // the cores whose threads take turns (bit n: core n; LARECOMP_CORE_LOCKS)
+
+// Priority-ordered core turns + mutex priority inheritance (from BOTWRecomp): keeps a core's runnable queue in
+// Horizon priority order (lower number = higher priority, FIFO among equals) and asks a lower-priority holder to
+// give way at its next safe point (FN_ENTER or kernel_hle_leave, never inside a host function holding runtime locks).
+// LARECOMP_TURN_PRIO=0: FIFO as before.
+static int turn_prio;
+static int c0_nyield;  // (c0_m) threads asked to give their turn up (g_fnprof bit 2 / value 4)
+static struct { uint64_t asked, given; } yield_stat;  // (c0_m)
+static uint64_t inh_stat;  // (c0_m) priorities passed to a mutex's owner (turn_inherit)
 
 // Telemetry (c0_m; issue #41: how much of a frame goes to waiting for core 0, against a slow clock): every 30 s one log
 // line - how often core 0 changed hands, the waits for it (total, longest) and how much of the time it was held.
@@ -367,6 +379,13 @@ static void c0_stat_log(uint64_t now) {
     LOG("[kernel] core 0, last %.0f s: %llu takes, waited %.0f ms in all (longest %.1f ms), held %.0f%% of the time\n",
         span / 1e9, (unsigned long long)c0_stat.takes, c0_stat.waited / 1e6, c0_stat.longest / 1e6,
         100.0 * (double)c0_stat.held / (double)span);
+    if (turn_prio) {
+        LOG("[kernel] turns by priority, last %.0f s: %llu holders asked to give way, %llu gave it at a safe point, %llu "
+            "mutex owners took a waiter's priority\n", span / 1e9, (unsigned long long)yield_stat.asked,
+            (unsigned long long)yield_stat.given, (unsigned long long)inh_stat);
+        memset(&yield_stat, 0, sizeof yield_stat);
+        inh_stat = 0;
+    }
     memset(&c0_stat, 0, sizeof c0_stat);
     c0_stat.start = now;
 }
@@ -401,6 +420,14 @@ static void *core0_slicer(void *arg) {
 static pthread_once_t c0_once = PTHREAD_ONCE_INIT;
 static void core0_init(void) {
     c0_on = !getenv("LARECOMP_NO_CORE0");
+    const char *cl = getenv("LARECOMP_CORE_LOCKS");
+    if (cl && *cl) core_locks = (unsigned)strtoul(cl, NULL, 0) & 0xF;
+    if (!c0_on) core_locks = 0;
+    if (core_locks != 1) LOG("[kernel] threads take turns on cores (mask) %#x (LARECOMP_CORE_LOCKS)\n", core_locks);
+    const char *tp = getenv("LARECOMP_TURN_PRIO");
+    turn_prio = tp && *tp ? atoi(tp) != 0 : core_locks != 0;
+    if (turn_prio) LOG("[kernel] core turns by priority: a waiter of higher priority takes the turn at the holder's next "
+                       "safe point (LARECOMP_TURN_PRIO)\n");
     const char *e = getenv("LARECOMP_C0_SLICE_MS");
     if (e && atoi(e) > 0) c0_slice_ns = (uint64_t)atoi(e) * 1000000;
     if (c0_on && c0_slice_ns) {
@@ -409,6 +436,63 @@ static void core0_init(void) {
         pthread_detach(th);
     }
 }
+static int eprio(const KThread *t) {
+    int i = __atomic_load_n(&t->turn_inh, __ATOMIC_RELAXED);
+    return i && i < t->prio ? i : t->prio;
+}
+static void cq_insert(int core, KThread *t) {
+    int p = eprio(t);
+    KThread **q = &cq[core].head;
+    while (*q && eprio(*q) <= p) q = &(*q)->core0_next;
+    t->core0_next = *q;
+    *q = t;
+    if (!t->core0_next) cq[core].tail = t;
+    KThread *h = cq[core].holder;
+    if (h && h != t && eprio(h) > p && !h->turn_yield) {
+        __atomic_store_n(&h->turn_yield, true, __ATOMIC_RELEASE);
+        if (c0_nyield++ == 0) __atomic_fetch_or(&g_fnprof, 4, __ATOMIC_SEQ_CST);
+        yield_stat.asked++;
+        static int nlog;
+        if (nlog < 10 || ENV("LARECOMP_LOG_C0"))
+            nlog++, LOG("[kernel] core %d: t%llu (priority %d) waits, t%llu (priority %d) asked to give way after "
+                        "%.1f ms\n", core, (unsigned long long)t->id, p, (unsigned long long)h->id, eprio(h),
+                        (plat_now_ns() - cq[core].since) / 1e6);
+    }
+}
+static void turn_inherit(KThread *owner, int p) {
+    if (!turn_prio || !c0_on || eprio(owner) <= p) return;
+    pthread_mutex_lock(&c0_m);
+    __atomic_store_n(&owner->turn_inh, p, __ATOMIC_RELAXED);
+    inh_stat++;
+    for (int k = 0; k < 4; k++) {
+        KThread **q = &cq[k].head, *prev = NULL;
+        while (*q && *q != owner) prev = *q, q = &(*q)->core0_next;
+        if (!*q) continue;
+        *q = owner->core0_next;
+        if (cq[k].tail == owner) cq[k].tail = prev;
+        owner->core0_next = NULL;
+        cq_insert(k, owner);
+        pthread_cond_broadcast(&c0_cv);
+        break;
+    }
+    pthread_mutex_unlock(&c0_m);
+}
+static void yield_clear(KThread *t) {
+    if (!t->turn_yield) return;
+    __atomic_store_n(&t->turn_yield, false, __ATOMIC_RELEASE);
+    if (--c0_nyield == 0) __atomic_fetch_and(&g_fnprof, ~4, __ATOMIC_SEQ_CST);
+}
+static void core_drop(KThread *t) {
+    yield_clear(t);
+    if (!t->core0_held) return;
+    t->core0_held = false;
+    int k = t->lock_core;
+    if (cq[k].holder == t) {
+        if (!k) c0_held_until(plat_now_ns());
+        cq[k].holder = NULL;
+    }
+    pthread_cond_broadcast(&c0_cv);
+}
 static void core0_acquire(KThread *t) {
     pthread_once(&c0_once, core0_init);
     if (!t || !c0_on) return;
@@ -416,56 +500,72 @@ static void core0_acquire(KThread *t) {
     if (t->core0_evicted) {
         __atomic_store_n(&t->core0_evicted, false, __ATOMIC_RELEASE);
         if (--c0_nevicted == 0) __atomic_fetch_and(&g_fnprof, ~2, __ATOMIC_SEQ_CST);
-        if (t->core0_held) {
-            t->core0_held = false;
-            c0_held_until(plat_now_ns()), c0_holder = NULL;
-            pthread_cond_broadcast(&c0_cv);
+        core_drop(t);
+    }
+    for (;;) {
+        int core = __atomic_load_n(&t->core, __ATOMIC_ACQUIRE);
+        if (core < 0 || core > 3 || !(core_locks & (1u << core))) {
+            core_drop(t);
+            break;
         }
-    }
-    if (__atomic_load_n(&t->core, __ATOMIC_ACQUIRE) != 0) {
         if (t->core0_held) {
-            t->core0_held = false;
-            c0_held_until(plat_now_ns()), c0_holder = NULL;
-            pthread_cond_broadcast(&c0_cv);
+            if (t->lock_core == core) break;
+            core_drop(t);
         }
-        pthread_mutex_unlock(&c0_m);
-        return;
+        // A removable queue lets SetThreadCoreMask move a waiter to another core without waiting for the current
+        // owner to yield (that owner may itself be spinning for this worker).
+        t->core0_next = NULL;
+        if (!turn_prio) {
+            if (cq[core].tail) cq[core].tail->core0_next = t;
+            else cq[core].head = t;
+            cq[core].tail = t;
+        } else cq_insert(core, t);
+        uint64_t t0 = plat_now_ns();
+        while ((cq[core].holder || cq[core].head != t) && __atomic_load_n(&t->core, __ATOMIC_ACQUIRE) == core &&
+               !g_rt_unwind)
+            pthread_cond_wait(&c0_cv, &c0_m);
+        uint64_t now = plat_now_ns(), w = now - t0;
+        g_blocked_ns += w;
+        if (!core) {
+            c0_stat.takes++, c0_stat.waited += w;
+            if (w > c0_stat.longest) c0_stat.longest = w;
+            c0_stat_log(now);
+        }
+        KThread **p = &cq[core].head, *prev = NULL;
+        while (*p != t) { prev = *p; p = &(*p)->core0_next; }
+        *p = t->core0_next;
+        if (cq[core].tail == t) cq[core].tail = prev;
+        t->core0_next = NULL;
+        if (g_rt_unwind) {
+            pthread_cond_broadcast(&c0_cv);
+            break;
+        }
+        if (__atomic_load_n(&t->core, __ATOMIC_ACQUIRE) != core) {
+            pthread_cond_broadcast(&c0_cv);
+            continue;
+        }
+        t->core0_held = true;
+        t->lock_core = core;
+        cq[core].holder = t;
+        cq[core].since = now;
+        break;
     }
-    if (t->core0_held) { pthread_mutex_unlock(&c0_m); return; }
-    // A removable queue lets SetThreadCoreMask move a waiter to another core without waiting for the current
-    // owner to yield (that owner may itself be spinning for this worker).
-    t->core0_next = NULL;
-    if (c0_tail) c0_tail->core0_next = t;
-    else c0_head = t;
-    c0_tail = t;
-    uint64_t t0 = plat_now_ns();
-    while ((c0_holder || c0_head != t) && __atomic_load_n(&t->core, __ATOMIC_ACQUIRE) == 0 && !g_rt_unwind)
-        pthread_cond_wait(&c0_cv, &c0_m);
-    uint64_t now = plat_now_ns(), w = now - t0;
-    g_blocked_ns += w;
-    c0_stat.takes++, c0_stat.waited += w;
-    if (w > c0_stat.longest) c0_stat.longest = w;
-    c0_stat_log(now);
-    KThread **p = &c0_head, *prev = NULL;
-    while (*p != t) { prev = *p; p = &(*p)->core0_next; }
-    *p = t->core0_next;
-    if (c0_tail == t) c0_tail = prev;
-    t->core0_next = NULL;
-    if (__atomic_load_n(&t->core, __ATOMIC_ACQUIRE) != 0 || g_rt_unwind) {
-        pthread_cond_broadcast(&c0_cv);
-        pthread_mutex_unlock(&c0_m);
-        return;
-    }
-    t->core0_held = true;
-    c0_holder = t;
-    c0_since = now;
     pthread_mutex_unlock(&c0_m);
 }
 
 // Apply a pending migration or cooperative handoff at a guest safe point.
 void kernel_preempt_point(void) {
     KThread *t = t_cur;
-    if (t && __atomic_load_n(&t->core0_evicted, __ATOMIC_ACQUIRE)) core0_acquire(t);
+    if (!t) return;
+    if (__atomic_load_n(&t->core0_evicted, __ATOMIC_ACQUIRE)) core0_acquire(t);
+    if (__atomic_load_n(&t->turn_yield, __ATOMIC_ACQUIRE) && !t->hle_depth) {
+        pthread_mutex_lock(&c0_m);
+        bool go = t->turn_yield && t->core0_held;
+        if (go) yield_stat.given++, core_drop(t);
+        else yield_clear(t);
+        pthread_mutex_unlock(&c0_m);
+        if (go) core0_acquire(t);
+    }
 }
 
 static void core0_release(KThread *t) {
@@ -475,11 +575,7 @@ static void core0_release(KThread *t) {
         __atomic_store_n(&t->core0_evicted, false, __ATOMIC_RELEASE);
         if (--c0_nevicted == 0) __atomic_fetch_and(&g_fnprof, ~2, __ATOMIC_SEQ_CST);
     }
-    if (t->core0_held) {
-        t->core0_held = false;
-        if (c0_holder == t) c0_held_until(plat_now_ns()), c0_holder = NULL;
-        pthread_cond_broadcast(&c0_cv);
-    }
+    core_drop(t);
     pthread_mutex_unlock(&c0_m);
 }
 
@@ -497,6 +593,23 @@ static bool svc_blocks(uint32_t imm) {
 // objects.c's GPU waits; an inner end must not take core 0 back mid-wait) (from BOTWRecomp 1a6b7f5).
 static __thread uint64_t blocking_t0;
 static __thread int blocking_depth;
+// Host function nesting & deferred core re-acquisition (from BOTWRecomp aac533d): stored on KThread (Cpu.thread) to
+// avoid dynamic TLS lookups on every HLE call, so a wait inside a host function never tries to take core 0 back while
+// still holding a host mutex (such as async.c's p_lock), and priority yields happen safely on exit to guest code.
+bool kernel_hle_tracking(void) {
+    pthread_once(&c0_once, core0_init);
+    return c0_on != 0;
+}
+__attribute__((visibility("hidden"))) void kernel_hle_enter(Cpu *c) {
+    KThread *t = c->thread;
+    if (t) t->hle_depth++;
+}
+__attribute__((visibility("hidden"))) void kernel_hle_leave(Cpu *c) {
+    KThread *t = c->thread;
+    if (!t || --t->hle_depth > 0) return;
+    if (t->turn_owed) t->turn_owed = false, core0_acquire(t);
+    if (__atomic_load_n(&t->turn_yield, __ATOMIC_ACQUIRE)) kernel_preempt_point();
+}
 void kernel_blocking_begin(void) {
     if (blocking_depth++) return;
     blocking_t0 = plat_now_ns();
@@ -504,7 +617,8 @@ void kernel_blocking_begin(void) {
 }
 void kernel_blocking_end(void) {
     if (blocking_depth <= 0 || --blocking_depth) return;
-    core0_acquire(t_cur);
+    if (t_cur && t_cur->hle_depth > 0) t_cur->turn_owed = true;
+    else core0_acquire(t_cur);
     if (blocking_t0) g_blocked_ns += plat_now_ns() - blocking_t0;
     blocking_t0 = 0;
 }
@@ -697,7 +811,8 @@ static uint32_t thread_set_core_mask(KThread *t, int ideal, uint64_t mask) {
         // the game threads' time with their TLS lookups, TOTK walking 2026-10-30. LARECOMP_C0_EVICT_ALL=1: as before)
         static int evict_all = -1;
         if (evict_all < 0) evict_all = getenv("LARECOMP_C0_EVICT_ALL") != NULL;
-        if (core != old_core && t->started && c0_on && !t->core0_evicted && (t->core0_held || core == 0 || evict_all)) {
+        if (core != old_core && t->started && c0_on && !t->core0_evicted &&
+            (t->core0_held || (core >= 0 && core <= 3 && (core_locks & (1u << core))) || evict_all)) {
             __atomic_store_n(&t->core0_evicted, true, __ATOMIC_RELEASE);
             if (c0_nevicted++ == 0) __atomic_fetch_or(&g_fnprof, 2, __ATOMIC_SEQ_CST);
         }
@@ -756,6 +871,9 @@ static bool mutex_acquire_or_mark(uint64_t m, uint32_t tag) {
 
 // Pick a thread waiting on mutex `addr` and give it ownership. Caller holds g_klock.
 static void mutex_release(uint64_t addr) {
+#ifdef __ANDROID__
+    if (t_cur) __atomic_store_n(&t_cur->turn_inh, 0, __ATOMIC_RELAXED);  // (turn_inherit's priority ends here)
+#endif
     KThread *next = NULL;
     int count = 0;
     for (KThread *t = g_waitlist; t; t = t->wnext) {
@@ -847,6 +965,10 @@ static uint32_t svc_arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) 
         return R_OK;
     }
     KThread *t = t_cur;
+#ifdef __ANDROID__
+    KObject *o = handle_get(owner);
+    if (o && o->type == KOBJ_THREAD && (KThread *)o != t) turn_inherit((KThread *)o, eprio(t));
+#endif
     t->wait_kind = WAIT_MUTEX;
     t->wait_addr = addr;
     t->wait_tag = tag;
@@ -1086,7 +1208,8 @@ void kernel_log_threads(uint64_t svc_ns) {
         if (t->finished) continue;
         uint32_t n = t->svc_now;
 #ifdef __ANDROID__
-        const char *c0 = t->core0_held ? ", holds core 0" : "";
+        char c0[24] = "";
+        if (t->core0_held) snprintf(c0, sizeof c0, ", holds core %d", t->lock_core);
 #else
         const char *c0 = "";
 #endif
@@ -1620,9 +1743,9 @@ void kernel_reset(void) {
     pthread_mutex_lock(&g_klock);
 #ifdef __ANDROID__
     pthread_mutex_lock(&c0_m);
-    c0_head = c0_tail = c0_holder = NULL;
-    c0_nevicted = 0;
-    __atomic_fetch_and(&g_fnprof, ~2, __ATOMIC_SEQ_CST);
+    memset(cq, 0, sizeof cq);
+    c0_nevicted = 0, c0_nyield = 0;
+    __atomic_fetch_and(&g_fnprof, ~6, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&c0_m);
 #endif
     for (KThread *t = g_threads, *next; t; t = next) {

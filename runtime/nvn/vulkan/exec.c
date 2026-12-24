@@ -17,6 +17,7 @@
 #ifdef __ANDROID__
 #include <errno.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #endif
 
 #include "../../hle.h"
@@ -27,6 +28,9 @@
 #include "vk.h"
 #include "s2nfg.h"
 #include "s2nsr.h"
+#define CBWIN_SPAN_TYPE
+typedef VkSpan CbwinSpan;
+#include "cbwin_snap.h"
 #if defined(__has_include)
 #if __has_include("mw_translator_id.h")
 #include "mw_translator_id.h"  // (MW_TRANSLATOR_ID: the build's translator sources, android/.../cpp/mw_translator_id.cmake)
@@ -38,6 +42,7 @@
 #include "vk_fpenv.h"
 #include "buffer_copy.h"
 #include "job_queue.h"
+#include "warm_cache_fastpath.h"
 #include "timing_trace.h"
 #include "object_cache.h"
 #include "replay.h"
@@ -128,7 +133,33 @@ uint64_t prof_up_cum;  // (the same, never reset)
 #define PROF_T0() uint64_t prof_t0_ = prof ? SDL_GetTicksNS() : 0
 #define PROF_ADD(v) do { if (prof) v += SDL_GetTicksNS() - prof_t0_; } while (0)
 static _Atomic int stat_compiles;
-static _Atomic uint64_t stat_meta_hits, stat_meta_misses;  // (.smeta: programs taken from it / translated with it on; renderer_stats; BOTWRecomp b4e80e7)
+static _Atomic uint64_t stat_meta_hits, stat_meta_misses;
+#ifdef __ANDROID__
+static VkWarmInlineBudget warm_budget = {.frame = ~0ull};
+static uint64_t warm_budget_fps_frame = ~0ull;
+static bool warm_budget_env_checked, warm_budget_env_override;
+static uint64_t warm_budget_env_ns;
+static _Atomic uint64_t stat_warm_prog_hits, stat_warm_pipe_hits, stat_warm_pipe_misses;
+static inline void warm_inline_budget_refresh(uint64_t frame) {
+    if (!warm_budget_env_checked) {
+        warm_budget_env_checked = true;
+        warm_budget_env_override = vk_warm_inline_parse_env_ns(getenv("LARECOMP_INLINE_WARM_US"), &warm_budget_env_ns);
+    }
+    if (!g_vk.pipe_cache_ctrl) {
+        warm_budget.limit_ns = 0;
+        return;
+    }
+    if (warm_budget_env_override) {
+        warm_budget.limit_ns = warm_budget_env_ns;
+    } else if (frame != warm_budget_fps_frame || !warm_budget.limit_ns) {
+        extern bool framepace_on(void);
+        extern int framepace_target(void);
+        warm_budget_fps_frame = frame;
+        int target_fps = framepace_on() ? framepace_target() : 30;
+        warm_budget.limit_ns = (uint64_t)vk_warm_inline_default_us(target_fps) * 1000ull;
+    }
+}
+#endif  // (.smeta: programs taken from it / translated with it on; renderer_stats; BOTWRecomp b4e80e7)
 static _Atomic uint64_t stat_meta_hits_all, stat_meta_misses_all;
 static _Atomic int live_programs, live_gpipes, live_cpipes;  // (made so far: the memory mappings log, vk_live_counts)
 static void pipe_evict(void);  // (graphics pipelines: below)
@@ -442,7 +473,7 @@ static void cq_resolve_done(uint64_t done);
 static void wb_apply(uint64_t done);
 
 #ifdef __ANDROID__
-static bool gcopy_mode;   // (no heap import: global memory copied by the CPU, gcopy_prepare)
+static _Atomic bool gcopy_mode;   // (no heap import: global memory copied by the CPU, gcopy_prepare)
 // Page write tracking and the vertex cache's page tables (vcache_lookup) span [VC_BASE, HEAP_BASE + HEAP_MAX). On
 // Android that starts at the physical memory region (ALIAS_BASE), below the heap: TOTK keeps its vertices there, and
 // without placed memory (Mali, Xclipse) 1.25 GB of them were copied every 2 s, for want of tracking to cache them by
@@ -1853,13 +1884,18 @@ static uint16_t gcopy_active[GCOPY_TAB];
 static int gcopy_nactive;
 static uint64_t gcopy_active_seq;
 static uint64_t gcopy_gen;  // bumped to drop every shared copy (guest memory written mid-list)
-static void guest_copy_flush(void) { gcopy_gen++; gcopy_nactive = 0; }
+static void cbwin_cache_drop(void);
+static void guest_copy_flush(void) { gcopy_gen++; gcopy_nactive = 0; cbwin_cache_drop(); }
 static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
     uint64_t seq = vk_pending_seq() + (gcopy_gen << 40);
     if (gcopy_active_seq != seq) return;
-    for (int i = 0; i < gcopy_nactive; i++) {
+    // A later bind re-adds an invalidated slot. Remove it now so repeated writes cannot fill the list with duplicates (BOTWRecomp PR #752).
+    for (int i = gcopy_nactive - 1; i >= 0; i--) {
         uint16_t s = gcopy_active[i];
-        if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size) gcopy[s].seq = 0;
+        if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size) {
+            gcopy[s].seq = 0;
+            gcopy_active[i] = gcopy_active[--gcopy_nactive];
+        }
     }
 }
 // Buffer copies made on the GPU (gpu_buffer_copy, below): their destinations, until the submission that copies is done.
@@ -1940,6 +1976,39 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     gcopy[slot].addr = addr; gcopy[slot].size = size; gcopy[slot].seq = seq; gcopy[slot].span = s;
     return s;
 }
+#ifdef __ANDROID__
+// Private seqlock for cbwin base snapshots only (zero gcopy_gen churn on non-cbwin copy-mode devices).
+static _Atomic uint64_t cbwin_retire_gen;
+static _Atomic uint32_t cbwin_retire_writing;
+static _Atomic bool cbwin_retire_armed;
+static inline void cbwin_write_begin(void) {
+    atomic_fetch_add_explicit(&cbwin_retire_writing, 1, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&cbwin_retire_gen, 1, memory_order_seq_cst);
+    atomic_thread_fence(memory_order_seq_cst);
+}
+static inline void cbwin_write_end(void) {
+    atomic_thread_fence(memory_order_seq_cst);
+    atomic_fetch_add_explicit(&cbwin_retire_gen, 1, memory_order_seq_cst);
+    atomic_fetch_sub_explicit(&cbwin_retire_writing, 1, memory_order_seq_cst);
+}
+static inline uint64_t cbwin_read_begin(bool *can_cache) {
+    uint64_t g0 = atomic_load_explicit(&cbwin_retire_gen, memory_order_seq_cst);
+    uint32_t w = atomic_load_explicit(&cbwin_retire_writing, memory_order_seq_cst);
+    uint64_t g1 = atomic_load_explicit(&cbwin_retire_gen, memory_order_seq_cst);
+    *can_cache = (w == 0 && g0 == g1);
+    return g1;
+}
+static inline bool cbwin_read_end_ok(uint64_t g0, bool can_cache) {
+    if (!can_cache) return false;
+    atomic_thread_fence(memory_order_seq_cst);
+    uint64_t g1 = atomic_load_explicit(&cbwin_retire_gen, memory_order_seq_cst);
+    uint32_t w1 = atomic_load_explicit(&cbwin_retire_writing, memory_order_seq_cst);
+    return w1 == 0 && g1 == g0;
+}
+static inline uint64_t cbwin_seq_key(uint64_t rgen) {
+    return vk_pending_seq() + ((gcopy_gen + rgen) << 40);
+}
+#endif
 
 // ================================================================== worker threads (shader / pipeline builds)
 // First-use compiles run off the render thread; draws needing them are skipped until ready (as on Metal).
@@ -2015,11 +2084,54 @@ static bool inline_builds_ok(void) {
 static void build_done_wake(void);
 static __thread bool g_helper_build;  // (a helper thread: build_helper_start)
 static _Atomic int g_helpers_active;  // (jobs_all_idle counts them: a helper still building keeps a reset waiting)
+#ifdef __ANDROID__
+// The helper a draw waits for goes on the fast cores (cpu_capacity at least half of the best one's), one of them idle
+// while the render thread waits: a new thread starts on a little core, doubling waited-on compile times on big.LITTLE
+// SoCs (from BOTWRecomp 85770e9). Past the ceiling it may use every core again (helper_release) so a hung compile
+// doesn't keep a fast core from the game. LARECOMP_BUILD_HELPER_BIG=0: off.
+static _Atomic int helper_tid;  // (the last one started)
+static uint64_t helper_all_cores;  // (a bit for each core)
+static void set_cores(int tid, uint64_t mask) { syscall(__NR_sched_setaffinity, tid, sizeof mask, &mask); }
+static uint64_t helper_fast_cores(void) {  // (render thread first; 0: nothing to pick)
+    static uint64_t fast;
+    static bool init;
+    if (init) return fast;
+    init = true;
+    const char *e = getenv("LARECOMP_BUILD_HELPER_BIG");
+    long cap[64] = {0}, best = 0;
+    int n = 0, m = 0;
+    if ((e && !atoi(e)) || syscall(__NR_sched_getaffinity, 0, sizeof helper_all_cores, &helper_all_cores) <= 0) return 0;
+    for (int c = 0; c < 64; c++) {
+        char path[96];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
+        FILE *f = fopen(path, "re");
+        if (!f) continue;
+        if (fscanf(f, "%ld", &cap[c]) != 1) cap[c] = 0;
+        fclose(f);
+        if (cap[c] > best) best = cap[c];
+        n++;
+    }
+    uint64_t set = 0;
+    for (int c = 0; c < 64; c++)
+        if (cap[c] && cap[c] * 2 >= best && (helper_all_cores >> c & 1)) set |= 1ull << c, m++;
+    if (m && m < n) fast = set;
+    LOG("[vk] waited-on builds: helper threads on %d of %d cores\n", fast ? m : n, n);
+    return fast;
+}
+static void helper_release(void) {
+    int tid = atomic_load(&helper_tid);
+    if (tid && helper_fast_cores()) set_cores(tid, helper_all_cores);
+}
+#endif
 typedef struct { void (*fn)(void *); void *arg; } HelperJob;
 static void *build_helper(void *a) {
     HelperJob h = *(HelperJob *)a;
     free(a);
     vk_fp_thread("vk-build-wait");  // (made from the render thread: its FPCR - vk_fpenv.h)
+#ifdef __ANDROID__
+    atomic_store(&helper_tid, gettid());
+    if (helper_fast_cores()) set_cores(0, helper_fast_cores());
+#endif
     g_inline_steal = true;  // (the jobs it starts run here too, as they did on the render thread)
     g_helper_build = true;
     h.fn(h.arg);
@@ -2032,6 +2144,9 @@ static bool build_helper_start(void (*fn)(void *), void *arg) {
     HelperJob *h = malloc(sizeof *h);
     if (!h) return false;
     h->fn = fn, h->arg = arg;
+#ifdef __ANDROID__
+    helper_fast_cores();  // (read here once, before a helper asks)
+#endif
     atomic_fetch_add(&g_helpers_active, 1);
     pthread_t t;
     if (pthread_create(&t, NULL, build_helper, h)) {
@@ -2481,6 +2596,9 @@ static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *s
                 (unsigned long long)wd_arg, (long long)((plat_now_ns() - t0) / 1000000ll));
             if (wd_arg && stuck_per_shader()) stuck_add(wd_arg, state);
             else stuck[nstuck < 16 ? nstuck++ : 15] = state;
+#ifdef __ANDROID__
+            helper_release();
+#endif
             break;
         }
         struct timespec until;  // (timed: a job another thread starts for it can be queued without a wake)
@@ -3180,6 +3298,10 @@ static void wb_apply(uint64_t done) {
         for (; k > 0 && wb_ent[ready[k - 1]].order > wb_ent[i].order; k--) ready[k] = ready[k - 1];
         ready[k] = i;
     }
+#ifdef __ANDROID__
+    bool cbwin_armed = nready > 0 && atomic_load_explicit(&cbwin_retire_armed, memory_order_acquire);
+    if (cbwin_armed) cbwin_write_begin();
+#endif
     for (int r = 0; r < nready; r++) {
         WbEntry *e = &wb_ent[ready[r]];
         vmaInvalidateAllocation(g_vk.vma, wb_mem, (VkDeviceSize)e->off, e->size);
@@ -3227,6 +3349,9 @@ static void wb_apply(uint64_t done) {
         }
         e->busy = false;
     }
+#ifdef __ANDROID__
+    if (cbwin_armed) cbwin_write_end();
+#endif
     pthread_mutex_unlock(&wb_lock);
 }
 
@@ -4707,9 +4832,8 @@ static void translate_program(void *arg) {
 // (BOTWRecomp b4e80e7) A warm program: both stages' metadata from their .smeta files and their SPIR-V from the cache, no
 // translation, no shaderc; anything missing, short, corrupt or from another key - translate_program as before. The vertex
 // stage's key is in p->meta_*[0] (get_program); the fragment stage's depends on the varyings the vertex stage writes.
-static void prog_fast_or_translate(void *arg) {
-    Prog *p = arg;
-    if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&p->state, 2); return; }  // (jobs_drain)
+static bool prog_load_from_meta_cache(Prog *p, bool from_peek, uint32_t peeked_out_mask, uint64_t fs_h1, uint64_t fs_h2) {
+    if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&p->state, 2); return true; }  // (jobs_drain)
     ShaderInfo *vi = NULL, *fi = NULL;
     uint32_t *sv = NULL, *sf = NULL;
     size_t nv = 0, nf = 0, vn = 0, fn = 0;
@@ -4723,12 +4847,19 @@ static void prog_fast_or_translate(void *arg) {
                                          &cfg, MW_TRANSLATOR_ID, &p->meta_h1[0], &p->meta_h2[0]);
     if (p->meta_key_ok[0]) vi = mw_meta_load("cache/spirv", p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, &vs_h, &vn, &vid, NULL);
     if (vi) {
-        ShaderKey fkey = p->fkey;
-        fkey.vs_out_mask = vi->out_mask;
-        if (mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &fkey, &cfg,
-                         MW_TRANSLATOR_ID, &p->meta_h1[1], &p->meta_h2[1])) {
+        if (from_peek && vi->out_mask == peeked_out_mask && fs_h1 && fs_h2) {
+            p->meta_h1[1] = fs_h1;
+            p->meta_h2[1] = fs_h2;
             p->meta_key_ok[1] = true;
             fi = mw_meta_load("cache/spirv", p->meta_h1[1], p->meta_h2[1], STAGE_FRAGMENT, &fs_h, &fn, NULL, &gather);
+        } else {
+            ShaderKey fkey = p->fkey;
+            fkey.vs_out_mask = vi->out_mask;
+            if (mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &fkey, &cfg,
+                             MW_TRANSLATOR_ID, &p->meta_h1[1], &p->meta_h2[1])) {
+                p->meta_key_ok[1] = true;
+                fi = mw_meta_load("cache/spirv", p->meta_h1[1], p->meta_h2[1], STAGE_FRAGMENT, &fs_h, &fn, NULL, &gather);
+            }
         }
     }
     if (vi && fi) {
@@ -4738,7 +4869,7 @@ static void prog_fast_or_translate(void *arg) {
             if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
                 free(sv); free(sf); maxwell_free(vi); maxwell_free(fi);
                 signal_build_done(&p->state, 2);
-                return;
+                return true;
             }
             p->vi = vi;
             p->fi = fi;
@@ -4751,13 +4882,19 @@ static void prog_fast_or_translate(void *arg) {
                 if (n++ < 20) LOG("[shader] vertex shader %llx writes the layer / viewport index: dropped\n", (unsigned long long)p->code[0]);
             }
             compile_program_from_spirv(p, sv, nv, sf, nf, true);
-            return;
+            return true;
         }
     }
     free(sv);
     free(sf);
     maxwell_free(vi);
     maxwell_free(fi);
+    return false;
+}
+
+static void prog_fast_or_translate(void *arg) {
+    Prog *p = arg;
+    if (prog_load_from_meta_cache(p, false, 0, 0, 0)) return;
     run_translate_ex(translate_program, p, atomic_load_explicit(&p->urgent, memory_order_relaxed) != 0);
 }
 #endif
@@ -4819,6 +4956,41 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0], STAGE_VERTEX, &p->vkey,
                                          &cfg, MW_TRANSLATOR_ID, &p->meta_h1[0], &p->meta_h2[0]);
         if (p->meta_key_ok[0] && mw_meta_exists("cache/spirv", p->meta_h1[0])) {
+            // Try bounded inline cache load so warm SPIR-V hits do not skip depth-buffered draws for a frame (BOTWRecomp).
+            if (g_vk.pipe_cache_ctrl && g_vk.pcache && !urgent && !sync_shaders() && !g_inline_steal) {
+                uint64_t frame = renderer_present_count();
+                warm_inline_budget_refresh(frame);
+                if (vk_warm_budget_allow(&warm_budget, frame)) {
+                    WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, p->code[1]);
+                    uint64_t t0 = plat_now_ns();
+                    uint32_t vs_out_mask = 0;
+                    uint64_t fs_h1 = 0, fs_h2 = 0;
+                    ShaderKey fs_key = p->fkey;
+                    bool fs_meta_ready =
+                        mw_meta_peek_out_mask("cache/spirv", p->meta_h1[0], p->meta_h2[0], &vs_out_mask) &&
+                        (fs_key.vs_out_mask = vs_out_mask,
+                         mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1],
+                                      STAGE_FRAGMENT, &fs_key, &cfg, MW_TRANSLATOR_ID, &fs_h1, &fs_h2)) &&
+                        mw_meta_exists("cache/spirv", fs_h1);
+                    bool hit = fs_meta_ready && prog_load_from_meta_cache(p, true, vs_out_mask, fs_h1, fs_h2);
+                    uint64_t dt = plat_now_ns() - t0;
+                    vk_warm_budget_account(&warm_budget, frame, dt);
+                    stat_build_wait_ns += dt;
+                    vk_wd_leave(wm);
+                    if (hit) {
+                        if (atomic_load_explicit(&p->state, memory_order_acquire) == 1)
+                            atomic_fetch_add_explicit(&stat_warm_prog_hits, 1, memory_order_relaxed);
+                        return p;
+                    }
+                    if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
+                        signal_build_done(&p->state, 2);
+                        return p;
+                    }
+                    atomic_fetch_add_explicit(&stat_meta_misses, 1, memory_order_relaxed);
+                    run_translate_ex(translate_program, p, urgent);
+                    return p;
+                }
+            }
             run_job_ex(prog_fast_or_translate, p, urgent);
             return p;
         }
@@ -5414,10 +5586,9 @@ static void test_build_hang(Pipe *pp) {
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
 }
 
-static void build_pipeline(void *arg) {
-    Pipe *pp = arg;
-    if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&pp->state, 2); return; }  // (jobs_drain)
-    test_build_hang(pp);
+static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
+    if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&pp->state, 2); return false; }  // (jobs_drain)
+    if (!cache_only) test_build_hang(pp);
     PipeKey *k = &pp->k;
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = k->prog->vs, .pName = "main"},
@@ -5509,8 +5680,9 @@ static void build_pipeline(void *arg) {
         if (crp) pi.pNext = ri.pNext, pi.renderPass = crp;
     }
 #ifdef __ANDROID__
-    if (g_vk.exec_stats) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
-    {   // LARECOMP_LOG_PIPE=1: each pipeline's shaders before the driver compiles them (a crash in its compiler: the
+    if (cache_only) pi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+    if (g_vk.exec_stats && !cache_only) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+    if (!cache_only) {  // LARECOMP_LOG_PIPE=1: each pipeline's shaders before the driver compiles them (a crash in its compiler: the
         // last line names the pair; their sources with LARECOMP_SAVE_MSL, build/glsl/<address>_vs|fs.glsl)
         static int logp = -1;
         if (logp < 0) logp = getenv("LARECOMP_LOG_PIPE") != NULL;
@@ -5518,9 +5690,16 @@ static void build_pipeline(void *arg) {
     }
 #endif
     uint64_t fp = vk_fp_host("a pipeline");  // (FPCR 0 around the compile: vk_fpenv.h)
-    VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pp->pipe);
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pipe);
     vk_fp_put(fp);
-    {   // LARECOMP_PIPE_FAIL_OOM=<n>: the n-th to (n+19)-th pipelines built fail once as out of device memory (a test of
+    if (cache_only && r != VK_SUCCESS) {
+        if (pipe != VK_NULL_HANDLE) vkDestroyPipeline(g_vk.dev, pipe, NULL);
+        return false;
+    }
+    if (r == VK_SUCCESS) pp->pipe = pipe;
+    else if (pipe != VK_NULL_HANDLE) vkDestroyPipeline(g_vk.dev, pipe, NULL);
+    if (!cache_only) {  // LARECOMP_PIPE_FAIL_OOM=<n>: the n-th to (n+19)-th pipelines built fail once as out of device memory (a test of
         // the retry, BOTWRecomp 2d825023, #520; twenty, so some of them are drawn again)
         static long fail_at = -1;
         static _Atomic long built;
@@ -5537,7 +5716,7 @@ static void build_pipeline(void *arg) {
         if (n++ < 10) LOG("[vk] pipeline creation failed: %d\n", r);
     }
 #ifdef __ANDROID__
-    if (r == VK_SUCCESS && g_vk.exec_stats) {  // (LARECOMP_SHADER_STATS) one line per compiled stage
+    if (r == VK_SUCCESS && g_vk.exec_stats && !cache_only) {  // (LARECOMP_SHADER_STATS) one line per compiled stage
         uint64_t fsh = hmix(1469598103934665603ull, (const void *)(uintptr_t)(k->prog->code[1] + 0x30), 0x200);
         VkPipelineInfoKHR pinfo = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = pp->pipe};
         VkPipelineExecutablePropertiesKHR props[4];
@@ -5578,6 +5757,11 @@ static void build_pipeline(void *arg) {
         }
     }
     signal_build_done(&pp->state, r == VK_SUCCESS ? 1 : 2);
+    return r == VK_SUCCESS;
+}
+
+static void build_pipeline(void *arg) {
+    (void)build_pipeline_ex((Pipe *)arg, false);
 }
 
 // A draw skipped because its pipeline or program is still queued moves that job to the head of its queue (at most
@@ -5653,6 +5837,30 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
 #endif
         return;
     }
+#ifdef __ANDROID__
+    if (g_vk.pipe_cache_ctrl && g_vk.pcache && !g_vk.exec_stats && !g_inline_steal) {
+        uint64_t frame = renderer_present_count();
+        warm_inline_budget_refresh(frame);
+        if (vk_warm_budget_allow(&warm_budget, frame)) {
+            WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, pp->k.prog ? pp->k.prog->code[1] : 0);
+            uint64_t t0 = plat_now_ns();
+            bool hit = build_pipeline_ex(pp, true);
+            uint64_t dt = plat_now_ns() - t0;
+            vk_warm_budget_account(&warm_budget, frame, dt);
+            stat_build_wait_ns += dt;
+            vk_wd_leave(wm);
+            if (hit) {
+                atomic_fetch_add_explicit(&stat_warm_pipe_hits, 1, memory_order_relaxed);
+                return;
+            }
+            if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
+                signal_build_done(&pp->state, 2);
+                return;
+            }
+            atomic_fetch_add_explicit(&stat_warm_pipe_misses, 1, memory_order_relaxed);
+        }
+    }
+#endif
     run_job(build_pipeline, pp);
 }
 
@@ -6519,7 +6727,8 @@ static bool gmem_placed_(void);
 static uint64_t cbwin_row_(uint64_t addr, uint64_t size);
 #endif
 // (cbwin) the patch buffers of the draw being bound, vertex and fragment: shader.h maxwell_cb_window
-static struct { uint32_t m[4], rows[64][4]; } cbw_patch[2];
+static CbpatchBuf cbw_patch[2];
+static CbpatchDedupe g_cbpatch_dedupe;
 
 // Constant buffer k of a stage (renderer.m bind_cbufs), copied into transient memory.
 // BOTW's half-size passes on a scaled scene (from SavageWindRecomp's up_fix, MIT): the draws that bring its half-size
@@ -7099,7 +7308,7 @@ static uint64_t gmem_size;
 static bool gmem_coherent;
 #ifdef __ANDROID__
 static bool gmem_file;    // (placed through a shared file / the driver's map moved: Driver compatibility's heap_file)
-static bool gmem_placed;  // (gmem_buf is the guest heap itself, usable as a uniform buffer: vk_heap_place)
+static _Atomic bool gmem_placed;  // (gmem_buf is the guest heap itself, usable as a uniform buffer: vk_heap_place)
 #endif
 
 // Non-coherent host-imported heap (Mali: memory type 0xb is DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED without
@@ -7369,21 +7578,30 @@ static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out
     return true;
 }
 
-// Constant buffers patched per draw (shader.h maxwell_cb_window). BOTW binds a 64 KB constant buffer, always at the
-// same address and read with register indices, and rewrites 16 bytes of its first 656 (UpdateUniformBuffer, one row
-// or another of them) before nearly every draw. The updates keep it out of ubo_direct, and as each draw needs its own
-// snapshot, every draw copied all 64 KB (~14 MB a frame). Instead it is bound in place in the placed heap, and the draw
-// copies only the rows the updates write, as they are when it runs (the render thread wrote them through:
-// CMD_UPDATE_UNIFORM_BUFFER), into its stage's patch buffer, which its shaders read those rows from. Only for a buffer
-// whose updated rows fit in 64 in a row, one such buffer per stage; anything else is copied as before.
-// LARECOMP_CB_WINDOW=1: on (off by default, below); LARECOMP_AB=<frames>:cbwin alternates it (the shaders keep the test).
-// Off by default since 2026-10-27: in play (1.9.0) the water turned white and the terrain showed stretched "curtains",
-// and objects far away grew spikes on a hit - the buffer read in place while the CPU already writes the next frame's
-// rows there (the sync lag lets the CPU run a frame ahead). LARECOMP_CB_WINDOW=1: on (a test).
+static CbwinBaseCache g_cbwin_cache;
+static void cbwin_cache_drop(void) { cbwin_base_reset(&g_cbwin_cache); }
+static _Atomic int cbwin_env = -2;
+static _Atomic int cbwin_snap_env = -1;
+
+// Constant buffers patched per draw (shader.h maxwell_cb_window): each draw receives a submission-scoped transient
+// snapshot (shared across draws while UpdateUniformBuffer only writes inside the patched row window) plus the
+// 16..1040-byte patch buffer for its rows, keeping sync_lag and CPU writes race-free on both placed-heap and
+// copy-mode GPUs (from BOTWRecomp). LARECOMP_CB_WINDOW=1 / 0: force on / off; default on for Mali copy mode;
+// LARECOMP_AB=<frames>:cbwin alternates it.
 static bool cbwin_wanted(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("LARECOMP_CB_WINDOW") && atoi(getenv("LARECOMP_CB_WINDOW"));
-    return on && gmem_placed;
+    int cur = atomic_load_explicit(&cbwin_env, memory_order_relaxed);
+    if (cur == -2) {
+        const char *e = getenv("LARECOMP_CB_WINDOW");
+        cur = e ? (atoi(e) != 0) : -1;
+        atomic_store_explicit(&cbwin_env, cur, memory_order_relaxed);
+    }
+    bool gp = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
+    bool gc = atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
+    extern bool vk_driver_is_panvk(void);
+    bool mali_prop = g_vk.props.vendorID == 0x13B5 && !vk_driver_is_panvk();
+    bool on = cur >= 0 ? (cur && (gp || gc)) : (!gp && gc && mali_prop);
+    if (on) atomic_store_explicit(&cbwin_retire_armed, true, memory_order_release);
+    return on;
 }
 // (the update marks are guest addresses: a reboot's game puts other things there)
 RT_ON_RESET(ubo_inline_reset) {
@@ -7392,6 +7610,9 @@ RT_ON_RESET(ubo_inline_reset) {
     atomic_store(&ubo_marks.used, 0);
     atomic_store(&ubo_marks.full, 0);
     atomic_fetch_add(&ubo_inline_gen, 1);
+    atomic_store_explicit(&cbwin_env, -2, memory_order_relaxed);
+    atomic_store_explicit(&cbwin_snap_env, -1, memory_order_relaxed);
+    cbwin_base_reset(&g_cbwin_cache);
 }
 
 // The rows updates write inside [addr, addr + size): the first one's guest address | (the row count (1..64) - 1) << 48,
@@ -7422,16 +7643,44 @@ static uint64_t cbwin_rows(uint64_t addr, uint64_t size) {
     return rows;
 }
 
+static VkSpan cbwin_base_copy(uint64_t addr, uint64_t size, uint64_t win_lo, uint64_t win_hi) {
+    bool can_cache = false;
+    uint64_t gen = cbwin_read_begin(&can_cache);
+    uint64_t seq = cbwin_seq_key(gen);
+    VkSpan s;
+    if (can_cache && cbwin_base_lookup(&g_cbwin_cache, seq, addr, size, win_lo, win_hi, &s)) return s;
+    s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+    stat_cb_copied += size;
+    if (cbwin_read_end_ok(gen, can_cache))
+        cbwin_base_insert(&g_cbwin_cache, seq, addr, size, win_lo, win_hi, s);
+    return s;
+}
+
 static bool cbwin_bind(int stage, int k, uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
-    if ((stage != 0 && stage != 1) || !gmem_placed || cbw_patch[stage].m[0] || AB("cbwin") == 1) return false;
-    if (addr < HEAP_BASE || addr + size > HEAP_BASE + gmem_size) return false;
-    uint64_t off = addr - HEAP_BASE;
-    if ((off & (g_vk.props.limits.minUniformBufferOffsetAlignment - 1)) || size > g_vk.props.limits.maxUniformBufferRange ||
-        off > 0xFFFFFFFFull)
-        return false;
-    VkBuffer hb;
-    VkDeviceSize ho;
-    if (!heap_at(off, size, &hb, &ho)) return false;  // (across two blocks of the heap: copied)
+    if ((stage != 0 && stage != 1) || !cbwin_wanted() || cbw_patch[stage].m[0] || AB("cbwin") == 1) return false;
+    if (!size || (addr & 15) || size > g_vk.props.limits.maxUniformBufferRange) return false;
+    uint64_t off = 0;
+    VkBuffer hb = VK_NULL_HANDLE;
+    VkDeviceSize ho = 0;
+    bool placed_ok = false;
+    if (atomic_load_explicit(&gmem_placed, memory_order_relaxed) &&
+        addr >= HEAP_BASE && addr <= HEAP_BASE + gmem_size && size <= HEAP_BASE + gmem_size - addr) {
+        off = addr - HEAP_BASE;
+        uint64_t align_mask = g_vk.props.limits.minUniformBufferOffsetAlignment
+                                  ? g_vk.props.limits.minUniformBufferOffsetAlignment - 1
+                                  : 0;
+        placed_ok = !(off & align_mask) && off <= 0xFFFFFFFFull && heap_at(off, size, &hb, &ho);
+    }
+    if (!placed_ok && !atomic_load_explicit(&gcopy_mode, memory_order_relaxed)) return false;
+    // The rest of the buffer from one copy per submission (LARECOMP_CBWIN_SNAPSHOT=0: read in place when placed).
+    int snap = atomic_load_explicit(&cbwin_snap_env, memory_order_relaxed);
+    if (snap < 0) {
+        const char *se = getenv("LARECOMP_CBWIN_SNAPSHOT");
+        snap = !se || atoi(se) != 0;
+        atomic_store_explicit(&cbwin_snap_env, snap, memory_order_relaxed);
+    }
+    bool use_snap = snap && AB("cbsnap") != 1;
+    if (!use_snap && !placed_ok) return false;
     uint64_t rows = cbwin_rows(addr, size), first = rows & ((1ull << 48) - 1), n = (rows >> 48) + 1;
     if (!rows) return false;
     memcpy(cbw_patch[stage].rows, (const void *)(uintptr_t)first, n * 16);
@@ -7439,12 +7688,18 @@ static bool cbwin_bind(int stage, int k, uint64_t addr, uint64_t size, VkDescrip
     cbw_patch[stage].m[1] = (uint32_t)((first - addr) >> 4);
     cbw_patch[stage].m[2] = (uint32_t)n;
     stat_cbwin++;
+    if (use_snap) {
+        *out = ubo_span(cbwin_base_copy(addr, size, first, first + n * 16), size);
+        return true;
+    }
     gmem_note_read(addr, size);
     *out = (VkDescriptorBufferInfo){hb, ho, size};
     return true;
 }
 static bool gmem_placed_(void) { return gmem_placed; }
 static uint64_t cbwin_row_(uint64_t addr, uint64_t size) { return cbwin_rows(addr, size); }
+#else
+static void cbwin_cache_drop(void) {}
 #endif
 
 #ifdef __ANDROID__
@@ -8597,6 +8852,13 @@ static void gcopy_retire(uint64_t done) {
         lagged = lag && done > (uint64_t)lag ? done - (uint64_t)lag : lag ? 0 : done;
     }
     pthread_mutex_lock(&gc_lock);
+    bool any_ready = false;
+    for (int i = 0; i < gc_nback; i++)
+        if (gc_back[i].seq <= (gc_back[i].shadow ? lagged : done)) { any_ready = true; break; }
+#ifdef __ANDROID__
+    bool cbwin_armed = any_ready && atomic_load_explicit(&cbwin_retire_armed, memory_order_acquire);
+    if (cbwin_armed) cbwin_write_begin();
+#endif
     int k = 0;
     for (int i = 0; i < gc_nback; i++) {
         if (gc_back[i].seq <= (gc_back[i].shadow ? lagged : done)) {  // (the plain copies' chunks are reused by done)
@@ -8645,6 +8907,9 @@ static void gcopy_retire(uint64_t done) {
         } else gc_back[k++] = gc_back[i];
     }
     gc_nback = k;
+#ifdef __ANDROID__
+    if (cbwin_armed) cbwin_write_end();
+#endif
     pthread_mutex_unlock(&gc_lock);
 }
 
@@ -9924,6 +10189,8 @@ void vk_exec_reset(void) {
     g_sync_shaders = -1;  // (LARECOMP_SYNC_SHADERS / "Wait for shaders": read again for the game that starts next)
 #ifdef __ANDROID__
     prewarm_reset();
+    vk_warm_budget_reset(&warm_budget);
+    warm_budget_fps_frame = ~0ull;
 #endif
 #ifdef __ANDROID__
     vk_vamm_reset();
@@ -9958,6 +10225,13 @@ void vk_exec_reset(void) {
             (unsigned long long)atomic_load(&stat_stolen_jobs));
     }
     gcopy_gen++;
+    cbpatch_dedupe_reset(&g_cbpatch_dedupe);
+    cbwin_cache_drop();
+#ifdef __ANDROID__
+    atomic_store_explicit(&cbwin_env, -2, memory_order_relaxed);
+    atomic_store_explicit(&cbwin_snap_env, -1, memory_order_relaxed);
+    atomic_store_explicit(&cbwin_retire_armed, false, memory_order_release);
+#endif
     dchain = dchain_after = false;  // (from BOTWRecomp 7845d58)
     pass_dirty_clear();
     dchain_cb = VK_NULL_HANDLE;
@@ -10204,8 +10478,14 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
         const VkBindingInfo *b = &p->binds[plan->deferred[i]];
         DS_MIX(b->binding | (uint64_t)b->type << 32);
         if (b->binding == CBPATCH_BUFFER_INDEX) {
-            val[n].b = ubo_span(copy_dedupe(sg ? DEDUPE_CBP_F : DEDUPE_CBP_V, &cbw_patch[sg], sizeof cbw_patch[sg], 256),
-                                sizeof cbw_patch[sg]);
+            uint64_t cbp_seq = vk_pending_seq();
+            uint32_t cbp_active = 0;
+            VkSpan cbp_sp;
+            if (!cbpatch_lookup(&g_cbpatch_dedupe, sg, cbp_seq, &cbw_patch[sg], &cbp_active, &cbp_sp)) {
+                cbp_sp = vk_transient(sizeof cbw_patch[sg], 256);
+                cbpatch_commit(&g_cbpatch_dedupe, sg, cbp_seq, &cbw_patch[sg], cbp_active, cbp_sp);
+            }
+            val[n].b = ubo_span(cbp_sp, sizeof cbw_patch[sg]);
         } else if (b->binding == GMAP_BUFFER_INDEX) {
             val[n].b = ubo_span(gmap_copy(), sizeof gmap_tab);
         } else if (b->binding == 18) {
@@ -10367,8 +10647,14 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b->binding,
                                       .descriptorCount = 1, .descriptorType = b->type};
         if (b->binding == CBPATCH_BUFFER_INDEX) {  // the rows cbwin_bind took for this stage (its cbuf_info calls: above)
-            bi[n] = ubo_span(copy_dedupe(sg ? DEDUPE_CBP_F : DEDUPE_CBP_V, &cbw_patch[sg], sizeof cbw_patch[sg], 256),
-                             sizeof cbw_patch[sg]);
+            uint64_t cbp_seq = vk_pending_seq();
+            uint32_t cbp_active = 0;
+            VkSpan cbp_sp;
+            if (!cbpatch_lookup(&g_cbpatch_dedupe, sg, cbp_seq, &cbw_patch[sg], &cbp_active, &cbp_sp)) {
+                cbp_sp = vk_transient(sizeof cbw_patch[sg], 256);
+                cbpatch_commit(&g_cbpatch_dedupe, sg, cbp_seq, &cbw_patch[sg], cbp_active, cbp_sp);
+            }
+            bi[n] = ubo_span(cbp_sp, sizeof cbw_patch[sg]);
         } else if (b->binding == GMAP_BUFFER_INDEX) {  // (compute) this dispatch's fast-copy table: gfast_prepare
 #ifdef __ANDROID__
             bi[n] = ubo_span(gmap_copy(), sizeof gmap_tab);
@@ -11703,7 +11989,8 @@ static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_gcopy += SDL_GetTicksNS() - prof_tg_;
 #endif
     uint32_t dyn[64], ndv = 0, ndf = 0;  // (the sets' dynamic uniform buffer offsets: vertex, then fragment)
-    memset(cbw_patch, 0, sizeof cbw_patch);  // (cbwin_bind fills them while the sets are written)
+    memset(cbw_patch[0].m, 0, sizeof cbw_patch[0].m);  // (cbwin_bind fills them while the sets are written)
+    memset(cbw_patch[1].m, 0, sizeof cbw_patch[1].m);
     VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
     PROF_ADD(prof_sets);
     VkDescriptorImageInfo fii[64];
@@ -11732,7 +12019,8 @@ static void draw_(CmdRec *r, bool indexed) {
             up_fix.sx = (float)gb->width / (float)gt->width, up_fix.sy = (float)gb->height / (float)gt->height;
             up_fix.tw = gt->width, up_fix.th = gt->height, up_fix.aw = gb->width, up_fix.ah = gb->height;
             ndv = 0;  // (the vertex set again, with its constants patched)
-            memset(cbw_patch, 0, sizeof cbw_patch);
+            memset(cbw_patch[0].m, 0, sizeof cbw_patch[0].m);
+            memset(cbw_patch[1].m, 0, sizeof cbw_patch[1].m);
             vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
         }
     }
@@ -13546,6 +13834,12 @@ static void exec_list(uint64_t handle, int depth) {
             if (sz && memcmp((const void *)(uintptr_t)dst, x, sz)) {
                 memcpy((void *)(uintptr_t)dst, x, sz);
                 guest_copy_invalidate(dst, dst + sz);
+#ifdef __ANDROID__
+                if (cbwin_wanted())
+                    cbwin_invalidate_outside(&g_cbwin_cache,
+                                             cbwin_seq_key(atomic_load_explicit(&cbwin_retire_gen, memory_order_acquire)),
+                                             dst, dst + sz);
+#endif
             }
             break;
         }
