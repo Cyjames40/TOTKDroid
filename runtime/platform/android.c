@@ -31,6 +31,7 @@
 #include "../paths.h"
 #include "../platform.h"
 #include "../rt.h"
+#include "eco_cpu.h"
 #include "../../android/common/guest_window.h"
 
 uint64_t g_guest_lo;  // the window's start (rt.h GUEST_LO), set by plat_reserve_guest before main()
@@ -538,6 +539,20 @@ uint32_t plat_wt_range_cool_until(uint64_t addr, uint64_t size, uint32_t frame) 
     return best;
 }
 
+bool plat_wt_has_cooled_in_range(uint64_t start_page, uint64_t end_page) {
+    if (!wt_hot || start_page >= end_page || end_page <= wt_lo || start_page >= wt_hi) return false;
+    if (atomic_load_explicit(&wt_hot_epoch, memory_order_relaxed) == 0) return false;
+    uint32_t frame = atomic_load_explicit(&wt_cur_frame, memory_order_relaxed);
+    if (!frame) return false;
+    uint64_t a = start_page < wt_lo ? wt_lo : start_page;
+    uint64_t e = end_page > wt_hi ? wt_hi : end_page;
+    uint64_t p0 = (a - wt_lo) >> 12;
+    uint64_t p1 = (e - wt_lo + 0xFFFull) >> 12;
+    for (uint64_t p = p0; p < p1; p++)
+        if (__atomic_load_n(&wt_hot[p].cool_until, __ATOMIC_RELAXED) > frame) return true;
+    return false;
+}
+
 int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page) {
     if (!wt_state || addr < wt_lo || addr + size > wt_hi) return -1;
     *page = 4096;
@@ -965,6 +980,9 @@ void plat_terminate(void) { _exit(0); }
 // the battery or most thermal sensors in /sys).
 static pthread_mutex_t g_ds_lock = PTHREAD_MUTEX_INITIALIZER;
 static PlatDeviceStats g_ds = {.batt_temp_c = -1, .batt_pct = -1, .thermal = -1, .headroom = -1};
+static _Atomic int g_batt_temp_mc = -1;
+static _Atomic int g_thermal_status = -1;
+static _Atomic int g_thermal_headroom_milli = -1;
 
 JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nativeDeviceStats(JNIEnv *env, jclass cls, jfloat batt_temp_c,
                                                                             jfloat batt_pct, jfloat watts, jint thermal,
@@ -977,6 +995,11 @@ JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nati
     g_ds.thermal = thermal;
     g_ds.headroom = headroom;
     pthread_mutex_unlock(&g_ds_lock);
+    atomic_store_explicit(&g_batt_temp_mc, batt_temp_c > 0.0f ? (int)(batt_temp_c * 1000.0f + 0.5f) : -1,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_thermal_status, thermal, memory_order_relaxed);
+    atomic_store_explicit(&g_thermal_headroom_milli, headroom >= 0.0f ? (int)(headroom * 1000.0f + 0.5f) : -1,
+                          memory_order_relaxed);
 }
 
 static uint64_t read_u64(const char *path) {
@@ -991,10 +1014,11 @@ static uint64_t read_u64(const char *path) {
 // The CPU clusters (cpufreq policies) and the thermal zones an app may read, found once.
 static char g_policy[8][96];
 static int g_npolicy = -1;
-static char g_tzone[96];  // a readable SoC / CPU temperature (most aren't readable by apps)
+static char g_tzone[96];       // a readable SoC / CPU temperature (most aren't readable by apps)
+static char g_batt_tzone[96];  // fallback readable battery / skin thermal zone (never CPU/GPU die)
+static pthread_once_t g_sources_once = PTHREAD_ONCE_INIT;
 
-static void find_sources(void) {
-    if (g_npolicy >= 0) return;
+static void find_sources_once(void) {
     g_npolicy = 0;
     DIR *d = opendir("/sys/devices/system/cpu/cpufreq");
     if (d) {
@@ -1009,7 +1033,7 @@ static void find_sources(void) {
         for (int i = 0; i < n; i++)
             snprintf(g_policy[g_npolicy++], sizeof g_policy[0], "/sys/devices/system/cpu/cpufreq/%s/scaling_cur_freq", names[i]);
     }
-    int best = -1;  // (prefer CPU / SoC zones; any readable one beats none)
+    int best = -1, best_batt = -1;  // (prefer CPU / SoC zones for perf overlay; battery / skin for chassis fallback)
     for (int z = 0; z < 128; z++) {
         char tp[96], type[64] = {0}, path[96];
         snprintf(tp, sizeof tp, "/sys/class/thermal/thermal_zone%d/type", z);
@@ -1018,13 +1042,54 @@ static void find_sources(void) {
         ssize_t n = read(fd, type, sizeof type - 1);
         close(fd);
         if (n <= 0) continue;
+        type[strcspn(type, "\r\n")] = 0;
         snprintf(path, sizeof path, "/sys/class/thermal/thermal_zone%d/temp", z);
         uint64_t v = read_u64(path);
         if (!v || v > 200000) continue;
         int score = strstr(type, "cpu") ? 3 : strstr(type, "soc") || strstr(type, "aoss") ? 2 : 1;
         if (score > best) { best = score; snprintf(g_tzone, sizeof g_tzone, "%s", path); }
+        int bscore = !strcmp(type, "battery") ? 3 : strstr(type, "batt") ? 2 : strstr(type, "skin") ? 1 : -1;
+        if (bscore > best_batt) { best_batt = bscore; snprintf(g_batt_tzone, sizeof g_batt_tzone, "%s", path); }
     }
     fprintf(stderr, "[perf] %d CPU clusters, temperature from %s\n", g_npolicy, g_tzone[0] ? g_tzone : "(none readable)");
+}
+
+static void find_sources(void) { pthread_once(&g_sources_once, find_sources_once); }
+
+// Battery/chassis temperature in millidegrees C (-1 if unavailable): prefers live Android BatteryManager reading
+// pushed by TOTKRecompAndroidActivity (immune to SELinux and CPU-die confusion), falling back to a sysfs battery/skin
+// zone cached for 1 s.
+int plat_batt_temp_mc(void) {
+    int mc = atomic_load_explicit(&g_batt_temp_mc, memory_order_relaxed);
+    if (mc > 0) return mc;
+    find_sources();
+    if (!g_batt_tzone[0]) return -1;
+    static _Atomic uint64_t next_ns;
+    static _Atomic int cached_mc = -1;
+    uint64_t now = plat_now_ns();
+    uint64_t next = atomic_load_explicit(&next_ns, memory_order_relaxed);
+    if (now >= next && atomic_compare_exchange_strong_explicit(&next_ns, &next, now + 1000000000ull,
+                                                               memory_order_relaxed, memory_order_relaxed)) {
+        uint64_t v = read_u64(g_batt_tzone);
+        int sys_mc = (!v || v > 200000) ? -1 : (v <= 200 ? (int)(v * 1000ull) : (int)v);
+        atomic_store_explicit(&cached_mc, sys_mc, memory_order_relaxed);
+        return sys_mc;
+    }
+    return atomic_load_explicit(&cached_mc, memory_order_relaxed);
+}
+
+int plat_thermal_status(void) { return atomic_load_explicit(&g_thermal_status, memory_order_relaxed); }
+
+int plat_thermal_headroom_milli(void) { return atomic_load_explicit(&g_thermal_headroom_milli, memory_order_relaxed); }
+
+bool plat_eco_cpu_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        v = eco_cpu_env_on(getenv("LARECOMP_ECO_CPU")) ? 1 : 0;
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v != 0;
 }
 
 void plat_device_stats(PlatDeviceStats *out) {
@@ -1112,26 +1177,54 @@ static void uclamp_min_thread(void) {
         LOG("[android] uclamp.min %d for the game's threads: %s\n", want, r ? strerror(errno) : "ok");
 }
 
-// The render thread (vulkan/async.c, ours: no part of the game's job system that LARECOMP_PIN broke) on the fastest
-// cores. Left to the scheduler on a Galaxy Tab A9+ (Snapdragon 695: 2 x A78, 6 x A55) it sat on a little core,
-// 90 ms a frame translating the world, while the game's thread had a big one (2026-11-08). Default: on low RAM
-// (vulkan/exec.c vk_low_ram - the weak phones); LARECOMP_RENDER_BIG=1 / 0.
-void plat_render_thread_pin(void) {
-    const char *e = getenv("LARECOMP_RENDER_BIG");
-    extern bool vk_low_ram(void);
-    if (e ? !atoi(e) : !vk_low_ram()) return;
-    long best = 0, mhz[64] = {0};
+// Read static cpuinfo_max_freq[] for cores 0..63; returns n = highest core index + 1.
+static int read_cpu_max_freqs(long mhz[64]) {
     int n = 0;
     for (int c = 0; c < 64; c++) {
+        mhz[c] = 0;
         char path[96];
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
         FILE *f = fopen(path, "re");
         if (!f) continue;
         if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0;
         fclose(f);
-        if (mhz[c] > best) best = mhz[c];
-        n = c + 1;
+        if (mhz[c] > 0) n = c + 1;
     }
+    return n;
+}
+
+static void mask_to_cpuset(uint64_t mask, cpu_set_t *set) {
+    CPU_ZERO(set);
+    for (int c = 0; c < 64 && c < CPU_SETSIZE; c++)
+        if (mask & (1ull << c)) CPU_SET(c, set);
+}
+
+// The render thread (vulkan/async.c, ours: no part of the game's job system that LARECOMP_PIN broke) on the fastest
+// cores, or (when LARECOMP_ECO_CPU=1 on a 3-cluster SoC such as 4x little + 3x big + 1x prime) on the middle/big
+// cluster (second-highest max-freq cluster) to avoid Prime-core launch heat spikes and little-core drift.
+// LARECOMP_RENDER_BIG=1 / 0; LARECOMP_ECO_CPU=1 (default) / 0.
+void plat_render_thread_pin(void) {
+    const char *e = getenv("LARECOMP_RENDER_BIG");
+    long mhz[64] = {0};
+    int n = read_cpu_max_freqs(mhz);
+    if (plat_eco_cpu_on() && !(e && !atoi(e))) {
+        uint64_t mid_mask = 0;
+        long mid_mhz = 0;
+        int mid_k = 0;
+        if (eco_cpu_mid_cluster(mhz, n, &mid_mask, &mid_mhz, &mid_k)) {
+            cpu_set_t set;
+            mask_to_cpuset(mid_mask, &set);
+            int r = sched_setaffinity(0, sizeof set, &set);
+            LOG("[android] eco-cpu: render thread on middle/big cluster mask %#llx (%d cores, %ld MHz): %s\n",
+                (unsigned long long)mid_mask, mid_k, mid_mhz, r ? strerror(errno) : "ok");
+            return;
+        }
+    }
+    extern bool vk_low_ram(void);
+    if (e ? !atoi(e) : !vk_low_ram()) return;
+    long best = 0;
+    for (int c = 0; c < n; c++)
+        if (mhz[c] > best) best = mhz[c];
     cpu_set_t set;
     CPU_ZERO(&set);
     int k = 0;
@@ -1145,6 +1238,34 @@ void plat_render_thread_pin(void) {
     LOG("[android] render thread on the %d fastest cores (%ld MHz): %s\n", k, best / 1000, r ? strerror(errno) : "ok");
 }
 
+static pthread_once_t g_eco_bg_once = PTHREAD_ONCE_INIT;
+static uint64_t g_eco_bg_mask;
+static int g_eco_bg_k;
+
+static void init_eco_bg_mask_once(void) {
+    long mhz[64] = {0};
+    int n = read_cpu_max_freqs(mhz);
+    eco_cpu_bg_mask(mhz, n, &g_eco_bg_mask, &g_eco_bg_k);
+}
+
+// Background shader compiler / translator thread setup when LARECOMP_ECO_CPU=1: lowers scheduling priority (nice +10)
+// and, on 3+ cluster SoCs, sets affinity to all non-prime cores (breaking out of the render thread's inherited
+// mid-only mask so compiles can spill onto little cores while staying strictly off the hot Prime core).
+void plat_eco_bg_thread(void) {
+    if (!plat_eco_cpu_on()) return;
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    pthread_once(&g_eco_bg_once, init_eco_bg_mask_once);
+    if (g_eco_bg_mask) {
+        cpu_set_t set;
+        mask_to_cpuset(g_eco_bg_mask, &set);
+        int r = sched_setaffinity(0, sizeof set, &set);
+        static atomic_int logged;
+        if (!atomic_exchange(&logged, 1))
+            LOG("[android] eco-cpu: background compiler threads nice +10, non-prime mask %#llx (%d cores): %s\n",
+                (unsigned long long)g_eco_bg_mask, g_eco_bg_k, r ? strerror(errno) : "ok");
+    }
+}
+
 void plat_thread_unpin(void) {
     if (g_pinned) sched_setaffinity(0, sizeof g_all_cores, &g_all_cores);
     uclamp_min_thread();
@@ -1153,21 +1274,37 @@ void plat_thread_unpin(void) {
 // The render thread on the cores whose clock is allowed higher right now (called on its presents; looks once a
 // second). HyperOS throttles the two prime cores hardest when the phone is hot - 1.69 GHz against 2.2-3.5 for the
 // other six (2026-10-31, TOTK in the woods with Game Space) - and the scheduler kept the render thread, the frame's
-// limit, on a prime core. The 8 Elite's cores are one design, only the clocks differ. Only while the prime cores are
-// held below the others; otherwise the thread may run anywhere, as before. LARECOMP_FOLLOW_CLOCK=0: off;
-// LARECOMP_AB=<frames>:followclk alternates it (side 0: anywhere).
+// limit, on a prime core. With LARECOMP_ECO_CPU=1 (default) on 3-cluster SoCs, keeps the render thread on the
+// middle/big cluster (second-highest max-freq cluster) rather than drifting back to all 8 cores or the single Prime.
+// LARECOMP_FOLLOW_CLOCK=0: off; LARECOMP_AB=<frames>:followclk alternates it (side 0: anywhere).
 void plat_render_follow_clock(void) {
     static int on = -1;
     if (on < 0) on = !getenv("LARECOMP_FOLLOW_CLOCK") || atoi(getenv("LARECOMP_FOLLOW_CLOCK"));
     if (!on) return;
     static uint64_t next;
-    static int applied = -1;  // (0: anywhere, 1: the faster cores)
+    static int applied = -1;  // (0: anywhere, 1: the faster / eco middle cluster cores)
     static cpu_set_t fast, any;
+    static uint64_t eco_mid_mask;
+    static long eco_mid_mhz;
+    static int eco_mid_k;
+    static bool eco_checked;
     extern int vk_ab(const char *what);
     int ab = vk_ab("followclk");
     uint64_t now = plat_now_ns();
     if (now >= next) {
         next = now + 1000000000ull;
+        if (!eco_checked) {
+            eco_checked = true;
+            const char *rb = getenv("LARECOMP_RENDER_BIG");
+            if (plat_eco_cpu_on() && !(rb && !atoi(rb))) {
+                long info_max[64] = {0};
+                int nc = read_cpu_max_freqs(info_max);
+                if (eco_cpu_mid_cluster(info_max, nc, &eco_mid_mask, &eco_mid_mhz, &eco_mid_k)) {
+                    LOG("[android] eco-cpu: follow-clock holding middle/big cluster mask %#llx (%d cores, %ld MHz)\n",
+                        (unsigned long long)eco_mid_mask, eco_mid_k, eco_mid_mhz);
+                }
+            }
+        }
         static long cap[64];
         static bool cap_read;
         if (!cap_read) {  // (exclude little in-order cores, e.g. Cortex-A520 cap=188 on Tensor G4, from the fast set)
@@ -1196,18 +1333,36 @@ void plat_render_follow_clock(void) {
         CPU_ZERO(&fast);
         CPU_ZERO(&any);
         int k = 0;
+        uint64_t online_mid = 0;
         for (int c = 0; c < n; c++) {
-            if (mx[c]) CPU_SET(c, &any);
+            if (mx[c]) {
+                CPU_SET(c, &any);
+                if (eco_mid_mask & (1ull << c)) online_mid |= 1ull << c;
+            }
             if ((cap[c] == 0 || cap[c] >= 512) && mx[c] && mx[c] >= best) { CPU_SET(c, &fast); k++; }
         }
-        // (the faster ones only when some cores are held at least 10% below them and they are more than two - not the
-        // prime pair alone when cool)
-        bool split = best && low && low < best * 9 / 10 && k > 2;
-        if (!split) fast = any;
+        bool use_eco = online_mid != 0;
+        if (use_eco) {
+            mask_to_cpuset(online_mid, &fast);
+            k = CPU_COUNT(&fast);
+        } else {
+            // (the faster ones only when some cores are held at least 10% below them and they are more than two - not the
+            // prime pair alone when cool)
+            bool split = best && low && low < best * 9 / 10 && k > 2;
+            if (!split) fast = any;
+            else k = CPU_COUNT(&fast);
+        }
         static long last_best, last_low;
         if (best != last_best || low != last_low) {
             static int nlog;
-            if (nlog++ < 40) LOG("[android] cpu clock caps: %ld..%ld MHz; render thread on %d cores\n", low / 1000, best / 1000, split ? k : CPU_COUNT(&any));
+            if (nlog++ < 40) {
+                if (use_eco)
+                    LOG("[android] cpu clock caps: %ld..%ld MHz; eco-cpu render mask %#llx (%d cores, %ld MHz cluster)\n",
+                        low / 1000, best / 1000, (unsigned long long)online_mid, k, eco_mid_mhz);
+                else
+                    LOG("[android] cpu clock caps: %ld..%ld MHz; render thread on %d cores\n",
+                        low / 1000, best / 1000, CPU_COUNT(&fast));
+            }
             last_best = best, last_low = low;
         }
         applied = -1;  // (re-applied below)

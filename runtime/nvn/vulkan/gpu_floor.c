@@ -29,6 +29,10 @@
 // LARECOMP_GPU_FLOOR=0 / 1 / auto (over the setting; a number 2-100: On, as that % of the highest clock where the
 //   kernel takes it - GMU DCVS - else the highest).
 // LARECOMP_GPU_FLOOR_BEAT=0: no beat (the constraint alone); LARECOMP_GPU_FLOOR_BEAT_MS=<n>: its period (8).
+// LARECOMP_GPUFLOOR_SMART=0: legacy miss-only auto mode (default 1: mode auto raises floor 1 only when recent GPU wait
+//   exceeds ~35% of elapsed frame time with hysteresis, and drops to floor 0 when CPU-bound or over thermal ceiling).
+// LARECOMP_GPUFLOOR_MAX_TEMP=<C or mC>: battery/chassis thermal ceiling for mode auto (default 44000 mC / 44 C, plus
+//   Android PowerManager SEVERE / headroom >= 1.0; 0 disables thermal ceiling).
 // LARECOMP_AB=<n>:gpufloor: on (the mode above, On if it is off) on side 1, off on side 0, every n frames.
 // LARECOMP_LOG_GPU_FLOOR=1: each change, and the GPU clock every 2 s (every 10 s while the floor is on, whatever the
 //   variable). A line "[gpufloor] clock N MHz ... floor 0/1" is what the phone A/B reads.
@@ -48,6 +52,7 @@
 #include <unistd.h>
 
 #include "vk.h"
+#include "gpu_floor_smart.h"
 #include "../../platform.h"
 #include "../../rt.h"
 #include "../../settings.h"
@@ -361,39 +366,68 @@ void vk_gpu_floor_frame(uint64_t frame) {
     else if (ab == 1 && mode == 0) mode = 1;
 
     // frames that missed their deadline (a present interval over the period by 12 %; a stall of 250 ms or more, a load
-    // or a pause, does not count)
+    // or a pause, does not count). With LARECOMP_GPUFLOOR_SMART=1 (default), mode auto also gates floor 1 on GPU-wait
+    // pressure (>= 35% of elapsed frame time, with hysteresis) and the battery/PowerManager thermal ceiling.
     static uint64_t last_ns, hold_until, dropped_at, hold = 300, misses_win;
     static unsigned win_n, win_miss;
     static int boost, cur_mode = -1;
+    static int smart_on = -1, max_temp_mc = -1;
+    static GpuFloorSmart smart;
+    if (smart_on < 0) {
+        const char *se = getenv("LARECOMP_GPUFLOOR_SMART");
+        smart_on = !se || !*se || atoi(se) != 0;
+        max_temp_mc = gpufloor_parse_max_temp_mc(getenv("LARECOMP_GPUFLOOR_MAX_TEMP"), GPUFLOOR_DEFAULT_MAX_TEMP_MC);
+    }
     uint64_t now = plat_now_ns();
+    extern uint64_t vk_cum_wait_ns(void);
+    int temp_mc = plat_batt_temp_mc();
+    int tstat = plat_thermal_status();
+    int hroom = plat_thermal_headroom_milli();
+    bool smart_changed = gpufloor_smart_update(&smart, now, vk_cum_wait_ns(), temp_mc, tstat, hroom, max_temp_mc);
+    bool auto_allow = !smart_on || gpufloor_smart_allow_auto(&smart);
+    if (smart_on && mode == 2 && smart_changed && log_on()) {
+        LOG("[gpufloor] smart gate: %s (gpuwait %u%%, batt %.1f C / max %.1f C, thermal %d)\n",
+            smart.temp_hot ? "thermal ceiling" : smart.gpu_bound ? "GPU-bound" : "CPU-bound",
+            smart.gpuwait_pct, temp_mc >= 0 ? temp_mc / 1000.0 : -1.0, max_temp_mc / 1000.0, tstat);
+    }
     if (last_ns && mode == 2) {
-        uint64_t dt = now - last_ns, period = framepace_period_ns();
-        bool miss = dt > period + period / 8 && dt < 250000000ull;
-        win_n++;
-        win_miss += miss;
-        if (miss) misses_win++;
-        if (win_n == 20) {
-            bool bad = win_miss >= 6;
-            if (!boost && bad) {
-                boost = 1;
-                if (dropped_at && frame - dropped_at < 300 && hold < 4800) hold *= 2;  // (the release did not hold)
-                else if (!dropped_at || frame - dropped_at >= 300) hold = 300;
-                hold_until = frame + hold;
-            } else if (boost && win_miss) {
-                hold_until = frame + hold;  // (still missing: not yet)
-            }
+        if (!auto_allow) {
+            // CPU-bound or over thermal ceiling: drop floor 0 cleanly without escalating Auto backoff.
+            boost = 0;
             win_n = win_miss = 0;
+        } else {
+            uint64_t dt = now - last_ns, period = framepace_period_ns();
+            bool miss = dt > period + period / 8 && dt < 250000000ull;
+            win_n++;
+            win_miss += miss;
+            if (miss) misses_win++;
+            if (win_n == 20) {
+                bool bad = win_miss >= 6;
+                if (!boost && bad) {
+                    boost = 1;
+                    if (dropped_at && frame - dropped_at < 300 && hold < 4800) hold *= 2;  // (the release did not hold)
+                    else if (!dropped_at || frame - dropped_at >= 300) hold = 300;
+                    hold_until = frame + hold;
+                } else if (boost && win_miss) {
+                    hold_until = frame + hold;  // (still missing: not yet)
+                }
+                win_n = win_miss = 0;
+            }
+            if (boost && frame >= hold_until) boost = 0, dropped_at = frame;
         }
-        if (boost && frame >= hold_until) boost = 0, dropped_at = frame;
     }
     last_ns = now;
     if (mode != 2) boost = 0, win_n = win_miss = 0;
-    bool want = mode == 1 || (mode == 2 && boost);
+    bool want = mode == 1 || (mode == 2 && boost && auto_allow);
 
     if (mode != cur_mode || want != (bool)atomic_load(&beat_wanted)) {
         if (log_on() || mode != cur_mode)
-            LOG("[gpufloor] mode %s, floor %s%s (frame %llu)\n", mode == 0 ? "off" : mode == 1 ? "on" : "auto", want ? "on" : "off",
-                mode == 2 && boost ? " (frames missing their deadline)" : "", (unsigned long long)frame);
+            LOG("[gpufloor] mode %s, floor %s%s (frame %llu, gpuwait %u%%)\n", mode == 0 ? "off" : mode == 1 ? "on" : "auto",
+                want ? "on" : "off",
+                mode == 2 && want ? " (GPU-bound, frames missing deadline)"
+                : mode == 2 && smart_on && smart.temp_hot ? " (thermal ceiling)"
+                : mode == 2 && smart_on && !smart.gpu_bound ? " (CPU-bound)" : "",
+                (unsigned long long)frame, smart.gpuwait_pct);
         cur_mode = mode;
     }
     atomic_store_explicit(&beat_wanted, want, memory_order_relaxed);
@@ -420,9 +454,9 @@ void vk_gpu_floor_frame(uint64_t frame) {
     uint64_t every = log_on() ? 2000000000ull : 10000000000ull;
     if ((want || log_on() || mode != 0) && now - last_log >= every) {
         last_log = now;
-        LOG("[gpufloor] clock %d MHz, floor %d (mode %s), %llu frames missed in all, %llu beats%s\n", gpu_clock_mhz(), want,
-            mode == 0 ? "off" : mode == 1 ? "on" : "auto", (unsigned long long)misses_win, (unsigned long long)beat_count,
-            beat_state < 0 ? ", beat off" : "");
+        LOG("[gpufloor] clock %d MHz, floor %d (mode %s), %llu frames missed in all, %llu beats, gpuwait %u%%%s\n",
+            gpu_clock_mhz(), want, mode == 0 ? "off" : mode == 1 ? "on" : "auto", (unsigned long long)misses_win,
+            (unsigned long long)beat_count, smart.gpuwait_pct, beat_state < 0 ? ", beat off" : "");
     }
 }
 #endif

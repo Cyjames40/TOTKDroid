@@ -18,6 +18,8 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include "../../platform/eco_cpu.h"
+#include "vc_coalesce.h"
 #endif
 
 #include "../../hle.h"
@@ -121,9 +123,10 @@ static uint64_t stat_gc_memo_hits;  // (gcopy_prepare: tables reused from the dr
 static uint64_t prof_set_tex, prof_set_def, prof_set_hash;  // (sets: stage_set's texture lookups, deferred bindings, hash + cache)
 static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre, prof_key, prof_dyn, prof_tex, prof_up, prof_gpu;
 static VkQueryPool prof_qp;
-static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
+static uint64_t cum_exec, cum_draws, cum_submits;  // (profiling) never reset: hitch log
+static _Atomic uint64_t cum_wait;
 #ifdef __ANDROID__
-uint64_t vk_cum_wait_ns(void) { return cum_wait; }  // (the performance overlay: time spent waiting on the GPU)
+uint64_t vk_cum_wait_ns(void) { return atomic_load_explicit(&cum_wait, memory_order_relaxed); }  // (overlay & gpufloor)
 #endif
 static uint32_t prof_dirty[4];  // (LARECOMP_VK_PROF) passes restarted: in-place read, feedback copy, unbound slot, other targets
 static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
@@ -519,9 +522,10 @@ void vk_wait_seq(uint64_t seq) {
 #ifdef __ANDROID__
     vk_wd_leave(wd_mark);
 #endif
-    stat_wait_ns += SDL_GetTicksNS() - t0;
-    cum_wait += SDL_GetTicksNS() - t0;
-    wait_account(SDL_GetTicksNS() - t0);
+    uint64_t wait_dt = SDL_GetTicksNS() - t0;
+    stat_wait_ns += wait_dt;
+    atomic_fetch_add_explicit(&cum_wait, wait_dt, memory_order_relaxed);
+    wait_account(wait_dt);
 #ifdef __ANDROID__
     if (vk_timing_trace_on()) vk_timing_trace_wait(VK_TIMING_TIMELINE, SDL_GetTicksNS() - t0);
 #endif
@@ -2288,12 +2292,25 @@ static void gate_refresh(void) {
         if (maps * 100 >= mx * 75) n = 1;
         else if (n > 2) n = 2;
     }
+    int temp_mc = -1, tstat = -1, hroom = -1;
+    if (plat_eco_cpu_on()) {
+        static bool eco_therm_hot;
+        temp_mc = plat_batt_temp_mc();
+        tstat = plat_thermal_status();
+        hroom = plat_thermal_headroom_milli();
+        n = eco_cpu_compile_slots(n, temp_mc, tstat, hroom, &eco_therm_hot);
+    }
     if (n < 1) n = 1;
     atomic_store(&g_gate_maps_tight, maps_tight);
     int was = atomic_exchange(&g_gate_slots, n);
     static int logged;  // (only this thread, one at a time: the exchange above)
-    if (n != was && (n < g_gate_workers || logged) && logged++ < 12)
-        LOG("[vk] compiles: %d at a time (MemAvailable %llu MB, maps %ld/%ld)\n", n, (unsigned long long)av, maps, mx);
+    if (n != was && (n < g_gate_workers || logged) && logged++ < 12) {
+        if (temp_mc >= 0 || tstat >= 0)
+            LOG("[vk] compiles: %d at a time (MemAvailable %llu MB, maps %ld/%ld, batt %.1f C, thermal %d)\n", n,
+                (unsigned long long)av, maps, mx, temp_mc >= 0 ? temp_mc / 1000.0 : -1.0, tstat);
+        else
+            LOG("[vk] compiles: %d at a time (MemAvailable %llu MB, maps %ld/%ld)\n", n, (unsigned long long)av, maps, mx);
+    }
 }
 #else
 static void gate_refresh(void) {}
@@ -2323,6 +2340,9 @@ static int gate_counted(void) {
 static void *worker(void *a) {
     (void)a;
     vk_fp_thread("vk-compile");  // (made from a game thread: its FPCR - vk_fpenv.h)
+#ifdef __ANDROID__
+    plat_eco_bg_thread();
+#endif
     pthread_mutex_lock(&jobs_lock);
     int wid = g_nworker_ids < GATE_MAX_WORKERS ? g_nworker_ids++ : -1;
     pthread_mutex_unlock(&jobs_lock);
@@ -2393,6 +2413,9 @@ static int tjobs_active;  // (translating now; tjobs_lock)
 static void *translator(void *a) {
     (void)a;
     vk_fp_thread("vk-translate");
+#ifdef __ANDROID__
+    plat_eco_bg_thread();
+#endif
     for (;;) {
         pthread_mutex_lock(&tjobs_lock);
         while (!tjobs_head) pthread_cond_wait(&tjobs_cond, &tjobs_lock);
@@ -2476,6 +2499,8 @@ static void start_workers(void) {
 #ifdef __ANDROID__
     n = cores / 2;
     if (n > 4) n = 4;  // leave CPU capacity for the game and Vulkan translation
+    bool eco_cpu = plat_eco_cpu_on();
+    if (eco_cpu && n > ECO_CPU_MAX_COMPILE_WORKERS) n = ECO_CPU_MAX_COMPILE_WORKERS;
 #endif
     const char *workers = getenv("LARECOMP_SHADER_WORKERS");
     if (workers) n = atoi(workers);
@@ -2485,6 +2510,9 @@ static void start_workers(void) {
 #ifdef __ANDROID__
     const char *gate = getenv("LARECOMP_COMPILE_GATE");  // (=0: off; an explicit worker count wins too)
     g_gate_off = n < 2 || workers || (gate && atoi(gate) == 0);
+    if (eco_cpu)
+        LOG("[vk] eco-cpu: %d background compiler worker%s (nice +10, non-prime affinity, thermal drop to 1 at >= 42 C / thermal >= 2)\n",
+            n, n == 1 ? "" : "s");
 #endif
     for (int i = 0; i < n; i++) { pthread_t t; if (pthread_create(&t, NULL, worker, NULL) == 0) pthread_detach(t); }
 }
@@ -2713,15 +2741,15 @@ bool renderer_origin_lower_left(void) { return nvn_window_origin() == 0; }
 void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     if (!prof) return;
     static uint64_t last_t, l_exec, l_wait, l_draws, l_subs;
-    uint64_t now = SDL_GetTicksNS();
+    uint64_t now = SDL_GetTicksNS(), cw = atomic_load_explicit(&cum_wait, memory_order_relaxed);
     if (last_t && now - last_t > 50000000) {
-        uint64_t dt = now - last_t, ex = cum_exec - l_exec, wt = cum_wait - l_wait;
+        uint64_t dt = now - last_t, ex = cum_exec - l_exec, wt = cw - l_wait;
         LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (of which GPU waits %.1f) + present %.1f + other %.1f; %llu draws, "
             "%llu submits, compiles %d pending\n", (unsigned long long)frame, dt / 1e6, ex / 1e6, wt / 1e6, present_ns / 1e6,
             ((double)dt - ex - present_ns) / 1e6, (unsigned long long)(cum_draws - l_draws), (unsigned long long)(cum_submits - l_subs),
             atomic_load(&stat_compiles));
     }
-    last_t = now; l_exec = cum_exec; l_wait = cum_wait; l_draws = cum_draws; l_subs = cum_submits;
+    last_t = now; l_exec = cum_exec; l_wait = cw; l_draws = cum_draws; l_subs = cum_submits;
 }
 
 const char *renderer_stats(void) {
@@ -10137,13 +10165,24 @@ static int vc_pend_cmp(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+#ifdef __ANDROID__
+static bool vc_gap_has_cooled_cb(uint64_t start_off, uint64_t end_off, void *ctx) {
+    (void)ctx;
+    return plat_wt_has_cooled_in_range(VC_BASE + start_off, VC_BASE + end_off);
+}
+#endif
+
 // At submission (vk_submit_extra, before the upload buffer closes): the pages the CPU wrote in the ranges this
 // submission draws from - one write tracking query per run of nearby ranges (a query costs about as much as scanning
 // ~64 pages: ranges closer than that share one) - and their copies into the cache, ahead of the draws.
+// LARECOMP_VC_SMART_COALESCE=0: legacy gap=0 when hot cooldown is active (default 1: coalesce across gaps <= 64 pages
+// unless the gap contains a cooled hot page).
 void vc_flush(void) {
     if (!vc_npend) return;
     qsort(vc_pend, (size_t)vc_npend, sizeof vc_pend[0], vc_pend_cmp);
 #ifdef __ANDROID__
+    static int smart_coalesce = -1;
+    if (smart_coalesce < 0) smart_coalesce = vc_smart_coalesce_env_on(getenv("LARECOMP_VC_SMART_COALESCE")) ? 1 : 0;
     uint32_t hot_cd = plat_wt_hot_cooldown();
     uint32_t frame_id = (uint32_t)renderer_present_count() + 1u;
     if (hot_cd) plat_wt_set_frame(frame_id);
@@ -10152,14 +10191,19 @@ void vc_flush(void) {
     static uint64_t pages[4096];
     uint64_t t0 = SDL_GetTicksNS();
     uint64_t gap = 64 * VC_PAGE;
-#ifdef __ANDROID__
-    if (hot_cd) gap = 0;  // avoid re-protecting bypassed hot ranges or unrelated CPU data in gaps
-#endif
     for (int i = 0; i < vc_npend;) {
         uint64_t lo = vc_tab[vc_pend[i]].lo, hi = vc_tab[vc_pend[i]].hi;
         int j = i + 1;
+#ifdef __ANDROID__
+        for (; j < vc_npend && vc_coalesce_should_merge(hi, vc_tab[vc_pend[j]].lo, gap, hot_cd != 0,
+                                                        smart_coalesce != 0, vc_gap_has_cooled_cb, NULL);
+             j++) {
+            if (vc_tab[vc_pend[j]].hi > hi) hi = vc_tab[vc_pend[j]].hi;
+        }
+#else
         for (; j < vc_npend && vc_tab[vc_pend[j]].lo <= hi + gap; j++)
             if (vc_tab[vc_pend[j]].hi > hi) hi = vc_tab[vc_pend[j]].hi;
+#endif
         uint64_t pg = VC_PAGE;
         int n = plat_written_pages(VC_BASE + lo, hi - lo, pages, 4096, &pg);
         prof_vc_queries++;

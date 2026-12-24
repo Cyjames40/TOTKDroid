@@ -127,6 +127,15 @@ void plat_wt_note_hot_bypass(void);
 void plat_wt_cooldown_range(uint64_t addr, uint64_t size, uint32_t until_frame);
 int plat_wt_check_range(uint64_t addr, uint64_t size, uint32_t frame);
 uint32_t plat_wt_range_cool_until(uint64_t addr, uint64_t size, uint32_t frame);
+bool plat_wt_has_cooled_in_range(uint64_t start_page, uint64_t end_page);
+// Battery/chassis temperature (millidegrees C, -1 if unavailable) from Android BatteryManager with sysfs battery
+// fallback (never CPU/GPU die zones), plus latest Android PowerManager thermal status and headroom (* 1000).
+int plat_batt_temp_mc(void);
+int plat_thermal_status(void);
+int plat_thermal_headroom_milli(void);
+// LARECOMP_ECO_CPU (default 1 on Android; 0 off): middle/big cluster render affinity and throttled background compiles.
+bool plat_eco_cpu_on(void);
+void plat_eco_bg_thread(void);
 #endif
 #endif
 

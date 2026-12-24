@@ -1,0 +1,102 @@
+// GPU-bound-only gating & thermal ceiling state machine for gpu_floor.c mode auto (LARECOMP_GPUFLOOR_SMART).
+// Pure header shared by runtime/nvn/vulkan/gpu_floor.c and unit tests.
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+enum {
+    GPUFLOOR_GW_ENTER_PCT = 35u,          // raise allowed when recent GPU wait >= 35% of elapsed time
+    GPUFLOOR_GW_EXIT_PCT = 22u,           // drop to floor 0 once GPU wait < 22% ...
+    GPUFLOOR_GW_EXIT_WINDOWS = 2u,        // ... for 2 consecutive windows (~1.0 s hysteresis)
+    GPUFLOOR_DEFAULT_MAX_TEMP_MC = 44000, // 44 C default battery/chassis thermal ceiling (millidegrees C)
+    GPUFLOOR_TEMP_HYST_MC = 2000,         // 2 C cool-down hysteresis before re-allowing floor
+    GPUFLOOR_THERM_STATUS_HOT = 3,        // Android PowerManager THERMAL_STATUS_SEVERE (3)
+    GPUFLOOR_HEADROOM_HOT_MILLI = 1000,   // PowerManager thermal headroom >= 1.00 (throttling begins)
+    GPUFLOOR_HEADROOM_COOL_MILLI = 850,   // hysteresis cool-down for thermal headroom (<= 0.85)
+};
+
+#define GPUFLOOR_GW_WINDOW_NS 500000000ull  // 500 ms measurement window
+
+// Parses LARECOMP_GPUFLOOR_MAX_TEMP: accepts either Celsius (1..200 -> *1000 mC) or millidegrees (>200).
+// <= 0 disables the thermal ceiling; NULL/empty returns default_mc.
+static inline int gpufloor_parse_max_temp_mc(const char *env_val, int default_mc) {
+    if (!env_val || !*env_val) return default_mc;
+    char *end = NULL;
+    long v = strtol(env_val, &end, 10);
+    if (end == env_val) return default_mc;
+    if (v <= 0) return 0;
+    if (v <= 200) return (int)(v * 1000L);
+    if (v > 200000) return 200000;
+    return (int)v;
+}
+
+typedef struct {
+    uint64_t win_start_ns;
+    uint64_t win_start_wait_ns;
+    unsigned gpuwait_pct;    // most recent 500 ms window GPU wait percentage (0..100)
+    unsigned low_streak;     // consecutive windows below GPUFLOOR_GW_EXIT_PCT
+    bool gpu_bound;          // hysteresis-filtered GPU-bound pressure state
+    bool temp_hot;           // hysteresis-filtered thermal ceiling exceeded state
+} GpuFloorSmart;
+
+// Updates rolling GPU-wait percentage and battery/PowerManager thermal ceiling hysteresis.
+// batt_temp_mc: battery/chassis temperature in millidegrees C (< 0 if unavailable).
+// therm_status: Android PowerManager thermal status (< 0 if unavailable, 3 = SEVERE).
+// headroom_milli: Android PowerManager thermal headroom * 1000 (< 0 if unavailable, 1000 = 1.0).
+// max_temp_mc: battery ceiling in millidegrees C (<= 0 disables thermal ceiling completely).
+// Returns true when gpu_bound or temp_hot changes state.
+static inline bool gpufloor_smart_update(GpuFloorSmart *s, uint64_t now_ns, uint64_t cum_wait_ns, int batt_temp_mc,
+                                         int therm_status, int headroom_milli, int max_temp_mc) {
+    if (!s) return false;
+    bool prev_gb = s->gpu_bound;
+    bool prev_hot = s->temp_hot;
+
+    if (!s->win_start_ns) {
+        s->win_start_ns = now_ns;
+        s->win_start_wait_ns = cum_wait_ns;
+    } else if (now_ns >= s->win_start_ns && now_ns - s->win_start_ns >= GPUFLOOR_GW_WINDOW_NS) {
+        uint64_t dt = now_ns - s->win_start_ns;
+        uint64_t dw = cum_wait_ns >= s->win_start_wait_ns ? cum_wait_ns - s->win_start_wait_ns : 0;
+        unsigned pct = dt ? (unsigned)((dw * 100ull) / dt) : 0u;
+        if (pct > 100u) pct = 100u;
+        s->gpuwait_pct = pct;
+        s->win_start_ns = now_ns;
+        s->win_start_wait_ns = cum_wait_ns;
+
+        if (pct >= GPUFLOOR_GW_ENTER_PCT) {
+            s->gpu_bound = true;
+            s->low_streak = 0;
+        } else if (pct < GPUFLOOR_GW_EXIT_PCT) {
+            if (s->gpu_bound && ++s->low_streak >= GPUFLOOR_GW_EXIT_WINDOWS) {
+                s->gpu_bound = false;
+                s->low_streak = 0;
+            }
+        } else {
+            s->low_streak = 0;  // deadband [22%, 35%): hold current state without oscillating
+        }
+    }
+
+    if (max_temp_mc <= 0) {
+        s->temp_hot = false;
+    } else {
+        bool hit_temp = batt_temp_mc >= max_temp_mc;
+        bool hit_pm = therm_status >= GPUFLOOR_THERM_STATUS_HOT || headroom_milli >= GPUFLOOR_HEADROOM_HOT_MILLI;
+        if (!s->temp_hot) {
+            if (hit_temp || hit_pm) s->temp_hot = true;
+        } else {
+            int cool_mc = max_temp_mc > GPUFLOOR_TEMP_HYST_MC ? max_temp_mc - GPUFLOOR_TEMP_HYST_MC : 0;
+            bool cool_temp = batt_temp_mc < 0 || batt_temp_mc <= cool_mc;
+            bool cool_pm = (therm_status < 0 || therm_status < GPUFLOOR_THERM_STATUS_HOT) &&
+                           (headroom_milli < 0 || headroom_milli <= GPUFLOOR_HEADROOM_COOL_MILLI);
+            if (cool_temp && cool_pm) s->temp_hot = false;
+        }
+    }
+
+    return s->gpu_bound != prev_gb || s->temp_hot != prev_hot;
+}
+
+static inline bool gpufloor_smart_allow_auto(const GpuFloorSmart *s) {
+    return s && s->gpu_bound && !s->temp_hot;
+}
