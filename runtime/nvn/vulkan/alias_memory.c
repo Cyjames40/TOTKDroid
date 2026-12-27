@@ -54,6 +54,8 @@ static uint64_t budget(void) {
     return (uint64_t)mb << 20;
 }
 
+uint64_t vk_vamm_budget_bytes(void) { return budget(); }
+
 static bool place_chunk(unsigned i) {
     AliasChunk *c = &chunks[i];
     uint64_t base = ALIAS_BASE + i * ALIAS_CHUNK;

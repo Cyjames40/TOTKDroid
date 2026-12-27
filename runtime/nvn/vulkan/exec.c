@@ -21,6 +21,7 @@
 #include "../../platform/eco_cpu.h"
 #include "vc_coalesce.h"
 #endif
+#include "heap_vb_policy.h"
 
 #include "../../hle.h"
 #include "../../kernel.h"
@@ -111,6 +112,8 @@ static void break_flush(void) {
     brk_rows = 0, brk_other = 0;
 }
 static uint64_t stat_upload_bytes;
+static uint64_t stat_vb_direct_bytes, stat_vb_vcache_bytes, stat_vc_refresh_bytes, stat_vb_ring_bytes, stat_ubo_ring_bytes;
+static uint64_t stat_async_skip_blended;
 static uint64_t stat_cb_bytes[2], stat_cb_n[2], stat_cb_copied, stat_cbwin;  // (LARECOMP_LOG_CBUF_BYTES: game constant buffers bound,
                                                                  // fixed [0] / dynamically indexed [1], and bytes copied)
 static uint64_t stat_pipe_binds, stat_set_binds;  // (graphics draws: pipelines / descriptor sets bound)
@@ -1969,6 +1972,8 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) prof_gcopy_alias[(addr - ALIAS_BASE) >> 28] += size;
     if (gcopy[slot].seq != seq && gcopy_nactive < GCOPY_TAB) gcopy_active[gcopy_nactive++] = (uint16_t)slot;
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+    if (kind == GC_VTX) stat_vb_ring_bytes += size;
+    else stat_ubo_ring_bytes += size;
     static int log_copy = -1, logged_copy;
     if (log_copy < 0) log_copy = getenv("LARECOMP_LOG_GUEST_COPY") != NULL;
     static long log_copy_from = -1;
@@ -2282,18 +2287,23 @@ static void gate_refresh(void) {
     if (!atomic_compare_exchange_strong(&g_gate_t, &last, now ? now : 1)) return;  // (another worker is reading them)
     long mx = 0, maps = gate_maps(&mx);
     uint64_t av = gate_mem_avail_mb();
-    int n = g_gate_workers;
+    static long env_one_mb = -1;
+    if (env_one_mb < 0) {
+        const char *e = getenv("LARECOMP_GATE_ONE_MB");
+        long v = e ? atol(e) : 0;
+        env_one_mb = v > 0 ? v : 0;
+    }
+    bool eco_on = plat_eco_cpu_on();
     // (Mali pipelines take ~0.4 MB vs Turnip's hundreds of MB; holding to 1 under 600 MB stalled all 3 other workers
     // behind a single cold shaderc compile in Lookout Landing while MemAvailable sat at ~500-580 MB on a 16 GB phone)
-    uint64_t one_mb = g_vk.props.vendorID == 0x13B5 ? 300 : 600;
-    if (av) n = av < one_mb ? 1 : av < 1200 && n > 2 ? 2 : n;
+    int n = eco_cpu_gate_mem_slots(g_gate_workers, av, g_vk.props.vendorID == 0x13B5, eco_on, env_one_mb);
     bool maps_tight = mx > 0 && maps >= 0 && maps * 100 >= mx * 60;
     if (maps_tight) {
         if (maps * 100 >= mx * 75) n = 1;
         else if (n > 2) n = 2;
     }
     int temp_mc = -1, tstat = -1, hroom = -1;
-    if (plat_eco_cpu_on()) {
+    if (eco_on) {
         static bool eco_therm_hot;
         temp_mc = plat_batt_temp_mc();
         tstat = plat_thermal_status();
@@ -2305,9 +2315,10 @@ static void gate_refresh(void) {
     int was = atomic_exchange(&g_gate_slots, n);
     static int logged;  // (only this thread, one at a time: the exchange above)
     if (n != was && (n < g_gate_workers || logged) && logged++ < 12) {
-        if (temp_mc >= 0 || tstat >= 0)
-            LOG("[vk] compiles: %d at a time (MemAvailable %llu MB, maps %ld/%ld, batt %.1f C, thermal %d)\n", n,
-                (unsigned long long)av, maps, mx, temp_mc >= 0 ? temp_mc / 1000.0 : -1.0, tstat);
+        if (temp_mc >= 0 || tstat >= 0 || hroom >= 0)
+            LOG("[vk] compiles: %d at a time (MemAvailable %llu MB, maps %ld/%ld, batt %.1f C, thermal %d, headroom %.2f)\n", n,
+                (unsigned long long)av, maps, mx, temp_mc >= 0 ? temp_mc / 1000.0 : -1.0, tstat,
+                hroom >= 0 ? hroom / 1000.0 : -1.0);
         else
             LOG("[vk] compiles: %d at a time (MemAvailable %llu MB, maps %ld/%ld)\n", n, (unsigned long long)av, maps, mx);
     }
@@ -2760,12 +2771,18 @@ const char *renderer_stats(void) {
         LOG("\n");
     }
     snprintf(stats_text, sizeof stats_text,
-             "%llu draws, %llu skipped, %llu passes, %llu dispatches (%llu chained), %llu flushes, wait %.0fms, compile %d (waited %.0fms), fbcopy %llu (read %llu, breaks %llu), upload %.1fMB, binds %llu pipe %llu sets",
+             "%llu draws, %llu skipped, %llu passes, %llu dispatches (%llu chained), %llu flushes, wait %.0fms, compile %d (waited %.0fms), fbcopy %llu (read %llu, breaks %llu), upload %.1fMB (vb/ib dir %.1fMB vc %.1fMB/ref %.1fMB ring %.1fMB, ubo %.1fMB), binds %llu pipe %llu sets",
              (unsigned long long)stat_draws, (unsigned long long)stat_skipped, (unsigned long long)stat_passes,
              (unsigned long long)stat_dispatches, (unsigned long long)stat_dchained, (unsigned long long)stat_flushes, (double)stat_wait_ns / 1e6,
              atomic_exchange(&stat_compiles, 0), (double)stat_build_wait_ns / 1e6, (unsigned long long)stat_feedback_copies, (unsigned long long)stat_feedback_reads, (unsigned long long)stat_inplace_breaks, (double)stat_upload_bytes / 1048576.0,
+             (double)stat_vb_direct_bytes / 1048576.0, (double)stat_vb_vcache_bytes / 1048576.0, (double)stat_vc_refresh_bytes / 1048576.0, (double)stat_vb_ring_bytes / 1048576.0, (double)stat_ubo_ring_bytes / 1048576.0,
              (unsigned long long)stat_pipe_binds, (unsigned long long)stat_set_binds);
+    if (stat_async_skip_blended) {
+        size_t an = strlen(stats_text);
+        snprintf(stats_text + an, sizeof stats_text - an, ", async-skip %llu", (unsigned long long)stat_async_skip_blended);
+    }
     stat_feedback_copies = stat_feedback_reads = stat_inplace_breaks = stat_upload_bytes = stat_build_wait_ns = stat_pipe_binds = stat_set_binds = 0;
+    stat_vb_direct_bytes = stat_vb_vcache_bytes = stat_vc_refresh_bytes = stat_vb_ring_bytes = stat_ubo_ring_bytes = stat_async_skip_blended = 0;
     break_flush();
     up_log();
     {   // (vk_divisor.h) instance divisors above 1 since the start, when they change
@@ -5799,11 +5816,17 @@ static void build_pipeline(void *arg) {
 // lake) left what is on screen now - the water surface - behind builds for things already passed. Builds no draw
 // asks for again drift to the back. Mali by default (where measured); LARECOMP_BUILD_BUMP=1 / 0: on / off on any GPU;
 // LARECOMP_AB=<n>:bump.
+static int async_skip_blended_mode(void) {
+    static int mode = -1;
+    if (mode < 0) mode = async_skip_blended_mode_parse(getenv("LARECOMP_ASYNC_SKIP_BLENDED"));
+    return mode;
+}
+
 static bool build_bump_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("LARECOMP_BUILD_BUMP");
-        on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+        on = e ? atoi(e) != 0 : (g_vk.props.vendorID == 0x13B5 || async_skip_blended_mode() > 0);
     }
     int ab = AB("bump");
     return ab >= 0 ? ab == 1 : on;
@@ -7338,6 +7361,14 @@ static bool gmem_coherent;
 #ifdef __ANDROID__
 static bool gmem_file;    // (placed through a shared file / the driver's map moved: Driver compatibility's heap_file)
 static _Atomic bool gmem_placed;  // (gmem_buf is the guest heap itself, usable as a uniform buffer: vk_heap_place)
+static bool gmem_alias_vcache;    // (placed heap on <10 GB RAM where vk_vamm is off: alias-only write tracking + vcache)
+static bool heap_direct_vb_on(void) {
+    static int on = -1;
+    if (on < 0) on = heap_direct_vb_env_on(getenv("LARECOMP_HEAP_DIRECT_VB")) ? 1 : 0;
+    return on != 0;
+}
+static bool heap_alias_vcache_active(void) { return gmem_alias_vcache && atomic_load_explicit(&gmem_placed, memory_order_relaxed); }
+static void vc_reprobe_after_heap_place(void);
 #endif
 
 // Non-coherent host-imported heap (Mali: memory type 0xb is DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED without
@@ -7680,6 +7711,7 @@ static VkSpan cbwin_base_copy(uint64_t addr, uint64_t size, uint64_t win_lo, uin
     if (can_cache && cbwin_base_lookup(&g_cbwin_cache, seq, addr, size, win_lo, win_hi, &s)) return s;
     s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
     stat_cb_copied += size;
+    stat_ubo_ring_bytes += size;
     if (cbwin_read_end_ok(gen, can_cache))
         cbwin_base_insert(&g_cbwin_cache, seq, addr, size, win_lo, win_hi, s);
     return s;
@@ -8371,6 +8403,19 @@ placed_ahb:  // (MEMFD_FAILED: the heap as an Android hardware buffer)
         (unsigned)mp.memoryTypes[type].propertyFlags,
         gmem_bda ? "by pointer" : gwin_mode ? "through windows of a storage buffer" : "through a storage buffer",
         (unsigned long long)(g_vk.props.limits.maxStorageBufferRange >> 20));
+    {
+        if (heap_alias_vcache_should_enable(heap_direct_vb_on(), true, hch_size != 0, g_vk.host_import,
+                                            vc_alias_on(), vk_vamm_budget_bytes())) {
+            // Strictly track [ALIAS_BASE, ALIAS_BASE + ALIAS_SIZE) (1 GB below HEAP_BASE): never touches the GPU-placed
+            // heap mapping, and lets vcache + hot-page cooldown cache TOTK's alias-region vertex/index buffers on 8 GB
+            // devices where vk_vamm is disabled (slashing ~2.5 GB/2s ring uploads down to dirty-page refreshes only).
+            plat_write_tracking_enable(ALIAS_BASE, ALIAS_BASE + ALIAS_SIZE);
+            gmem_alias_vcache = true;
+            vc_reprobe_after_heap_place();
+            LOG("[vk] placed-heap alias vertex cache enabled on %#llx..%#llx (LARECOMP_HEAP_DIRECT_VB=1)\n",
+                (unsigned long long)ALIAS_BASE, (unsigned long long)(ALIAS_BASE + ALIAS_SIZE));
+        }
+    }
     return true;
 }
 #undef NOT_PLACED
@@ -9857,9 +9902,9 @@ static void gcopy_prepare_(unsigned stage_mask, bool store) {
 // Device-local bytes kept; the least recently used go first. 768 MB, or a twelfth of the RAM on low-RAM devices (~280 MB on a
 // 4 GB phone: a Galaxy Tab A9+, 3.4 GB, ran out of memory loading the world with 928 MB of GPU memory, 2026-11-08).
 // LARECOMP_VC_BUDGET_MB=<n>: that many.
+static uint64_t vc_budget_val;
 static uint64_t vc_budget(void) {
-    static uint64_t b;
-    if (!b) {
+    if (!vc_budget_val) {
         const char *e = getenv("LARECOMP_VC_BUDGET_MB");
         long total_kb = 0;
         FILE *f = fopen("/proc/meminfo", "r");
@@ -9867,12 +9912,17 @@ static uint64_t vc_budget(void) {
             if (fscanf(f, "MemTotal: %ld kB", &total_kb) != 1) total_kb = 0;
             fclose(f);
         }
-        b = g_vk.host_import ? (512ull << 20) : (768ull << 20);
-        if (vk_low_ram() && total_kb > 0 && (uint64_t)total_kb * 1024 / 12 < b) b = (uint64_t)total_kb * 1024 / 12;
-        if (e && atol(e) > 0) b = (uint64_t)atol(e) << 20;
-        LOG("[vk] buffer cache: up to %llu MB on the GPU\n", (unsigned long long)(b >> 20));
+#ifdef __ANDROID__
+        bool placed = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
+#else
+        bool placed = false;
+#endif
+        vc_budget_val = heap_vc_budget_bytes(placed, g_vk.host_import, vk_low_ram(),
+                                             total_kb > 0 ? (uint64_t)total_kb * 1024ull : 0ull,
+                                             e ? atol(e) : 0L);
+        LOG("[vk] buffer cache: up to %llu MB on the GPU\n", (unsigned long long)(vc_budget_val >> 20));
     }
-    return b;
+    return vc_budget_val;
 }
 #define VC_BUDGET vc_budget()
 // (frame: the presented frame it was last drawn from. An entry drawn from in this frame or the last isn't evicted: with
@@ -9937,11 +9987,22 @@ static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it
 // texture upload checks (vk_pages_changed) share them. Each write tracking query resets the OS bits, so every query
 // stamps the pages it saw written with a new generation, and each user compares against the generation it last saw.
 static int pt_state = -1;  // 1: tracking, 0: none
+#ifdef __ANDROID__
+static void vc_reprobe_after_heap_place(void) {
+    if (pt_state == 0) pt_state = -1;
+    if (vc_on == 0) vc_on = -1;
+    vc_budget_val = 0;
+}
+#endif
 static bool pt_init(void) {
     if (pt_state >= 0) return pt_state;
     uint64_t pg = VC_PAGE, one;
-    // (is there write tracking? the heap in blocks tracks only the region below the heap: asked there)
-    uint64_t probe = hch_size && VC_TRACK_LO < HEAP_BASE ? VC_TRACK_LO : HEAP_BASE;
+    // (is there write tracking? the heap in blocks or placed-heap alias cache tracks only the region below the heap)
+#ifdef __ANDROID__
+    uint64_t probe = ((hch_size || heap_alias_vcache_active()) && VC_TRACK_LO < HEAP_BASE) ? VC_TRACK_LO : HEAP_BASE;
+#else
+    uint64_t probe = HEAP_BASE;
+#endif
     int n = plat_written_pages(probe, VC_PAGE, &one, 1, &pg);
     pt_state = n >= 0 && pg == VC_PAGE;
     if (!pt_state) { LOG("[vk] no page write tracking (%d, page %llu)\n", n, (unsigned long long)pg); return false; }
@@ -10043,16 +10104,17 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     }
 #ifdef __ANDROID__
     bool cpu_fill = !gmem_buf && gcopy_mode;  // (Qualcomm's driver: filled from the CPU - vc_flush)
-    // (the heap in blocks or host-imported, no placed maps for the physical memory region: that region's ranges filled
-    // from the CPU, by the write tracking turned on for it; the heap's as with any placed heap)
-    bool alias_fill = gmem_buf && (hch_size || g_vk.host_import);
+    bool placed_alias = gmem_buf && heap_alias_vcache_active();
+    // (the heap in blocks, host-imported, or placed heap without vk_vamm: the physical memory region below the heap
+    // is filled from the CPU by write tracking; the placed heap itself is read in place via heap_at)
+    bool alias_fill = gmem_buf && (hch_size || g_vk.host_import || placed_alias);
 #else
-    bool cpu_fill = false, alias_fill = false;
+    bool cpu_fill = false, placed_alias = false, alias_fill = false;
 #endif
     if (!vc_on || (!gmem_buf && !cpu_fill)) return false;
     if (size > VC_MAX_RANGE) { prof_vc_why[0] += size; return false; }
     // (the heap; with CPU fills also the physical memory region, where TOTK keeps its vertices - VC_BASE)
-    bool in_heap = addr >= HEAP_BASE && addr + size <= HEAP_BASE + (gmem_buf ? gmem_size : HEAP_MAX);
+    bool in_heap = !placed_alias && addr >= HEAP_BASE && addr + size <= HEAP_BASE + (gmem_buf ? gmem_size : HEAP_MAX);
     bool in_alias = (cpu_fill || alias_fill) && vc_alias_on() && addr >= ALIAS_BASE && addr + size <= ALIAS_BASE + ALIAS_SIZE && ALIAS_BASE >= VC_BASE;
     if (!in_heap && !in_alias) { prof_vc_why[1] += size; return false; }
     uint64_t lo = (addr - VC_BASE) & ~(VC_PAGE - 1), hi = (addr - VC_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
@@ -10239,6 +10301,7 @@ void vc_flush(void) {
                 o += cp[k].size;
             }
             copy_buffer(cb, sp.buf, e->buf, (uint32_t)nc, cp);
+            stat_vc_refresh_bytes += tot;
         }
         for (int k = 0; k < nc; k++) prof_vc_copied += cp[k].size;
         e->gen = g;
@@ -10280,26 +10343,32 @@ static bool vc_any_gpu(uint64_t addr, uint64_t size) {
     return false;
 }
 
-static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+// Returns: 0 = not bound (copy fallback), 1 = zero-copy direct (gmem_buf / vk_vamm), 2 = device-local vcache.
+static int guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     static int copy = -1;
     if (copy < 0) copy = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;
 #ifdef __ANDROID__
-    if (!copy && vk_vamm_buffer(addr, size, buf, off)) return true;
+    if (!copy && vk_vamm_buffer(addr, size, buf, off)) return 1;
 #endif
-    if (copy) return false;
+    if (copy) return 0;
 #ifdef __ANDROID__
-    if (gcopy_mode && !gmem_buf) return vcache_lookup(addr, size, buf, off);  // (heap or physical memory region; else copied)
-    if ((hch_size || g_vk.host_import) && addr < HEAP_BASE) return vcache_lookup(addr, size, buf, off);
+    if (gcopy_mode && !gmem_buf) return vcache_lookup(addr, size, buf, off) ? 2 : 0;  // (heap or physical memory region; else copied)
+    if ((hch_size || g_vk.host_import || heap_alias_vcache_active()) && addr < HEAP_BASE)
+        return vcache_lookup(addr, size, buf, off) ? 2 : 0;
 #endif
-    if (addr < HEAP_BASE) return false;
+    if (addr < HEAP_BASE) return 0;
     if (addr + size > HEAP_BASE + gmem_size && kernel_heap_size() != gmem_tried) { gmem_tried = kernel_heap_size(); gmem_info(); }
-    if (!gmem_buf || addr + size > HEAP_BASE + gmem_size) return false;
-    if (!hch_size && vcache_lookup(addr, size, buf, off)) return true;  // (in blocks: the heap read in place, untracked)
+    if (!gmem_buf || addr + size > HEAP_BASE + gmem_size) return 0;
+#ifdef __ANDROID__
+    if (!hch_size && !heap_alias_vcache_active() && vcache_lookup(addr, size, buf, off)) return 2;
+#else
+    if (vcache_lookup(addr, size, buf, off)) return 2;
+#endif
     if ((gmem_coherent || hch_size || vc_any_gpu(addr, size)) && heap_at(addr - HEAP_BASE, size, buf, off)) {
         gmem_note_read(addr, size);
-        return true;
+        return 1;
     }
-    return false;
+    return 0;
 }
 
 static VkObjectCache compute_cache;  // (compute programs below)
@@ -10392,11 +10461,13 @@ void vk_exec_reset(void) {
     g_inplace_copy = -1;  // (the next boot reads the setting again: resolve_feedback)
 #ifdef __ANDROID__
     gmem_placed = gmem_file = false;
+    gmem_alias_vcache = false;
     gmem_bda = 0;
     gwin_mode = false;  // (from BOTWRecomp 7845d58)
     gfast_win = (VkDescriptorBufferInfo){0};
     gcopy_mode = !g_vk.host_import && !getenv("LARECOMP_VK_NO_GCOPY");  // (until the next heap is placed: vk_heap_place)
     gres_reset();  // (the arena's resident ranges: keyed by the old heap's addresses)
+    vc_reprobe_after_heap_place();
 #endif
     for (int i = 0; i < VC_TAB; i++)  // (the vertex cache: copies of the old pages)
         if (vc_tab[i].buf) vmaDestroyBuffer(g_vk.vma, vc_tab[i].buf, vc_tab[i].mem);
@@ -11362,11 +11433,13 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
     bool keep = false;  // (a target built once and kept: wait for the shader and pipeline - wait_built)
+    bool async_skip_relaxed = false;
     {   // (the same targets as the previous draw, same frame: their answer again - reading 6 texture objects a draw
         // showed up)
         static NvnTexture *kc[8], *kd;
         static int kn = -1;
-        static bool kkeep;
+        static bool kkeep_strict, kkeep_nodepth;
+        static uint8_t kcolor_mask;
         static uint64_t kframe = ~0ull;
         uint64_t frame = renderer_present_count();
         if (kn != st.rt.ncolor || memcmp(kc, st.rt.color, sizeof kc) || kd != st.rt.depth || kframe != frame) {
@@ -11374,24 +11447,31 @@ static void draw_(CmdRec *r, bool indexed) {
             memcpy(kc, st.rt.color, sizeof kc);
             kd = st.rt.depth;
             kframe = frame;
-            kkeep = !st.rt.depth && st.rt.ncolor && wait_no_depth();
+            kkeep_nodepth = !st.rt.depth && st.rt.ncolor && wait_no_depth();
+            kkeep_strict = false;
+            kcolor_mask = 0;
             for (int i = 0; i < st.rt.ncolor; i++) {  // (every target: rt_one_off records each one's frame)
+                if (st.rt.color[i] && i < 8) kcolor_mask |= (uint8_t)(1u << i);
                 bool once = rt_one_off(st.rt.color[i], frame);
-                kkeep |= rt_is_persistent(st.rt.color[i]) | (once && !st.rt.depth);
-                kkeep |= st.rt.depth && rt_small_offscreen(st.rt.color[i]);
+                kkeep_strict |= rt_is_persistent(st.rt.color[i]) | (once && !st.rt.depth);
+                kkeep_strict |= st.rt.depth && rt_small_offscreen(st.rt.color[i]);
             }
         }
-        keep = kkeep;
         // A draw with neither depth nor stencil test is a screen pass even with the depth buffer still bound - TOTK's
         // final composite (scene + bloom into a second target, then copied back) is one: skipped while its pipeline
-        // built, the copy-back pasted that target's stale contents (an earlier frame's, or an aliased target's) over the
-        // frame - a dark slab across the sky for a frame (Mali, 2026-11-26).
-        if (!keep && st.rt.depth && st.rt.ncolor && !st.ds[0] && !st.ds[3] && wait_no_depth()) keep = true;
+        // built, the copy-back pasted that target's stale contents over the frame. However, blended overlays/VFX
+        // (combat sparks, flashes, trails, particles) on every-frame targets can safely skip 1 frame while building
+        // in the background instead of stalling the render thread for 200-450 ms (LARECOMP_ASYNC_SKIP_BLENDED=1).
+        bool nodepth_draw = kkeep_nodepth || (st.rt.depth && st.rt.ncolor && !st.ds[0] && !st.ds[3] && wait_no_depth());
+        bool blended = (st.color_state[0] & kcolor_mask) != 0;
+        async_skip_relaxed = async_skip_nodepth_allow(async_skip_blended_mode(), kkeep_strict, nodepth_draw, blended);
+        keep = kkeep_strict || (nodepth_draw && !async_skip_relaxed);
     }
     Prog *pr = get_program(st.program, &vkey, &fkey, keep && urgent_builds_on());  // (after keep: a waited-on program's jobs go first)
     if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
     if (!pr || atomic_load(&pr->state) != 1) {
         stat_skipped++;
+        if (async_skip_relaxed) stat_async_skip_blended++;
         skip_note("shader");
         if (pr && !atomic_load(&pr->state)) prog_bump(pr);
         return;
@@ -12013,6 +12093,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (atomic_load(&pp->state) != 1) {
         if (g_debug_frame) LOG("[draw]   skipped: pipeline %s\n", atomic_load(&pp->state) ? "failed" : "still building");
         stat_skipped++;
+        if (async_skip_relaxed) stat_async_skip_blended++;
         skip_note("pipeline");
         if (!atomic_load(&pp->state)) build_bump(pp);
         return;
@@ -12266,10 +12347,15 @@ static void draw_(CmdRec *r, bool indexed) {
             uint32_t isz = itype == 1 ? 2 : 4;
             itype_vk = itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             icount = count;
-            if (iaddr % isz == 0 && guest_direct(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
+            uint64_t ibytes = (uint64_t)count * isz;
+            int gd = (iaddr % isz == 0) ? guest_direct(iaddr, ibytes, &ib.buf, &ib.off) : 0;
+            if (gd) {
+                if (gd == 1) stat_vb_direct_bytes += ibytes;
+                else stat_vb_vcache_bytes += ibytes;
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
             } else {
-                ib = vk_transient_copy(src, (uint64_t)count * isz + 4, 4);
+                ib = vk_transient_copy(src, ibytes + 4, 4);
+                stat_vb_ring_bytes += ibytes + 4;
 #ifdef __ANDROID__
                 // (no primitive restart - most draws: a plain maximum, which the compiler vectorizes; the scalar
                 // loop with the restart test was ~9% of the render thread in the copy mode, every indexed draw)
@@ -12399,7 +12485,10 @@ static void draw_(CmdRec *r, bool indexed) {
                     }
                 }
             }
-            if (v.addr && v.size && guest_direct(v.addr, v.size, &dbuf, &doff)) {
+            int gd = (v.addr && v.size) ? guest_direct(v.addr, v.size, &dbuf, &doff) : 0;
+            if (gd) {
+                if (gd == 1) stat_vb_direct_bytes += v.size;
+                else stat_vb_vcache_bytes += v.size;
                 if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == dbuf && ss.vo[s] == doff) continue;
                 ss.vb[s] = dbuf; ss.vo[s] = doff; ss.vb_known |= 1u << s;
                 rpCmdBindVertexBuffers(cb, (uint32_t)s, 1, &dbuf, &doff);
@@ -12419,16 +12508,22 @@ static void draw_(CmdRec *r, bool indexed) {
             if (v.size && need > v.size) need = v.size;
             if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
             else {
+                uint64_t csz = need ? need : 16;
 #ifdef __ANDROID__
                 // The bound stream may cover an entire pool and cross placed
                 // chunks. The range actually reached by this draw can still fit.
-                if (vk_vamm_buffer(v.addr, need ? need : 16, &dbuf, &doff))
+                if (vk_vamm_buffer(v.addr, csz, &dbuf, &doff)) {
+                    stat_vb_direct_bytes += csz;
                     sp = (VkSpan){dbuf, doff, NULL};
-                else if (gres_vertex(v.addr, need ? need : 16, &dbuf, &doff))  // (stored by a shader: the arena's slot)
+                } else if (!v.size && (gd = guest_direct(v.addr, csz, &dbuf, &doff)) != 0) {
+                    if (gd == 1) stat_vb_direct_bytes += csz;
+                    else stat_vb_vcache_bytes += csz;
+                    sp = (VkSpan){dbuf, doff, NULL};
+                } else if (gres_vertex(v.addr, csz, &dbuf, &doff))  // (stored by a shader: the arena's slot)
                     sp = (VkSpan){dbuf, doff, NULL};
                 else
 #endif
-                    sp = guest_copy(v.addr, need ? need : 16, GC_VTX);
+                    sp = guest_copy(v.addr, csz, GC_VTX);
             }
         }
         VkDeviceSize off = sp.off;

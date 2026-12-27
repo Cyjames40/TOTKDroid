@@ -33,6 +33,7 @@ bool vk_driver_custom(void);           // (the user's driver, not the system's, 
 void vk_wait_ready(void);   // device.c: until the device exists (the window's thread makes it)
 void vk_vamm_before_map(uint64_t addr, uint64_t size);
 bool vk_vamm_buffer(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off);
+uint64_t vk_vamm_budget_bytes(void);
 void vk_vamm_reset(void);
 #endif
 const char *vk_fatal_hint(VkResult r);  // exec.c: what to change, after an out-of-memory error ("" none)

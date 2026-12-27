@@ -8,10 +8,12 @@
 
 enum {
     ECO_CPU_MAX_COMPILE_WORKERS = 2,
+    ECO_CPU_GATE_ONE_MB = 600,           // Turnip MemAvailable floor for 2->1 under eco-cpu (<= 640 MB; Mali stays 300 MB)
+    ECO_CPU_GATE_ONE_MALI_MB = 300,
     ECO_CPU_THERM_DROP_MC = 42000,       // drop background compiler concurrency to 1 worker at >= 42 C battery
     ECO_CPU_THERM_COOL_MC = 41000,       // 1 C cool-down hysteresis before returning to 2 workers
     ECO_CPU_THERM_STATUS_DROP = 2,       // Android PowerManager THERMAL_STATUS_MODERATE (2)
-    ECO_CPU_HEADROOM_DROP_MILLI = 900,   // PowerManager thermal headroom >= 0.90
+    ECO_CPU_HEADROOM_DROP_MILLI = 900,   // fallback headroom trip when PowerManager thermal status is unavailable
     ECO_CPU_HEADROOM_COOL_MILLI = 800,   // hysteresis cool-down for thermal headroom (<= 0.80)
 };
 
@@ -104,14 +106,33 @@ static inline bool eco_cpu_bg_mask(const long *max_freq_khz, int n, uint64_t *ma
     return true;
 }
 
+// Computes memory-based compile worker cap from MemAvailable (MB).
+// Under eco-cpu on Turnip (8 GB phones with placed heap where MemAvailable sits around 900-1050 MB),
+// workers stay at 2 all the way down to 600 MB (below 640 MB) unless LARECOMP_GATE_ONE_MB overrides it.
+static inline int eco_cpu_gate_mem_slots(int max_workers, uint64_t avail_mb, bool is_mali, bool eco_cpu,
+                                         long env_one_mb) {
+    int n = max_workers;
+    if (n < 1) n = 1;
+    uint64_t one_mb = is_mali ? ECO_CPU_GATE_ONE_MALI_MB : (eco_cpu ? ECO_CPU_GATE_ONE_MB : 600u);
+    if (env_one_mb > 0) one_mb = (uint64_t)env_one_mb;
+    if (avail_mb) {
+        if (avail_mb < one_mb) n = 1;
+        else if (avail_mb < 1200u && n > 2) n = 2;
+    }
+    return n;
+}
+
 // Caps background compiler concurrency to at most 2 workers, dropping to 1 when battery temp >= 42 C or Android
-// PowerManager reports MODERATE (>= 2) / headroom >= 0.90 (with hysteresis back to 2 when cool).
+// PowerManager reports MODERATE (>= 2) (with cool-down hysteresis back to 2 when <= 41 C and thermal < 2 / headroom <= 0.80).
+// Note: Samsung S22's 10-second getThermalHeadroom(10) forecast often spikes >= 0.90 even at 36 C / THERMAL_STATUS_LIGHT (1),
+// so headroom alone only trips when PowerManager thermal status is unavailable (< 0).
 static inline int eco_cpu_compile_slots(int slots, int batt_temp_mc, int therm_status, int headroom_milli,
                                         bool *therm_throttled) {
     if (slots > ECO_CPU_MAX_COMPILE_WORKERS) slots = ECO_CPU_MAX_COMPILE_WORKERS;
     bool hot = therm_throttled ? *therm_throttled : false;
     bool hit_temp = batt_temp_mc >= ECO_CPU_THERM_DROP_MC;
-    bool hit_pm = therm_status >= ECO_CPU_THERM_STATUS_DROP || headroom_milli >= ECO_CPU_HEADROOM_DROP_MILLI;
+    bool hit_pm = therm_status >= ECO_CPU_THERM_STATUS_DROP ||
+                  (therm_status < 0 && headroom_milli >= ECO_CPU_HEADROOM_DROP_MILLI);
     if (!hot) {
         if (hit_temp || hit_pm) hot = true;
     } else {

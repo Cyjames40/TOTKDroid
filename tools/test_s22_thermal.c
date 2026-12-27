@@ -8,6 +8,7 @@
 #include <stdio.h>
 
 #include "nvn/vulkan/gpu_floor_smart.h"
+#include "nvn/vulkan/heap_vb_policy.h"
 #include "nvn/vulkan/vc_coalesce.h"
 #include "platform/eco_cpu.h"
 
@@ -193,9 +194,11 @@ int main(void) {
     assert(eco_cpu_render_mask(two_cluster, 8, &mask, &min_mhz, &max_mhz, &cnt) == false);
     assert(eco_cpu_bg_mask(two_cluster, 8, &mask, &cnt) == false);
 
-    // Compiler concurrency throttling: capped at 2, drops to 1 at >= 42 C battery or thermal >= 2 / headroom >= 0.90.
+    // Compiler concurrency throttling: capped at 2, drops to 1 at >= 42 C battery or thermal >= 2.
+    // Headroom >= 0.90 alone MUST NOT drop to 1 when PowerManager reports thermal <= 1 (LIGHT) at cool temps (e.g. S22 36.4 C).
     bool hot = false;
     assert(eco_cpu_compile_slots(4, 38000, 1, 600, &hot) == 2 && !hot);
+    assert(eco_cpu_compile_slots(2, 36400, 1, 950, &hot) == 2 && !hot); // S22 cool temp + LIGHT + noisy headroom 0.95 -> stays 2!
     assert(eco_cpu_compile_slots(2, 41900, 1, 899, &hot) == 2 && !hot);
     assert(eco_cpu_compile_slots(4, 42000, 1, 700, &hot) == 1 && hot);
     assert(eco_cpu_compile_slots(4, 41500, 1, 700, &hot) == 1 && hot);  // 1 C hysteresis holds 1 worker
@@ -203,8 +206,59 @@ int main(void) {
     assert(eco_cpu_compile_slots(4, 39000, 2, 700, &hot) == 1 && hot);  // PowerManager MODERATE drops to 1
     assert(eco_cpu_compile_slots(4, 39000, 1, 850, &hot) == 1 && hot);  // headroom 0.85 > 0.80 holds 1
     assert(eco_cpu_compile_slots(4, 39000, 1, 800, &hot) == 2 && !hot); // headroom <= 0.80 clears
+    assert(eco_cpu_compile_slots(2, 36400, -1, 920, &hot) == 1 && hot); // fallback when thermal status unavailable (-1)
+    assert(eco_cpu_compile_slots(2, 36400, -1, 750, &hot) == 2 && !hot);
     assert(eco_cpu_compile_slots(1, 35000, 0, 200, &hot) == 1 && !hot); // respects lower memory/maps cap of 1
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor smart gate/auto/thermal, eco_cpu Big+Prime & compile cap)\n");
+    // MemAvailable gate under eco-cpu: keeps 2 workers at 930-1050 MB and 640 MB, drops to 1 below 600 MB (Turnip) / 300 MB (Mali).
+    assert(eco_cpu_gate_mem_slots(2, 1050, false, true, 0) == 2);
+    assert(eco_cpu_gate_mem_slots(2, 930, false, true, 0) == 2);
+    assert(eco_cpu_gate_mem_slots(2, 640, false, true, 0) == 2);
+    assert(eco_cpu_gate_mem_slots(2, 600, false, true, 0) == 2);
+    assert(eco_cpu_gate_mem_slots(2, 599, false, true, 0) == 1);
+    assert(eco_cpu_gate_mem_slots(2, 400, true, true, 0) == 2);
+    assert(eco_cpu_gate_mem_slots(2, 299, true, true, 0) == 1);
+    assert(eco_cpu_gate_mem_slots(2, 700, false, true, 750) == 1);      // LARECOMP_GATE_ONE_MB override
+
+    // --- 4. heap_vb_policy.h (LARECOMP_HEAP_DIRECT_VB & LARECOMP_ASYNC_SKIP_BLENDED) ---
+    assert(heap_direct_vb_env_on(NULL) == true);
+    assert(heap_direct_vb_env_on("") == true);
+    assert(heap_direct_vb_env_on("1") == true);
+    assert(heap_direct_vb_env_on("0") == false);
+
+    // 8 GB S22 placed heap (vamm budget == 0) enables alias-only vcache; 12 GB+ (vamm > 0) keeps it off.
+    assert(heap_alias_vcache_should_enable(true, true, false, false, true, 0) == true);
+    assert(heap_alias_vcache_should_enable(false, true, false, false, true, 0) == false);
+    assert(heap_alias_vcache_should_enable(true, true, false, false, true, 1024ull << 20) == false);
+    assert(heap_alias_vcache_should_enable(true, false, false, false, true, 0) == false);
+    assert(heap_alias_vcache_should_enable(true, true, true, false, true, 0) == false);
+    assert(heap_alias_vcache_should_enable(true, true, false, true, true, 0) == false);
+    assert(heap_alias_vcache_should_enable(true, true, false, false, false, 0) == false);
+
+    // Vertex cache budget: 8 GB placed heap caps at 256 MB (protects MemAvailable); 12 GB placed stays 768 MB; env overrides.
+    assert(heap_vc_budget_bytes(true, false, false, 7400ull << 20, 0) == (256ull << 20));
+    assert(heap_vc_budget_bytes(true, false, false, 11500ull << 20, 0) == (768ull << 20));
+    assert(heap_vc_budget_bytes(false, false, false, 7400ull << 20, 0) == (768ull << 20));
+    assert(heap_vc_budget_bytes(true, false, true, 2400ull << 20, 0) == (200ull << 20));
+    assert(heap_vc_budget_bytes(true, false, false, 7400ull << 20, 384) == (384ull << 20));
+
+    // Non-blocking async skip for blended no-depth VFX draws (LARECOMP_ASYNC_SKIP_BLENDED).
+    assert(async_skip_blended_mode_parse(NULL) == 1);
+    assert(async_skip_blended_mode_parse("") == 1);
+    assert(async_skip_blended_mode_parse("0") == 0);
+    assert(async_skip_blended_mode_parse("1") == 1);
+    assert(async_skip_blended_mode_parse("2") == 2);
+    // Strict targets (persistent/one-off/small-offscreen) NEVER skip, even in mode 2.
+    assert(async_skip_nodepth_allow(1, true, true, true) == false);
+    assert(async_skip_nodepth_allow(2, true, true, true) == false);
+    // Mode 1 (safe default): blended no-depth draws skip 1 frame; opaque full-screen composites still wait.
+    assert(async_skip_nodepth_allow(1, false, true, true) == true);
+    assert(async_skip_nodepth_allow(1, false, true, false) == false);
+    assert(async_skip_nodepth_allow(1, false, false, true) == false);
+    // Mode 0: never relaxes wait_no_depth; Mode 2: skips both blended and opaque non-strict no-depth draws.
+    assert(async_skip_nodepth_allow(0, false, true, true) == false);
+    assert(async_skip_nodepth_allow(2, false, true, false) == true);
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor smart gate/auto/thermal, eco_cpu Big+Prime & compile cap, heap_vb_policy)\n");
     return 0;
 }
