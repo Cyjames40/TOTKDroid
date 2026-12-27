@@ -5508,14 +5508,21 @@ static bool prog_gone(void *o) { Prog *p = o; if (p->evict != 1) return false; p
 // built again at their next use (its draws skipped meanwhile, as for a new one). They were never freed: 1513 after
 // 30 minutes when a Mali-G720 closed at Android's memory mappings limit (BOTW #450). Checked with the pipelines,
 // every 10 s. LARECOMP_PROG_KEEP=<n> (0: never), LARECOMP_PROG_AGE=<s> (a test).
+#ifdef __ANDROID__
+static bool gmem_placed_(void);  // (defined below gmem_placed)
+#endif
+static int prog_keep_val = -1;
 static int prog_keep(void) {
-    static int keep = -1;
-    if (keep < 0) {
-        const char *e = getenv("LARECOMP_PROG_KEEP");
-        keep = e ? atoi(e) : pipe_keep() > 0 ? 1000 : 0;
-        if (keep > 0) LOG("[vk] programs kept: at most %d (the ones unused for minutes freed)\n", keep);
+    if (prog_keep_val < 0) {
+#ifdef __ANDROID__
+        bool placed = gmem_placed_();
+#else
+        bool placed = false;
+#endif
+        prog_keep_val = heap_prog_keep_limit(pipe_keep(), placed, getenv("LARECOMP_PROG_KEEP"));
+        if (prog_keep_val > 0) LOG("[vk] programs kept: at most %d (the ones unused for minutes freed)\n", prog_keep_val);
     }
-    return keep;
+    return prog_keep_val;
 }
 
 static void prog_evict(void) {
@@ -6413,6 +6420,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
     inplace_att_due = false;
     uint64_t fa_mask = 0;  // (the fragment textures - bit per slot - the variant reads as input attachments: no pass end for those)
     static int snap_large = -1;
+    static int snap_hold = -1;
     static bool snap_adapt;  // (no value set: snap_large.h decides by the frame)
     if (snap_large < 0) {
         const char *e = getenv("LARECOMP_FEEDBACK_SNAP_LARGE");
@@ -6422,8 +6430,10 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
         snap_large = e && atoi(e) != 0;
 #endif
         snap_adapt = !e;
-        if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (%s)\n",
-                            e ? "LARECOMP_FEEDBACK_SNAP_LARGE" : "Turnip default: not while a frame has 8 or more");
+        snap_hold = snap_large_hold_parse(getenv("LARECOMP_INPLACE_HOLD"));
+        if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (%s, hold %d frames)\n",
+                            e ? "LARECOMP_FEEDBACK_SNAP_LARGE" : "Turnip default: not while a frame has 8 or more",
+                            snap_hold);
     }
     static SnapLarge snap;
     bool large_cand = snap_large && fb_draw_count >= 256 && st.rt.depth && st.ds[0] && st.ds[1];
@@ -6431,7 +6441,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
     if (large_cand) {
         static int ntold;
         bool was = snap.busy;
-        large = snap_large_may_copy(&snap, renderer_present_count(), snap_adapt && AB("snapl") != 0);
+        large = snap_large_may_copy_ex(&snap, renderer_present_count(), snap_adapt && AB("snapl") != 0, snap_hold);
         if (snap_adapt && snap.busy != was && ntold < 20)
             ntold++, LOG("[vk] frame %llu: large draws read %s\n", (unsigned long long)renderer_present_count(),
                          snap.busy ? "their targets in place (8 or more a frame)" : "copies again");
@@ -8247,6 +8257,7 @@ bool vk_heap_place(uint64_t size) {
         gmem_mem = hch[0].mem;
         gmem_size = size;
         gmem_placed = true;
+        prog_keep_val = -1;
         gmem_file = true;
         gcopy_mode = false;
         gwin_mode = false;
@@ -8386,6 +8397,7 @@ placed_ahb:  // (MEMFD_FAILED: the heap as an Android hardware buffer)
     gmem_size = size;
     gmem_coherent = type >= 0 && (mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     gmem_placed = true;
+    prog_keep_val = -1;  // re-evaluate prog_keep() with gmem_placed == true (1500 default)
     gmem_file = memfd;
     gcopy_mode = false;
     gmem_bda = 0;
@@ -9940,9 +9952,13 @@ typedef struct {
     bool gpu;
 } VcEnt;
 #ifdef __ANDROID__
-#define VC_HOT_BYPASS_MAX (4ull << 20)  // larger pools stay cached (hot pages inside still cool per page in android.c)
 #define VC_HOT_STREAK 3u                // distinct frames with direct write faults before entering cooldown
-#define VC_HOT_GAP 4u                   // max frame gap between faults in a streak (covers single/double/triple rings)
+#define VC_HOT_GAP 8u                   // max frame gap between faults in a streak (covers multi-buffered streaming rings)
+static uint64_t vc_hot_bypass_max(void) {
+    static uint64_t v;
+    if (!v) v = vc_hot_bypass_max_bytes(getenv("LARECOMP_VC_HOT_BYPASS_MB"));
+    return v;
+}
 #endif
 #define VC_KEEP_FRAMES 2
 static VcEnt vc_tab[VC_TAB];
@@ -10093,7 +10109,7 @@ static void vc_mark_sbufs(int stage) {
     }
 }
 
-static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+static bool vcache_lookup_ex(uint64_t addr, uint64_t size, uint64_t probe_addr, VkBuffer *buf, VkDeviceSize *off) {
     if (vc_on < 0) {
         const char *e = getenv("LARECOMP_VK_VCACHE");
         vc_on = !e || atoi(e) != 0;
@@ -10110,6 +10126,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     bool alias_fill = gmem_buf && (hch_size || g_vk.host_import || placed_alias);
 #else
     bool cpu_fill = false, placed_alias = false, alias_fill = false;
+    (void)probe_addr;
 #endif
     if (!vc_on || (!gmem_buf && !cpu_fill)) return false;
     if (size > VC_MAX_RANGE) { prof_vc_why[0] += size; return false; }
@@ -10123,7 +10140,27 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     bool cpu_wt = cpu_fill || (alias_fill && in_alias);
     uint32_t hot_cd = cpu_wt ? plat_wt_hot_cooldown() : 0;
     uint32_t frame_id = (uint32_t)frame + 1u;
-    if (hot_cd) plat_wt_set_frame(frame_id);
+    uint64_t hot_max = hot_cd ? vc_hot_bypass_max() : 0;
+    if (hot_cd) {
+        plat_wt_set_frame(frame_id);
+        // Large shared pools (> hot_max, e.g. 8-64 MB alias vertex pools): probe only the draw's actual start window
+        // (up to 8 KB around probe_addr) so draws reading cooled hot streaming pages bypass cleanly via the transient
+        // ring without evicting static geometry elsewhere in the same pool.
+        if ((hi - lo) > hot_max) {
+            uint32_t he = plat_wt_hot_epoch();
+            if (he) {
+                uint64_t poff = (probe_addr >= addr && probe_addr < addr + size) ? (probe_addr - VC_BASE) : lo;
+                uint64_t plo = 0, psz = 0;
+                vc_hot_probe_range(lo, hi, poff, hot_max, VC_PAGE, &plo, &psz);
+                if (psz && !vc_any_gpu(VC_BASE + plo, psz) &&
+                    plat_wt_range_cool_until(VC_BASE + plo, psz, frame_id) > frame_id) {
+                    plat_wt_note_hot_bypass();
+                    prof_vc_why[7] += size;
+                    return false;
+                }
+            }
+        }
+    }
 #endif
     uint64_t h = (lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full);
     uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VC_TAB - 1), free_slot = ~0u, old_slot = ~0u;
@@ -10137,7 +10174,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     }
 #ifdef __ANDROID__
     uint32_t init_hot_epoch = 0;
-    if (!e && hot_cd && (hi - lo) <= VC_HOT_BYPASS_MAX && !vc_any_gpu(addr, size)) {
+    if (!e && hot_cd && (hi - lo) <= hot_max && !vc_any_gpu(addr, size)) {
         uint32_t he = plat_wt_hot_epoch();
         if (he && plat_wt_range_cool_until(VC_BASE + lo, hi - lo, frame_id) > frame_id) {
             plat_wt_note_hot_bypass();
@@ -10195,7 +10232,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         { prof_vc_bypass++; prof_vc_why[6] += size; return false; }
     }
 #ifdef __ANDROID__
-    if (hot_cd && e->used_seq != pend && (hi - lo) <= VC_HOT_BYPASS_MAX) {
+    if (hot_cd && e->used_seq != pend && (hi - lo) <= hot_max) {
         if (e->hot_until <= frame_id) {
             uint32_t he = plat_wt_hot_epoch();
             if (e->hot_epoch != he) {
@@ -10252,7 +10289,14 @@ void vc_flush(void) {
     uint32_t g = ++vc_gen;
     static uint64_t pages[4096];
     uint64_t t0 = SDL_GetTicksNS();
+#ifdef __ANDROID__
+    static const char *gap_env;
+    static bool gap_env_init;
+    if (!gap_env_init) { gap_env = getenv("LARECOMP_VC_COALESCE_GAP_PAGES"); gap_env_init = true; }
+    uint64_t gap = vc_coalesce_gap_bytes(heap_alias_vcache_active(), gap_env, VC_PAGE);
+#else
     uint64_t gap = 64 * VC_PAGE;
+#endif
     for (int i = 0; i < vc_npend;) {
         uint64_t lo = vc_tab[vc_pend[i]].lo, hi = vc_tab[vc_pend[i]].hi;
         int j = i + 1;
@@ -10306,7 +10350,7 @@ void vc_flush(void) {
         for (int k = 0; k < nc; k++) prof_vc_copied += cp[k].size;
         e->gen = g;
 #ifdef __ANDROID__
-        if (hot_cd && nc && !e->gpu && (!gmem_buf || e->lo < VC_HEAP_OFF) && (e->hi - e->lo) <= VC_HOT_BYPASS_MAX) {
+        if (hot_cd && nc && !e->gpu && (!gmem_buf || e->lo < VC_HEAP_OFF) && (e->hi - e->lo) <= vc_hot_bypass_max()) {
             int hs = plat_wt_check_range(VC_BASE + e->lo, e->hi - e->lo, frame_id);
             uint32_t until = 0;
             if ((hs & 1) && frame_id > e->fault_frame) {
@@ -10344,7 +10388,7 @@ static bool vc_any_gpu(uint64_t addr, uint64_t size) {
 }
 
 // Returns: 0 = not bound (copy fallback), 1 = zero-copy direct (gmem_buf / vk_vamm), 2 = device-local vcache.
-static int guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+static int guest_direct_ex(uint64_t addr, uint64_t size, uint64_t probe_addr, VkBuffer *buf, VkDeviceSize *off) {
     static int copy = -1;
     if (copy < 0) copy = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;
 #ifdef __ANDROID__
@@ -10352,23 +10396,27 @@ static int guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSiz
 #endif
     if (copy) return 0;
 #ifdef __ANDROID__
-    if (gcopy_mode && !gmem_buf) return vcache_lookup(addr, size, buf, off) ? 2 : 0;  // (heap or physical memory region; else copied)
+    if (gcopy_mode && !gmem_buf) return vcache_lookup_ex(addr, size, probe_addr, buf, off) ? 2 : 0;  // (heap or physical memory region; else copied)
     if ((hch_size || g_vk.host_import || heap_alias_vcache_active()) && addr < HEAP_BASE)
-        return vcache_lookup(addr, size, buf, off) ? 2 : 0;
+        return vcache_lookup_ex(addr, size, probe_addr, buf, off) ? 2 : 0;
 #endif
     if (addr < HEAP_BASE) return 0;
     if (addr + size > HEAP_BASE + gmem_size && kernel_heap_size() != gmem_tried) { gmem_tried = kernel_heap_size(); gmem_info(); }
     if (!gmem_buf || addr + size > HEAP_BASE + gmem_size) return 0;
 #ifdef __ANDROID__
-    if (!hch_size && !heap_alias_vcache_active() && vcache_lookup(addr, size, buf, off)) return 2;
+    if (!hch_size && !heap_alias_vcache_active() && vcache_lookup_ex(addr, size, probe_addr, buf, off)) return 2;
 #else
-    if (vcache_lookup(addr, size, buf, off)) return 2;
+    if (vcache_lookup_ex(addr, size, probe_addr, buf, off)) return 2;
 #endif
     if ((gmem_coherent || hch_size || vc_any_gpu(addr, size)) && heap_at(addr - HEAP_BASE, size, buf, off)) {
         gmem_note_read(addr, size);
         return 1;
     }
     return 0;
+}
+
+static int guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+    return guest_direct_ex(addr, size, addr, buf, off);
 }
 
 static VkObjectCache compute_cache;  // (compute programs below)
@@ -12485,7 +12533,15 @@ static void draw_(CmdRec *r, bool indexed) {
                     }
                 }
             }
-            int gd = (v.addr && v.size) ? guest_direct(v.addr, v.size, &dbuf, &doff) : 0;
+            uint64_t probe_addr = v.addr;
+            if (v.addr && v.size && vi_strides[s]) {
+                uint64_t start_off = 0;
+                if (vi_divisors[s]) start_off = (uint64_t)(base_inst / vi_divisors[s]) * vi_strides[s];
+                else if (!use_index) start_off = (uint64_t)first * vi_strides[s];
+                else if (base_vertex > 0) start_off = (uint64_t)base_vertex * vi_strides[s];
+                if (start_off < v.size) probe_addr = v.addr + start_off;
+            }
+            int gd = (v.addr && v.size) ? guest_direct_ex(v.addr, v.size, probe_addr, &dbuf, &doff) : 0;
             if (gd) {
                 if (gd == 1) stat_vb_direct_bytes += v.size;
                 else stat_vb_vcache_bytes += v.size;

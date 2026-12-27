@@ -11,6 +11,8 @@ enum {
     HEAP_VC_BUDGET_IMPORT_MB = 512,
     HEAP_VC_BUDGET_DEFAULT_MB = 768,
     HEAP_PLACED_LOW_RAM_THRESH_GB = 10,   // matches alias_memory.c (< 10 GB disables vk_vamm)
+    HEAP_PROG_KEEP_DEFAULT = 1000,        // legacy Mali / low-RAM copy-mode program cap
+    HEAP_PROG_KEEP_PLACED = 1500,         // placed-heap default: matches pipe_keep (1500) to avoid minute-8 eviction stutters
 };
 
 // LARECOMP_HEAP_DIRECT_VB (default 1): enables the placed-heap alias vertex-cache & direct VB/IB fast-path on
@@ -65,4 +67,18 @@ static inline bool async_skip_nodepth_allow(int mode, bool kkeep_strict, bool no
     if (mode <= 0 || kkeep_strict || !nodepth_draw) return false;
     if (mode >= 2) return true;
     return blended;
+}
+
+// Program cache keep limit (LARECOMP_PROG_KEEP):
+//   - Explicit env var overrides (0 = never evict, >0 = exact cap).
+//   - When pipe_keep <= 0, program eviction stays disabled (0).
+//   - With a GPU-placed guest heap (gmem_placed), raise default from 1000 to 1500 (matching pipe_keep) so hitting
+//     1000 programs during extended open-world sprinting does not evict ~200 active programs and trigger re-compile stutters.
+static inline int heap_prog_keep_limit(int pipe_keep_val, bool gmem_placed, const char *env_val) {
+    if (env_val && *env_val) {
+        int v = atoi(env_val);
+        return v > 0 ? v : 0;
+    }
+    if (pipe_keep_val <= 0) return 0;
+    return gmem_placed ? HEAP_PROG_KEEP_PLACED : HEAP_PROG_KEEP_DEFAULT;
 }

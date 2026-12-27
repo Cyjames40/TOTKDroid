@@ -9,6 +9,7 @@
 
 #include "nvn/vulkan/gpu_floor_smart.h"
 #include "nvn/vulkan/heap_vb_policy.h"
+#include "nvn/vulkan/snap_large.h"
 #include "nvn/vulkan/vc_coalesce.h"
 #include "platform/eco_cpu.h"
 
@@ -57,6 +58,38 @@ int main(void) {
     // Gap strictly > 64 pages splits before querying cooled range.
     assert(vc_coalesce_should_merge(100 * PG, 165 * PG, GAP, true, true, mock_has_cooled, &cool) == false);
     assert(cool.calls == 2);
+
+    // Coalescing gap policy: 64 pages (256 KB) full-heap, 4 pages (16 KB) alias-only, env overrides.
+    assert(vc_coalesce_gap_bytes(false, NULL, PG) == 64 * PG);
+    assert(vc_coalesce_gap_bytes(true, NULL, PG) == 4 * PG);
+    assert(vc_coalesce_gap_bytes(true, "", PG) == 4 * PG);
+    assert(vc_coalesce_gap_bytes(true, "0", PG) == 0);
+    assert(vc_coalesce_gap_bytes(true, "16", PG) == 16 * PG);
+    assert(vc_coalesce_gap_bytes(false, "2048", PG) == 1024 * PG);
+
+    // Write-tracking fault reopen window: 256 KB (64 pages) alias-only, 1024 KB (256 pages) full-heap, env precedence.
+    assert(wt_reopen_pages(true, NULL, NULL) == 64);
+    assert(wt_reopen_pages(false, NULL, NULL) == 256);
+    assert(wt_reopen_pages(true, "128", "512") == 32);    // LARECOMP_WT_REOPEN_KB beats legacy LARECOMP_WT_FAULT_RUN_KB
+    assert(wt_reopen_pages(true, NULL, "512") == 128);    // legacy fallback
+    assert(wt_reopen_pages(true, "", "512") == 128);
+    assert(wt_reopen_pages(true, "0", NULL) == 1);        // clamped to >= 1 page (4 KB)
+
+    // Hot-bypass size cap & draw-start probe window for > cap shared alias pools.
+    assert(vc_hot_bypass_max_bytes(NULL) == (4ull << 20));
+    assert(vc_hot_bypass_max_bytes("") == (4ull << 20));
+    assert(vc_hot_bypass_max_bytes("0") == (4ull << 20));
+    assert(vc_hot_bypass_max_bytes("8") == (8ull << 20));
+    assert(vc_hot_bypass_max_bytes("128") == (64ull << 20));
+    uint64_t plo = 0, psz = 0;
+    vc_hot_probe_range(0x10000, 0x200000, 0x50000, 4ull << 20, PG, &plo, &psz);
+    assert(plo == 0x10000 && psz == 0x1F0000);            // <= 4 MB probes whole entry
+    vc_hot_probe_range(0x100000, 0x1100000, 0x302340, 4ull << 20, PG, &plo, &psz);
+    assert(plo == 0x302000 && psz == 2 * PG);             // > 4 MB probes 8 KB draw-start window
+    vc_hot_probe_range(0x100000, 0x1100000, 0x10FF000, 4ull << 20, PG, &plo, &psz);
+    assert(plo == 0x10FF000 && psz == PG);                // clamped to hi
+    vc_hot_probe_range(0x100000, 0x1100000, 0x50000, 4ull << 20, PG, &plo, &psz);
+    assert(plo == 0x100000 && psz == 2 * PG);             // out-of-range probe falls back to lo
 
     // --- 2. gpu_floor_smart.h (LARECOMP_GPUFLOOR_SMART / LARECOMP_GPUFLOOR_MAX_TEMP) ---
     assert(gpufloor_parse_max_temp_mc(NULL, 44000) == 44000);
@@ -194,21 +227,22 @@ int main(void) {
     assert(eco_cpu_render_mask(two_cluster, 8, &mask, &min_mhz, &max_mhz, &cnt) == false);
     assert(eco_cpu_bg_mask(two_cluster, 8, &mask, &cnt) == false);
 
-    // Compiler concurrency throttling: capped at 2, drops to 1 at >= 42 C battery or thermal >= 2.
-    // Headroom >= 0.90 alone MUST NOT drop to 1 when PowerManager reports thermal <= 1 (LIGHT) at cool temps (e.g. S22 36.4 C).
+    // Compiler concurrency throttling: capped at 2, stays at 2 during thermal == 2 (MODERATE) while batt < 41.5 C
+    // (Samsung S22 reports MODERATE at 37.8 C), dropping to 1 only at batt >= 41.5 C, thermal >= 3 (SEVERE),
+    // or fallback headroom >= 0.90 when thermal status is unavailable (< 0).
     bool hot = false;
-    assert(eco_cpu_compile_slots(4, 38000, 1, 600, &hot) == 2 && !hot);
-    assert(eco_cpu_compile_slots(2, 36400, 1, 950, &hot) == 2 && !hot); // S22 cool temp + LIGHT + noisy headroom 0.95 -> stays 2!
-    assert(eco_cpu_compile_slots(2, 41900, 1, 899, &hot) == 2 && !hot);
-    assert(eco_cpu_compile_slots(4, 42000, 1, 700, &hot) == 1 && hot);
-    assert(eco_cpu_compile_slots(4, 41500, 1, 700, &hot) == 1 && hot);  // 1 C hysteresis holds 1 worker
-    assert(eco_cpu_compile_slots(4, 41000, 1, 700, &hot) == 2 && !hot); // cooled to 41 C -> back to 2
-    assert(eco_cpu_compile_slots(4, 39000, 2, 700, &hot) == 1 && hot);  // PowerManager MODERATE drops to 1
-    assert(eco_cpu_compile_slots(4, 39000, 1, 850, &hot) == 1 && hot);  // headroom 0.85 > 0.80 holds 1
-    assert(eco_cpu_compile_slots(4, 39000, 1, 800, &hot) == 2 && !hot); // headroom <= 0.80 clears
-    assert(eco_cpu_compile_slots(2, 36400, -1, 920, &hot) == 1 && hot); // fallback when thermal status unavailable (-1)
-    assert(eco_cpu_compile_slots(2, 36400, -1, 750, &hot) == 2 && !hot);
-    assert(eco_cpu_compile_slots(1, 35000, 0, 200, &hot) == 1 && !hot); // respects lower memory/maps cap of 1
+    assert(eco_cpu_compile_slots(4, 37800, 2, 950, &hot) == 2 && !hot);  // S22 37.8 C + MODERATE + noisy headroom -> stays 2!
+    assert(eco_cpu_compile_slots(2, 41400, 2, 950, &hot) == 2 && !hot);  // 41.4 C + MODERATE -> still 2!
+    assert(eco_cpu_compile_slots(4, 41500, 2, 700, &hot) == 1 && hot);   // 41.5 C -> drops to 1
+    assert(eco_cpu_compile_slots(4, 41000, 2, 700, &hot) == 1 && hot);   // 1 C hysteresis holds 1 worker
+    assert(eco_cpu_compile_slots(4, 40500, 2, 950, &hot) == 2 && !hot);  // cooled to 40.5 C + MODERATE (even noisy headroom) -> back to 2
+    assert(eco_cpu_compile_slots(4, 39000, 3, 700, &hot) == 1 && hot);   // PowerManager SEVERE (3) drops to 1
+    assert(eco_cpu_compile_slots(4, 39000, 3, 500, &hot) == 1 && hot);   // stays 1 while still SEVERE
+    assert(eco_cpu_compile_slots(4, 39000, 2, 950, &hot) == 2 && !hot);  // drops below SEVERE while temp <= 40.5 C -> back to 2
+    assert(eco_cpu_compile_slots(2, 36400, -1, 920, &hot) == 1 && hot);  // fallback when thermal status unavailable (-1)
+    assert(eco_cpu_compile_slots(2, 36400, -1, 850, &hot) == 1 && hot);  // fallback headroom > 0.80 holds 1
+    assert(eco_cpu_compile_slots(2, 36400, -1, 800, &hot) == 2 && !hot); // fallback headroom <= 0.80 clears
+    assert(eco_cpu_compile_slots(1, 35000, 0, 200, &hot) == 1 && !hot);  // respects lower memory/maps cap of 1
 
     // MemAvailable gate under eco-cpu: keeps 2 workers at 930-1050 MB and 640 MB, drops to 1 below 600 MB (Turnip) / 300 MB (Mali).
     assert(eco_cpu_gate_mem_slots(2, 1050, false, true, 0) == 2);
@@ -259,6 +293,53 @@ int main(void) {
     assert(async_skip_nodepth_allow(0, false, true, true) == false);
     assert(async_skip_nodepth_allow(2, false, true, false) == true);
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor smart gate/auto/thermal, eco_cpu Big+Prime & compile cap, heap_vb_policy)\n");
+    // Program cache keep limit (LARECOMP_PROG_KEEP & placed-heap 1500 default).
+    assert(heap_prog_keep_limit(1500, true, NULL) == 1500);
+    assert(heap_prog_keep_limit(1500, true, "") == 1500);
+    assert(heap_prog_keep_limit(1500, false, NULL) == 1000);
+    assert(heap_prog_keep_limit(0, true, NULL) == 0);
+    assert(heap_prog_keep_limit(1500, true, "0") == 0);
+    assert(heap_prog_keep_limit(1500, true, "2000") == 2000);
+
+    // --- 5. snap_large.h (LARECOMP_INPLACE_HOLD hysteresis) ---
+    assert(snap_large_hold_parse(NULL) == 30);
+    assert(snap_large_hold_parse("") == 30);
+    assert(snap_large_hold_parse("0") == 0);
+    assert(snap_large_hold_parse("15") == 15);
+    assert(snap_large_hold_parse("9999") == SNAP_LARGE_HOLD_MAX);
+
+    SnapLarge sl = {0};
+    // Open-world frame 100: reaches 8 large draws -> enters busy (in-place mode) on frame 101.
+    for (int d = 0; d < 8; d++) {
+        assert(snap_large_may_copy_ex(&sl, 100, true, 30) == true);
+        snap_large_count(&sl);
+    }
+    assert(snap_large_may_copy_ex(&sl, 101, true, 30) == false && sl.busy && sl.calm == 0);
+    for (int d = 0; d < 8; d++) snap_large_count(&sl);
+
+    // Brief 1-2 frame menu/ability transition dipping below 8 draws (2 draws) MUST NOT flip out of in-place mode.
+    assert(snap_large_may_copy_ex(&sl, 102, true, 30) == false && sl.busy);
+    snap_large_count(&sl);
+    snap_large_count(&sl);
+    assert(snap_large_may_copy_ex(&sl, 103, true, 30) == false && sl.busy && sl.calm == 1);
+    snap_large_count(&sl);
+    assert(snap_large_may_copy_ex(&sl, 104, true, 30) == false && sl.busy && sl.calm == 2);
+    for (int d = 0; d < 8; d++) snap_large_count(&sl);
+    assert(snap_large_may_copy_ex(&sl, 105, true, 30) == false && sl.busy && sl.calm == 0);  // back to 8+ resets calm!
+    for (int d = 0; d < 8; d++) snap_large_count(&sl);
+
+    // Long quiet gap (60-frame pause menu / ability wheel / loading screen with 0 large draws) MUST NOT flip to copies.
+    assert(snap_large_may_copy_ex(&sl, 166, true, 30) == false && sl.busy && sl.calm == 0);
+    for (int d = 0; d < 8; d++) snap_large_count(&sl);
+
+    // Entering a shrine (30 consecutive active frames with 2 large draws/frame) cleanly returns to copies on frame 30.
+    for (uint64_t f = 167; f < 167 + 30; f++) {
+        assert(snap_large_may_copy_ex(&sl, f, true, 30) == false && sl.busy);
+        snap_large_count(&sl);
+        snap_large_count(&sl);
+    }
+    assert(snap_large_may_copy_ex(&sl, 167 + 30, true, 30) == true && !sl.busy && sl.calm == 0);
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor smart gate/auto/thermal, eco_cpu Big+Prime & compile cap, heap_vb_policy, snap_large)\n");
     return 0;
 }

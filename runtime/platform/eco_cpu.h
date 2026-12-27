@@ -10,9 +10,9 @@ enum {
     ECO_CPU_MAX_COMPILE_WORKERS = 2,
     ECO_CPU_GATE_ONE_MB = 600,           // Turnip MemAvailable floor for 2->1 under eco-cpu (<= 640 MB; Mali stays 300 MB)
     ECO_CPU_GATE_ONE_MALI_MB = 300,
-    ECO_CPU_THERM_DROP_MC = 42000,       // drop background compiler concurrency to 1 worker at >= 42 C battery
-    ECO_CPU_THERM_COOL_MC = 41000,       // 1 C cool-down hysteresis before returning to 2 workers
-    ECO_CPU_THERM_STATUS_DROP = 2,       // Android PowerManager THERMAL_STATUS_MODERATE (2)
+    ECO_CPU_THERM_DROP_MC = 41500,       // drop background compiler concurrency to 1 worker at >= 41.5 C battery
+    ECO_CPU_THERM_COOL_MC = 40500,       // 1 C cool-down hysteresis before returning to 2 workers
+    ECO_CPU_THERM_STATUS_DROP = 3,       // Android PowerManager THERMAL_STATUS_SEVERE (3); MODERATE (2) stays at 2 workers below 41.5 C
     ECO_CPU_HEADROOM_DROP_MILLI = 900,   // fallback headroom trip when PowerManager thermal status is unavailable
     ECO_CPU_HEADROOM_COOL_MILLI = 800,   // hysteresis cool-down for thermal headroom (<= 0.80)
 };
@@ -122,10 +122,11 @@ static inline int eco_cpu_gate_mem_slots(int max_workers, uint64_t avail_mb, boo
     return n;
 }
 
-// Caps background compiler concurrency to at most 2 workers, dropping to 1 when battery temp >= 42 C or Android
-// PowerManager reports MODERATE (>= 2) (with cool-down hysteresis back to 2 when <= 41 C and thermal < 2 / headroom <= 0.80).
-// Note: Samsung S22's 10-second getThermalHeadroom(10) forecast often spikes >= 0.90 even at 36 C / THERMAL_STATUS_LIGHT (1),
-// so headroom alone only trips when PowerManager thermal status is unavailable (< 0).
+// Caps background compiler concurrency to at most 2 workers, dropping to 1 only when battery temp >= 41.5 C,
+// Android PowerManager reports SEVERE (>= 3), or fallback headroom >= 0.90 when thermal status is unavailable (< 0).
+// Samsung Galaxy S22 reports PowerManager thermal == 2 (MODERATE) at ~37.8 C battery temp and noisy headroom >= 0.90
+// even when cool, so MODERATE stays at 2 workers as long as battery temp < 41.5 C (with 1 C cool-down hysteresis back
+// to 2 workers at <= 40.5 C and thermal < 3).
 static inline int eco_cpu_compile_slots(int slots, int batt_temp_mc, int therm_status, int headroom_milli,
                                         bool *therm_throttled) {
     if (slots > ECO_CPU_MAX_COMPILE_WORKERS) slots = ECO_CPU_MAX_COMPILE_WORKERS;
@@ -137,8 +138,8 @@ static inline int eco_cpu_compile_slots(int slots, int batt_temp_mc, int therm_s
         if (hit_temp || hit_pm) hot = true;
     } else {
         bool cool_temp = batt_temp_mc < 0 || batt_temp_mc <= ECO_CPU_THERM_COOL_MC;
-        bool cool_pm = (therm_status < 0 || therm_status < ECO_CPU_THERM_STATUS_DROP) &&
-                       (headroom_milli < 0 || headroom_milli <= ECO_CPU_HEADROOM_COOL_MILLI);
+        bool cool_pm = therm_status >= 0 ? (therm_status < ECO_CPU_THERM_STATUS_DROP)
+                                         : (headroom_milli < 0 || headroom_milli <= ECO_CPU_HEADROOM_COOL_MILLI);
         if (cool_temp && cool_pm) hot = false;
     }
     if (therm_throttled) *therm_throttled = hot;

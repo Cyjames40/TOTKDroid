@@ -31,6 +31,7 @@
 #include "../paths.h"
 #include "../platform.h"
 #include "../rt.h"
+#include "../nvn/vulkan/vc_coalesce.h"
 #include "eco_cpu.h"
 #include "../../android/common/guest_window.h"
 
@@ -246,6 +247,7 @@ static WtHot *wt_hot;
 static _Atomic uint32_t wt_hot_epoch;
 static void wt_lock(void);
 static void wt_unlock(void);
+static bool wt_reopen_all(void);
 
 // Fresh zero pages over the whole window (the old ones are released at once).
 bool plat_reset_guest(uint64_t lo, uint64_t hi) {
@@ -273,15 +275,32 @@ void plat_discard(uint64_t addr, uint64_t size) {
     if (vk_vamm_clear(addr, size)) return;
     if (wt_state && size && addr < wt_hi && addr + size > wt_lo) {
         // (tracked pages: what was read-only since asked turns to zeros now - counted as written, else the vertex cache
-        // kept the old bytes. Those pages stay read-only: a write faults and opens them, wt_fault's state-0 path.)
+        // kept the old bytes. Reopen contiguous PROT_READ runs immediately to PROT_READ|PROT_WRITE so remapped 128 KB
+        // alias blocks do not trigger 1-page-at-a-time odd faults when the game refills them.)
         uint64_t a = (addr < wt_lo ? wt_lo : addr) & ~0xFFFull, e = addr + size > wt_hi ? wt_hi : addr + size;
+        uint64_t p0 = (a - wt_lo) >> 12, p1 = (e - wt_lo + 0xFFF) >> 12;
         wt_lock();
-        for (uint64_t p = (a - wt_lo) >> 12; p < (e - wt_lo + 0xFFF) >> 12; p++) {
-            if (wt_state[p] == 1) wt_state[p] = 0;
+        for (uint64_t p = p0; p < p1;) {
             if (wt_hot) {
                 __atomic_store_n(&wt_hot[p].cool_until, 0u, __ATOMIC_RELAXED);
                 __atomic_store_n(&wt_hot[p].fault_meta, 0u, __ATOMIC_RELAXED);
             }
+            if (wt_state[p] != 1) { p++; continue; }
+            uint64_t q = p;
+            while (q < p1 && wt_state[q] == 1) {
+                wt_state[q] = 0;
+                if (wt_hot) {
+                    __atomic_store_n(&wt_hot[q].cool_until, 0u, __ATOMIC_RELAXED);
+                    __atomic_store_n(&wt_hot[q].fault_meta, 0u, __ATOMIC_RELAXED);
+                }
+                q++;
+            }
+            if (mprotect((void *)(uintptr_t)(wt_lo + (p << 12)), (q - p) << 12, PROT_READ | PROT_WRITE) &&
+                errno == ENOMEM) {
+                wt_reopen_all();
+                break;
+            }
+            p = q;
         }
         wt_unlock();
     }
@@ -313,13 +332,14 @@ static uint8_t *wt_state;  // per 4 KB page: 0 not tracked (counts as written), 
 #define WT_HOT_DEFAULT_FRAMES 90u
 #define WT_HOT_MAX_FRAMES 3600u
 #define WT_HOT_STREAK 3u
-#define WT_HOT_GAP 4u
+#define WT_HOT_GAP 8u
 static uint32_t wt_hot_cooldown;
 static _Atomic uint32_t wt_cur_frame;
 static _Atomic uint64_t wt_n_hot_bypassed;
 static uint64_t wt_n_hot_cooled;
 // A write fault reopens the run of still-read-only pages around the faulting one, up to wt_frun pages each way
-// (LARECOMP_WT_FAULT_RUN_KB, default 1024), in one mprotect instead of a page (and the next) per fault: fewer SIGSEGV round
+// (LARECOMP_WT_REOPEN_KB or legacy LARECOMP_WT_FAULT_RUN_KB; default 256 KB for alias-only placed-heap tracking,
+// 1024 KB for full-heap tracking), in one mprotect instead of a page (and the next) per fault: fewer SIGSEGV round
 // trips, and fewer splits of the driver's mapping of the memory (each page made writable alone in a read-only stretch
 // leaves two more maps, which never merge again). From Swap2-Native's fault_run (Banana Native 6624426f, MIT). The pages
 // of the run count as written (state 2), as the faulting one: the textures over them upload again at their next use.
@@ -337,10 +357,9 @@ void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
     if (!s) return;
     wt_lo = lo; wt_hi = hi;
     wt_state = s;
+    bool alias_only = hi <= HEAP_BASE;
     {  // (read here, not in the fault handler: getenv isn't signal-safe)
-        const char *e = getenv("LARECOMP_WT_FAULT_RUN_KB");
-        long kb = e ? atol(e) : 1024;
-        wt_frun = kb < 4 ? 1 : (uint64_t)kb >> 2;  // (at least the next page: a store across a boundary, wt_fault)
+        wt_frun = wt_reopen_pages(alias_only, getenv("LARECOMP_WT_REOPEN_KB"), getenv("LARECOMP_WT_FAULT_RUN_KB"));
     }
     {
         const char *e = getenv("LARECOMP_VC_HOT_COOLDOWN");
@@ -353,9 +372,9 @@ void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
         }
         if (wt_hot_cooldown) wt_hot = calloc((size_t)((hi - lo) >> 12), sizeof *wt_hot);
     }
-    fprintf(stderr, "[android] page write tracking on %#llx-%#llx (a fault reopens up to %llu KB each way, hot cooldown %u frames)\n",
-            (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)wt_frun << 2,
-            wt_hot ? wt_hot_cooldown : 0u);
+    fprintf(stderr, "[android] page write tracking on %#llx-%#llx (%s, a fault reopens up to %llu KB each way, hot cooldown %u frames)\n",
+            (unsigned long long)lo, (unsigned long long)hi, alias_only ? "alias-only" : "full-heap",
+            (unsigned long long)wt_frun << 2, wt_hot ? wt_hot_cooldown : 0u);
 }
 
 // (signal handler) a write to a page made read-only here: true when handled
