@@ -104,6 +104,13 @@ android {
     }
 
     signingConfigs {
+        val benchDebugKey = rootProject.file("bench-debug.keystore")
+        if (benchDebugKey.exists()) getByName("debug") {
+            storeFile = benchDebugKey
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         if (releaseKey.exists()) create("release") {
             val p = Properties().apply { releaseKey.inputStream().use { load(it) } }
             storeFile = file(p.getProperty("storeFile"))
@@ -114,6 +121,9 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         getByName("release") {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")

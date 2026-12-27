@@ -1200,23 +1200,23 @@ static void mask_to_cpuset(uint64_t mask, cpu_set_t *set) {
 }
 
 // The render thread (vulkan/async.c, ours: no part of the game's job system that LARECOMP_PIN broke) on the fastest
-// cores, or (when LARECOMP_ECO_CPU=1 on a 3-cluster SoC such as 4x little + 3x big + 1x prime) on the middle/big
-// cluster (second-highest max-freq cluster) to avoid Prime-core launch heat spikes and little-core drift.
+// cores, or (when LARECOMP_ECO_CPU=1 on a 3+ cluster SoC such as 4x little + 3x big + 1x prime) on all non-little
+// clusters (Big + Prime, e.g. 0xF0 on S22) to block little-core micro-dips while keeping full Big + Prime throughput.
 // LARECOMP_RENDER_BIG=1 / 0; LARECOMP_ECO_CPU=1 (default) / 0.
 void plat_render_thread_pin(void) {
     const char *e = getenv("LARECOMP_RENDER_BIG");
     long mhz[64] = {0};
     int n = read_cpu_max_freqs(mhz);
     if (plat_eco_cpu_on() && !(e && !atoi(e))) {
-        uint64_t mid_mask = 0;
-        long mid_mhz = 0;
-        int mid_k = 0;
-        if (eco_cpu_mid_cluster(mhz, n, &mid_mask, &mid_mhz, &mid_k)) {
+        uint64_t render_mask = 0;
+        long min_mhz = 0, max_mhz = 0;
+        int render_k = 0;
+        if (eco_cpu_render_mask(mhz, n, &render_mask, &min_mhz, &max_mhz, &render_k)) {
             cpu_set_t set;
-            mask_to_cpuset(mid_mask, &set);
+            mask_to_cpuset(render_mask, &set);
             int r = sched_setaffinity(0, sizeof set, &set);
-            LOG("[android] eco-cpu: render thread on middle/big cluster mask %#llx (%d cores, %ld MHz): %s\n",
-                (unsigned long long)mid_mask, mid_k, mid_mhz, r ? strerror(errno) : "ok");
+            LOG("[android] eco-cpu: render thread on big+prime mask %#llx (%d cores, %ld..%ld MHz): %s\n",
+                (unsigned long long)render_mask, render_k, min_mhz, max_mhz, r ? strerror(errno) : "ok");
             return;
         }
     }
@@ -1250,7 +1250,7 @@ static void init_eco_bg_mask_once(void) {
 
 // Background shader compiler / translator thread setup when LARECOMP_ECO_CPU=1: lowers scheduling priority (nice +10)
 // and, on 3+ cluster SoCs, sets affinity to all non-prime cores (breaking out of the render thread's inherited
-// mid-only mask so compiles can spill onto little cores while staying strictly off the hot Prime core).
+// Big+Prime mask so compiles can spill onto little cores while staying strictly off the hot Prime core).
 void plat_eco_bg_thread(void) {
     if (!plat_eco_cpu_on()) return;
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
@@ -1274,19 +1274,19 @@ void plat_thread_unpin(void) {
 // The render thread on the cores whose clock is allowed higher right now (called on its presents; looks once a
 // second). HyperOS throttles the two prime cores hardest when the phone is hot - 1.69 GHz against 2.2-3.5 for the
 // other six (2026-10-31, TOTK in the woods with Game Space) - and the scheduler kept the render thread, the frame's
-// limit, on a prime core. With LARECOMP_ECO_CPU=1 (default) on 3-cluster SoCs, keeps the render thread on the
-// middle/big cluster (second-highest max-freq cluster) rather than drifting back to all 8 cores or the single Prime.
+// limit, on a prime core. With LARECOMP_ECO_CPU=1 (default) on 3+ cluster SoCs, keeps the render thread on all
+// non-little clusters (Big + Prime, e.g. 0xF0 on S22) so it never drifts onto slow little cores.
 // LARECOMP_FOLLOW_CLOCK=0: off; LARECOMP_AB=<frames>:followclk alternates it (side 0: anywhere).
 void plat_render_follow_clock(void) {
     static int on = -1;
     if (on < 0) on = !getenv("LARECOMP_FOLLOW_CLOCK") || atoi(getenv("LARECOMP_FOLLOW_CLOCK"));
     if (!on) return;
     static uint64_t next;
-    static int applied = -1;  // (0: anywhere, 1: the faster / eco middle cluster cores)
+    static int applied = -1;  // (0: anywhere, 1: the faster / eco big+prime cluster cores)
     static cpu_set_t fast, any;
-    static uint64_t eco_mid_mask;
-    static long eco_mid_mhz;
-    static int eco_mid_k;
+    static uint64_t eco_render_mask;
+    static long eco_min_mhz, eco_max_mhz;
+    static int eco_render_k;
     static bool eco_checked;
     extern int vk_ab(const char *what);
     int ab = vk_ab("followclk");
@@ -1299,9 +1299,9 @@ void plat_render_follow_clock(void) {
             if (plat_eco_cpu_on() && !(rb && !atoi(rb))) {
                 long info_max[64] = {0};
                 int nc = read_cpu_max_freqs(info_max);
-                if (eco_cpu_mid_cluster(info_max, nc, &eco_mid_mask, &eco_mid_mhz, &eco_mid_k)) {
-                    LOG("[android] eco-cpu: follow-clock holding middle/big cluster mask %#llx (%d cores, %ld MHz)\n",
-                        (unsigned long long)eco_mid_mask, eco_mid_k, eco_mid_mhz);
+                if (eco_cpu_render_mask(info_max, nc, &eco_render_mask, &eco_min_mhz, &eco_max_mhz, &eco_render_k)) {
+                    LOG("[android] eco-cpu: follow-clock holding big+prime mask %#llx (%d cores, %ld..%ld MHz)\n",
+                        (unsigned long long)eco_render_mask, eco_render_k, eco_min_mhz, eco_max_mhz);
                 }
             }
         }
@@ -1333,17 +1333,17 @@ void plat_render_follow_clock(void) {
         CPU_ZERO(&fast);
         CPU_ZERO(&any);
         int k = 0;
-        uint64_t online_mid = 0;
+        uint64_t online_render = 0;
         for (int c = 0; c < n; c++) {
             if (mx[c]) {
                 CPU_SET(c, &any);
-                if (eco_mid_mask & (1ull << c)) online_mid |= 1ull << c;
+                if (eco_render_mask & (1ull << c)) online_render |= 1ull << c;
             }
             if ((cap[c] == 0 || cap[c] >= 512) && mx[c] && mx[c] >= best) { CPU_SET(c, &fast); k++; }
         }
-        bool use_eco = online_mid != 0;
+        bool use_eco = online_render != 0;
         if (use_eco) {
-            mask_to_cpuset(online_mid, &fast);
+            mask_to_cpuset(online_render, &fast);
             k = CPU_COUNT(&fast);
         } else {
             // (the faster ones only when some cores are held at least 10% below them and they are more than two - not the
@@ -1357,8 +1357,8 @@ void plat_render_follow_clock(void) {
             static int nlog;
             if (nlog++ < 40) {
                 if (use_eco)
-                    LOG("[android] cpu clock caps: %ld..%ld MHz; eco-cpu render mask %#llx (%d cores, %ld MHz cluster)\n",
-                        low / 1000, best / 1000, (unsigned long long)online_mid, k, eco_mid_mhz);
+                    LOG("[android] cpu clock caps: %ld..%ld MHz; eco-cpu render mask %#llx (%d cores, %ld..%ld MHz big+prime)\n",
+                        low / 1000, best / 1000, (unsigned long long)online_render, k, eco_min_mhz, eco_max_mhz);
                 else
                     LOG("[android] cpu clock caps: %ld..%ld MHz; render thread on %d cores\n",
                         low / 1000, best / 1000, CPU_COUNT(&fast));

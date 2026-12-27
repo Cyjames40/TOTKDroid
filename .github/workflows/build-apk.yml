@@ -63,6 +63,19 @@ jobs:
           chmod +x android/totkrecompandroid/gradlew
           cd android/totkrecompandroid && ./gradlew assembleBenchDebug
 
+      - name: Verify Bench Debug APK signing certificate
+        run: |
+          APK="android/totkrecompandroid/app/build/outputs/apk/bench/debug/app-bench-debug.apk"
+          EXPECTED_SHA256="269bd9d3fe2b46f0ea5ecdbf7a972ccc2388b9d233e3289978533cf56d89bc80"
+          CERT_OUT="$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK")"
+          echo "$CERT_OUT"
+          ACTUAL_SHA256="$(echo "$CERT_OUT" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF)}' | tr -d ':')"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: APK certificate SHA-256 mismatch: expected $EXPECTED_SHA256, got ${ACTUAL_SHA256:-<none>}" >&2
+            exit 1
+          fi
+          echo "Verified app-bench-debug.apk SHA-256 digest: $ACTUAL_SHA256"
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:

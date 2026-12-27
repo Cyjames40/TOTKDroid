@@ -1,7 +1,7 @@
 // Unit tests for S22 thermal/stability policies:
 //   1. Smart 64-page vc_flush coalescing (vc_coalesce.h: LARECOMP_VC_SMART_COALESCE)
-//   2. GPU-bound-only gpufloor auto gating + battery/PowerManager thermal ceiling (gpu_floor_smart.h)
-//   3. Eco CPU 3-cluster middle/big + non-prime bg mask + compiler thermal slot throttling (eco_cpu.h)
+//   2. GPU-bound-only gpufloor auto gating, missed-frame tracking, and thermal ceiling (gpu_floor_smart.h)
+//   3. Eco CPU 3-cluster Big+Prime render mask (0xF0) + non-prime bg mask (0x7F) + thermal compile cap (eco_cpu.h)
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -72,51 +72,96 @@ int main(void) {
     assert(!gpufloor_smart_update(&s, 1000 * MS, 0, 38000, 1, 500, 44000));
     assert(!gpufloor_smart_allow_auto(&s));
 
-    // CPU-bound window: 80 ms GPU wait in 500 ms (16% < 35%) -> stays CPU-bound (floor 0).
-    assert(!gpufloor_smart_update(&s, 1500 * MS, 80 * MS, 38000, 1, 500, 44000));
-    assert(s.gpuwait_pct == 16 && !s.gpu_bound && !gpufloor_smart_allow_auto(&s));
+    // CPU-bound window: 0 ms GPU wait in 500 ms (0% < 15%, e.g. 50-75% res) -> stays CPU-bound (floor 0).
+    assert(!gpufloor_smart_update(&s, 1500 * MS, 0 * MS, 38000, 1, 500, 44000));
+    assert(s.gpuwait_pct == 0 && !s.gpu_bound && !gpufloor_smart_allow_auto(&s));
 
-    // GPU-bound window: 200 ms GPU wait in 500 ms (40% >= 35%) -> enters gpu_bound!
-    assert(gpufloor_smart_update(&s, 2000 * MS, 280 * MS, 38000, 1, 500, 44000));
-    assert(s.gpuwait_pct == 40 && s.gpu_bound && gpufloor_smart_allow_auto(&s));
+    // Still CPU-bound at 10% (50 ms / 500 ms < 15%).
+    assert(!gpufloor_smart_update(&s, 2000 * MS, 50 * MS, 38000, 1, 500, 44000));
+    assert(s.gpuwait_pct == 10 && !s.gpu_bound && !gpufloor_smart_allow_auto(&s));
 
-    // Deadband window: 140 ms in 500 ms (28%, between 22% and 35%) -> holds gpu_bound (no oscillation).
-    assert(!gpufloor_smart_update(&s, 2500 * MS, 420 * MS, 39000, 1, 600, 44000));
-    assert(s.gpuwait_pct == 28 && s.gpu_bound && gpufloor_smart_allow_auto(&s));
+    // GPU-bound window: 75 ms GPU wait in 500 ms (15% >= 15%) -> enters gpu_bound!
+    assert(gpufloor_smart_update(&s, 2500 * MS, 125 * MS, 38000, 1, 500, 44000));
+    assert(s.gpuwait_pct == 15 && s.gpu_bound && gpufloor_smart_allow_auto(&s));
 
-    // Single low window (10% < 22%): still held by 2-window exit hysteresis.
-    assert(!gpufloor_smart_update(&s, 3000 * MS, 470 * MS, 39000, 1, 600, 44000));
-    assert(s.gpuwait_pct == 10 && s.gpu_bound && s.low_streak == 1);
+    // Deadband window: 50 ms in 500 ms (10%, between 8% and 15%) -> holds gpu_bound (no oscillation).
+    assert(!gpufloor_smart_update(&s, 3000 * MS, 175 * MS, 39000, 1, 600, 44000));
+    assert(s.gpuwait_pct == 10 && s.gpu_bound && gpufloor_smart_allow_auto(&s));
 
-    // Second consecutive low window (12% < 22%): drops back to CPU-bound (floor 0).
-    assert(gpufloor_smart_update(&s, 3500 * MS, 530 * MS, 39000, 1, 600, 44000));
-    assert(s.gpuwait_pct == 12 && !s.gpu_bound && !gpufloor_smart_allow_auto(&s));
+    // Single low window (6% < 8%): still held by 2-window exit hysteresis.
+    assert(!gpufloor_smart_update(&s, 3500 * MS, 205 * MS, 39000, 1, 600, 44000));
+    assert(s.gpuwait_pct == 6 && s.gpu_bound && s.low_streak == 1);
 
-    // Re-enter GPU-bound (50%), then exceed 44 C battery ceiling -> immediately blocked.
-    assert(gpufloor_smart_update(&s, 4000 * MS, 780 * MS, 40000, 1, 700, 44000));
-    assert(gpufloor_smart_allow_auto(&s));
-    assert(gpufloor_smart_update(&s, 4100 * MS, 780 * MS, 44000, 1, 700, 44000));
+    // Second consecutive low window (6% < 8%): drops back to CPU-bound (floor 0).
+    assert(gpufloor_smart_update(&s, 4000 * MS, 235 * MS, 39000, 1, 600, 44000));
+    assert(s.gpuwait_pct == 6 && !s.gpu_bound && !gpufloor_smart_allow_auto(&s));
+
+    // Re-enter GPU-bound at 34% (~681 ms / 2 s), then exceed 44 C battery ceiling -> immediately blocked.
+    assert(gpufloor_smart_update(&s, 4500 * MS, 405 * MS, 40000, 1, 700, 44000));
+    assert(s.gpuwait_pct == 34 && gpufloor_smart_allow_auto(&s));
+    assert(gpufloor_smart_update(&s, 4600 * MS, 405 * MS, 44000, 1, 700, 44000));
     assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
 
     // Still hot at 43 C (within 2 C hysteresis of 44 C).
-    assert(!gpufloor_smart_update(&s, 4200 * MS, 780 * MS, 43000, 1, 700, 44000));
+    assert(!gpufloor_smart_update(&s, 4700 * MS, 405 * MS, 43000, 1, 700, 44000));
     assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
 
     // Cools to 42 C (<= 44000 - 2000) -> thermal ceiling clears.
-    assert(gpufloor_smart_update(&s, 4300 * MS, 780 * MS, 42000, 1, 700, 44000));
+    assert(gpufloor_smart_update(&s, 4800 * MS, 405 * MS, 42000, 1, 700, 44000));
     assert(!s.temp_hot && gpufloor_smart_allow_auto(&s));
 
     // PowerManager SEVERE (3) trips ceiling even when battery temp < 44 C; clears once < 3 and headroom <= 0.85.
-    assert(gpufloor_smart_update(&s, 4400 * MS, 780 * MS, 41000, 3, 950, 44000));
+    assert(gpufloor_smart_update(&s, 4900 * MS, 405 * MS, 41000, 3, 950, 44000));
     assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
-    assert(!gpufloor_smart_update(&s, 4450 * MS, 780 * MS, 41000, 2, 900, 44000));  // headroom 0.90 still > 0.85
+    assert(!gpufloor_smart_update(&s, 4950 * MS, 405 * MS, 41000, 2, 900, 44000));  // headroom 0.90 still > 0.85
     assert(s.temp_hot);
-    assert(gpufloor_smart_update(&s, 4500 * MS, 780 * MS, 41000, 2, 850, 44000));
+    assert(gpufloor_smart_update(&s, 5000 * MS, 405 * MS, 41000, 2, 850, 44000));
     assert(!s.temp_hot && gpufloor_smart_allow_auto(&s));
 
     // max_temp_mc == 0 disables both battery and PowerManager thermal ceilings.
-    assert(!gpufloor_smart_update(&s, 4550 * MS, 780 * MS, 50000, 4, 1200, 0));
+    assert(!gpufloor_smart_update(&s, 5050 * MS, 405 * MS, 50000, 4, 1200, 0));
     assert(!s.temp_hot && gpufloor_smart_allow_auto(&s));
+
+    // --- 2b. GpuFloorAuto missed-frame tracking & smart gating order ---
+    const uint64_t PERIOD_30 = 33333333ull;
+    const uint64_t DT_GOOD = 33000000ull;
+    const uint64_t DT_MISS = 42000000ull;  // > 33.33 ms * 1.125 = 37.5 ms
+    GpuFloorAuto a = {0};
+
+    // Missed frames while auto_allow == false (CPU-bound / initial 500 ms window) MUST still be counted!
+    for (uint64_t f = 1; f <= 8; f++) {
+        assert(gpufloor_auto_step(&a, f, DT_MISS, PERIOD_30, false) == false);
+    }
+    assert(a.misses_total == 8 && !a.boost);
+
+    // Once auto_allow turns true (e.g. GPU wait crosses 20% -> 25%), boost engages immediately on recent misses.
+    assert(gpufloor_auto_step(&a, 9, DT_MISS, PERIOD_30, true) == true);
+    assert(a.misses_total == 9 && a.boost && a.hold == 300 && a.hold_until == 309);
+
+    // Thermal ceiling / CPU-bound drops boost cleanly without setting dropped_at or escalating hold backoff.
+    assert(gpufloor_auto_step(&a, 10, DT_GOOD, PERIOD_30, false) == false);
+    assert(!a.boost && a.dropped_at == 0 && a.hold == 300);
+
+    // Cool down while smooth -> stays at floor 0 once recent_bad_until expires.
+    for (uint64_t f = 11; f <= 50; f++) {
+        assert(gpufloor_auto_step(&a, f, DT_GOOD, PERIOD_30, false) == false);
+    }
+    assert(gpufloor_auto_step(&a, 51, DT_GOOD, PERIOD_30, true) == false);
+    assert(!a.boost);
+
+    // Trigger boost while auto_allow == true, then run 300+ smooth frames -> normal release sets dropped_at.
+    for (uint64_t f = 52; f <= 57; f++) gpufloor_auto_step(&a, f, DT_MISS, PERIOD_30, true);
+    assert(a.boost && a.hold == 300);
+    uint64_t release_f = a.hold_until;
+    for (uint64_t f = 58; f < release_f; f++) {
+        assert(gpufloor_auto_step(&a, f, DT_GOOD, PERIOD_30, true) == true);
+    }
+    assert(gpufloor_auto_step(&a, release_f, DT_GOOD, PERIOD_30, true) == false);
+    assert(!a.boost && a.dropped_at == release_f);
+
+    // Relapse within 300 frames of normal release -> hold doubles (300 -> 600).
+    for (uint64_t f = release_f + 1; f <= release_f + 6; f++) gpufloor_auto_step(&a, f, DT_MISS, PERIOD_30, true);
+    assert(a.boost && a.hold == 600);
 
     // --- 3. eco_cpu.h (LARECOMP_ECO_CPU) ---
     assert(eco_cpu_env_on(NULL) == true);
@@ -125,19 +170,27 @@ int main(void) {
     assert(eco_cpu_env_on("0") == false);
 
     // Snapdragon 8 Gen 1: 4x 1785.6 MHz + 3x 2496 MHz + 1x 2995.2 MHz
-    // -> middle/big = 0x70 (2496 MHz, 3 cores), non-prime bg = 0x7F (7 cores).
+    // -> render (Big+Prime) = 0xF0 (2496..2995 MHz, 4 cores), non-prime bg = 0x7F (7 cores).
     const long s22_freqs[8] = {1785600, 1785600, 1785600, 1785600, 2496000, 2496000, 2496000, 2995200};
     uint64_t mask = 0;
-    long mhz = 0;
+    long min_mhz = 0, max_mhz = 0;
     int cnt = 0;
-    assert(eco_cpu_mid_cluster(s22_freqs, 8, &mask, &mhz, &cnt) == true);
-    assert(mask == 0x70ull && mhz == 2496 && cnt == 3);
+    assert(eco_cpu_render_mask(s22_freqs, 8, &mask, &min_mhz, &max_mhz, &cnt) == true);
+    assert(mask == 0xF0ull && min_mhz == 2496 && max_mhz == 2995 && cnt == 4);
     assert(eco_cpu_bg_mask(s22_freqs, 8, &mask, &cnt) == true);
     assert(mask == 0x7Full && cnt == 7);
 
-    // 2-cluster SoC (e.g. 6x little + 2x big): returns false (not a 3-cluster SoC).
+    // 4-cluster SoC (e.g. Snapdragon 8 Gen 3: 2x little + 2x mid-low + 3x mid-high + 1x prime):
+    // -> render selects all non-little clusters = 0xFC (6 cores), non-prime bg = 0x7F (7 cores).
+    const long four_cluster[8] = {2265600, 2265600, 2956800, 2956800, 3148800, 3148800, 3148800, 3302400};
+    assert(eco_cpu_render_mask(four_cluster, 8, &mask, &min_mhz, &max_mhz, &cnt) == true);
+    assert(mask == 0xFCull && min_mhz == 2956 && max_mhz == 3302 && cnt == 6);
+    assert(eco_cpu_bg_mask(four_cluster, 8, &mask, &cnt) == true);
+    assert(mask == 0x7Full && cnt == 7);
+
+    // 2-cluster SoC (e.g. 6x little + 2x big): returns false (not a 3+ cluster SoC).
     const long two_cluster[8] = {1800000, 1800000, 1800000, 1800000, 1800000, 1800000, 2200000, 2200000};
-    assert(eco_cpu_mid_cluster(two_cluster, 8, &mask, &mhz, &cnt) == false);
+    assert(eco_cpu_render_mask(two_cluster, 8, &mask, &min_mhz, &max_mhz, &cnt) == false);
     assert(eco_cpu_bg_mask(two_cluster, 8, &mask, &cnt) == false);
 
     // Compiler concurrency throttling: capped at 2, drops to 1 at >= 42 C battery or thermal >= 2 / headroom >= 0.90.
@@ -152,6 +205,6 @@ int main(void) {
     assert(eco_cpu_compile_slots(4, 39000, 1, 800, &hot) == 2 && !hot); // headroom <= 0.80 clears
     assert(eco_cpu_compile_slots(1, 35000, 0, 200, &hot) == 1 && !hot); // respects lower memory/maps cap of 1
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor smart gate & thermal ceiling, eco_cpu 3-cluster & compile cap)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor smart gate/auto/thermal, eco_cpu Big+Prime & compile cap)\n");
     return 0;
 }

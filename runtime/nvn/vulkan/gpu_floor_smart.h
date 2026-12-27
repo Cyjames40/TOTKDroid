@@ -7,14 +7,19 @@
 #include <stdlib.h>
 
 enum {
-    GPUFLOOR_GW_ENTER_PCT = 35u,          // raise allowed when recent GPU wait >= 35% of elapsed time
-    GPUFLOOR_GW_EXIT_PCT = 22u,           // drop to floor 0 once GPU wait < 22% ...
+    GPUFLOOR_GW_ENTER_PCT = 15u,          // raise allowed when recent GPU wait >= 15% (0% stays floor 0; 1x GPU stalls boost)
+    GPUFLOOR_GW_EXIT_PCT = 8u,            // drop to floor 0 once GPU wait < 8% ...
     GPUFLOOR_GW_EXIT_WINDOWS = 2u,        // ... for 2 consecutive windows (~1.0 s hysteresis)
     GPUFLOOR_DEFAULT_MAX_TEMP_MC = 44000, // 44 C default battery/chassis thermal ceiling (millidegrees C)
     GPUFLOOR_TEMP_HYST_MC = 2000,         // 2 C cool-down hysteresis before re-allowing floor
     GPUFLOOR_THERM_STATUS_HOT = 3,        // Android PowerManager THERMAL_STATUS_SEVERE (3)
     GPUFLOOR_HEADROOM_HOT_MILLI = 1000,   // PowerManager thermal headroom >= 1.00 (throttling begins)
     GPUFLOOR_HEADROOM_COOL_MILLI = 850,   // hysteresis cool-down for thermal headroom (<= 0.85)
+    GPUFLOOR_AUTO_WINDOW = 20u,           // frames per Auto deadline-miss evaluation window
+    GPUFLOOR_AUTO_MISS_TRIG = 6u,         // missed frames in window needed to request floor boost
+    GPUFLOOR_AUTO_HOLD_MIN = 300u,        // initial floor hold duration (frames)
+    GPUFLOOR_AUTO_HOLD_MAX = 4800u,       // max backoff hold duration (frames)
+    GPUFLOOR_AUTO_RECENT_FRAMES = 30u,    // carry recent bad-window signal across smart-gate transitions
 };
 
 #define GPUFLOOR_GW_WINDOW_NS 500000000ull  // 500 ms measurement window
@@ -74,7 +79,7 @@ static inline bool gpufloor_smart_update(GpuFloorSmart *s, uint64_t now_ns, uint
                 s->low_streak = 0;
             }
         } else {
-            s->low_streak = 0;  // deadband [22%, 35%): hold current state without oscillating
+            s->low_streak = 0;  // deadband [8%, 15%): hold current state without oscillating
         }
     }
 
@@ -99,4 +104,83 @@ static inline bool gpufloor_smart_update(GpuFloorSmart *s, uint64_t now_ns, uint
 
 static inline bool gpufloor_smart_allow_auto(const GpuFloorSmart *s) {
     return s && s->gpu_bound && !s->temp_hot;
+}
+
+typedef struct {
+    uint64_t hold_until;
+    uint64_t dropped_at;
+    uint64_t hold;              // 0 -> initialized to GPUFLOOR_AUTO_HOLD_MIN
+    uint64_t misses_total;      // all missed deadlines in mode auto (always counted, even when gated off)
+    uint64_t recent_bad_until;  // frame until which recent miss pressure can trigger boost immediately
+    unsigned win_n;
+    unsigned win_miss;
+    bool boost;
+} GpuFloorAuto;
+
+static inline void gpufloor_auto_reset_active(GpuFloorAuto *a) {
+    if (!a) return;
+    a->boost = false;
+    a->win_n = 0;
+    a->win_miss = 0;
+    a->recent_bad_until = 0;
+}
+
+// Advances mode Auto missed-frame tracking and applies the smart gate (auto_allow).
+// Missed frames are always measured first so misses_total stays accurate and win_miss / recent_bad_until
+// are ready the instant auto_allow transitions false -> true, while suppressing boost cleanly (without
+// escalating hold backoff) whenever auto_allow is false.
+static inline bool gpufloor_auto_step(GpuFloorAuto *a, uint64_t frame, uint64_t dt_ns, uint64_t period_ns,
+                                      bool auto_allow) {
+    if (!a) return false;
+    if (!a->hold) a->hold = GPUFLOOR_AUTO_HOLD_MIN;
+
+    if (dt_ns > 0 && period_ns > 0) {
+        bool miss = dt_ns > period_ns + period_ns / 8 && dt_ns < 250000000ull;
+        a->win_n++;
+        if (miss) {
+            a->win_miss++;
+            a->misses_total++;
+        }
+        if (a->win_miss >= GPUFLOOR_AUTO_MISS_TRIG) {
+            a->recent_bad_until = frame + GPUFLOOR_AUTO_RECENT_FRAMES;
+        }
+        if (a->win_n >= GPUFLOOR_AUTO_WINDOW) {
+            if (a->win_miss >= GPUFLOOR_AUTO_MISS_TRIG)
+                a->recent_bad_until = frame + GPUFLOOR_AUTO_RECENT_FRAMES;
+            if (a->boost && a->win_miss && auto_allow)
+                a->hold_until = frame + a->hold;  // still missing: extend hold
+            a->win_n = 0;
+            a->win_miss = 0;
+        }
+    }
+
+    if (!auto_allow) {
+        // CPU-bound or over thermal ceiling: drop floor 0 cleanly without wiping miss tracking or escalating backoff.
+        a->boost = false;
+        return false;
+    }
+
+    if (!a->boost && a->recent_bad_until && frame <= a->recent_bad_until) {
+        if (a->dropped_at && frame >= a->dropped_at && frame - a->dropped_at < GPUFLOOR_AUTO_HOLD_MIN &&
+            a->hold < GPUFLOOR_AUTO_HOLD_MAX) {
+            a->hold *= 2;  // the previous release did not hold
+        } else if (!a->dropped_at || frame < a->dropped_at || frame - a->dropped_at >= GPUFLOOR_AUTO_HOLD_MIN) {
+            a->hold = GPUFLOOR_AUTO_HOLD_MIN;
+        }
+        a->boost = true;
+        a->hold_until = frame + a->hold;
+        a->recent_bad_until = 0;
+        a->win_n = 0;
+        a->win_miss = 0;
+    } else if (a->boost && frame >= a->hold_until) {
+        if (a->win_miss > 0) {
+            a->hold_until = frame + a->hold;
+        } else {
+            a->boost = false;
+            a->dropped_at = frame;
+            a->recent_bad_until = 0;
+        }
+    }
+
+    return a->boost;
 }

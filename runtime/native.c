@@ -650,7 +650,7 @@ static int fix_hyst_cooldown9(Cpu *c) {  // ldr w9, [x20, #0x14]
 //    joined at main+0x6834fc; main+0x683500 (mov w6, #0xbb0, run after the hook) is where both go down to N (1..3), before they
 //    are published (+0x683504 .., the descriptor count at +0x68362c, the split loop). w16 is the stub's (x16 / x17 come back
 //    from its frame, [guest sp - 48]), so its new value goes there as well. Read every time (applies at once);
-//    LARECOMP_SHADOW_CASCADES=<0..3> over the Video tab's choice.
+//    LARECOMP_SHADOW_CASCADES=<1..4> overrides the Video tab's choice (4 leaves the game's 4 cascades uncapped).
 //  - point shadows: the light system sizes its pool of point shadows with the setting's budget (main+0xb866b4, ldr w1, [x0]:
 //    the accessor's result, the game's own count): min(budget, N) there, never more than the game's. Read when the pool is made
 //    (the game's lights set up): a change comes with the next one. LARECOMP_POINT_SHADOWS=<0..64>: N (0: the game's).
@@ -661,15 +661,37 @@ static int shadow_cap_env(const char *name, int *cache) {
     }
     return *cache;
 }
-static int fix_shadow_cascades(Cpu *c) {  // mov w6, #0xbb0
+static int shadow_cascades_env(void) {
     static int env = -2;
-    int e = shadow_cap_env("LARECOMP_SHADOW_CASCADES", &env);
-    int n = e >= 0 ? e : g_settings.shadow_cascades;
+    if (env == -2) {
+        const char *e = getenv("LARECOMP_SHADOW_CASCADES");
+        if (!e || !*e) {
+            env = -1;
+        } else {
+            char *end = NULL;
+            long v = strtol(e, &end, 10);
+            if (end == e || *end != '\0' || v < 1 || v > 4) {
+                LOG("[totk] ignoring invalid LARECOMP_SHADOW_CASCADES=%s (expected 1..4)\n", e);
+                env = -1;
+            } else {
+                env = (int)v;
+                LOG("[totk] LARECOMP_SHADOW_CASCADES=%d overriding cascade count (setting %d)\n", env,
+                    g_settings.shadow_cascades);
+            }
+        }
+    }
+    return env;
+}
+static int fix_shadow_cascades(Cpu *c) {  // mov w6, #0xbb0
+    int e = shadow_cascades_env();
+    int n = e >= 1 ? e : g_settings.shadow_cascades;
     if (n < 1 || n > 3) return 0;
     int32_t w15 = (int32_t)c->x[15], w16 = (int32_t)c->x[16];
     if (w15 <= n && w16 <= n) return 0;
     static int logged;
-    if (logged < 4) logged++, LOG("[totk] shadow cascades %d / %d capped at %d\n", (int)w15, (int)w16, n);
+    if (logged < 4)
+        logged++, LOG("[totk] shadow cascades %d / %d capped at %d%s\n", (int)w15, (int)w16, n,
+                      e >= 1 ? " (LARECOMP_SHADOW_CASCADES)" : "");
     if (w15 > n) c->x[15] = (uint32_t)n;
     if (w16 > n) {
         uint64_t v = (uint32_t)n;

@@ -46,36 +46,40 @@ static inline int eco_cpu_freq_tiers(const long *max_freq_khz, int n, long tiers
     return ntiers;
 }
 
-// On 3+ cluster SoCs (e.g. 4x little + 3x big + 1x prime on Snapdragon 8 Gen 1), selects the middle/big cluster
-// (second-highest cpuinfo_max_freq tier) instead of the single Prime core or all cores.
-// Returns true and fills *mask_out / *mhz_out / *count_out when a 3+ cluster middle/big cluster is found.
-static inline bool eco_cpu_mid_cluster(const long *max_freq_khz, int n, uint64_t *mask_out, long *mhz_out, int *count_out) {
+// On 3+ cluster SoCs (e.g. 4x little + 3x big + 1x prime on Snapdragon 8 Gen 1), selects all non-little clusters
+// (Big + Prime, every core with cpuinfo_max_freq strictly above the lowest frequency tier) so the render thread
+// stays off slow little cores while keeping full Big + Prime throughput (e.g. mask 0xF0 on S22: 3x A710 + 1x X2).
+// Returns true and fills *mask_out / *min_mhz_out / *max_mhz_out / *count_out when a 3+ cluster SoC is detected.
+static inline bool eco_cpu_render_mask(const long *max_freq_khz, int n, uint64_t *mask_out, long *min_mhz_out,
+                                       long *max_mhz_out, int *count_out) {
     if (mask_out) *mask_out = 0;
-    if (mhz_out) *mhz_out = 0;
+    if (min_mhz_out) *min_mhz_out = 0;
+    if (max_mhz_out) *max_mhz_out = 0;
     if (count_out) *count_out = 0;
     long tiers[16] = {0};
     int ntiers = eco_cpu_freq_tiers(max_freq_khz, n, tiers);
     if (ntiers < 3) return false;
     if (n > 64) n = 64;
 
-    long mid_khz = tiers[1];
+    long little_khz = tiers[ntiers - 1];
     uint64_t mask = 0;
     int cnt = 0;
     for (int c = 0; c < n; c++) {
-        if (max_freq_khz[c] == mid_khz) {
+        if (max_freq_khz[c] > little_khz) {
             mask |= 1ull << c;
             cnt++;
         }
     }
     if (!mask) return false;
     if (mask_out) *mask_out = mask;
-    if (mhz_out) *mhz_out = mid_khz / 1000L;
+    if (min_mhz_out) *min_mhz_out = tiers[ntiers - 2] / 1000L;
+    if (max_mhz_out) *max_mhz_out = tiers[0] / 1000L;
     if (count_out) *count_out = cnt;
     return true;
 }
 
 // On 3+ cluster SoCs, returns the mask of all non-prime cores (little + middle/big, excluding the top Prime tier).
-// Used by background shader compiler/translator threads so they do not inherit the render thread's mid-only mask
+// Used by background shader compiler/translator threads so they do not inherit the render thread's Big+Prime mask
 // (allowing spillover onto little cores) while staying strictly off the hot Prime core.
 static inline bool eco_cpu_bg_mask(const long *max_freq_khz, int n, uint64_t *mask_out, int *count_out) {
     if (mask_out) *mask_out = 0;
