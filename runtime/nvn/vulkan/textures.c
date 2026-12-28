@@ -599,7 +599,11 @@ bool renderer_texture_level_fresh(NvnTexture *t) {
 
 void renderer_texture_mark_presented(NvnTexture *t) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
-    if (b) b->presented = true;
+    if (b) {
+        b->presented = true;
+        uint64_t pf = vk_frame_counter();
+        b->presented_frame = pf ? pf : 1;
+    }
 }
 
 bool renderer_texture_presented(NvnTexture *t) {
@@ -643,6 +647,7 @@ static void views_forget_at(TexBackend *b, uint64_t seq);
 static uint64_t g_tex_live_bytes;
 static int g_tex_resident;
 static uint64_t g_tex_evict_last_frame;
+static bool g_tex_evict_low_yield;
 static uint64_t g_stale_rt_last_frame;
 #ifdef __ANDROID__
 // (the render thread (vulkan/async.c) collects and defers too, the game thread meanwhile: the list grew under a
@@ -916,8 +921,9 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 #endif
     extern bool vk_low_ram(void);
     uint64_t est_bytes = tex_est_image_bytes(t, tw, th, depth, layers, levels, samples, vf);
+    bool is_rt = depthfmt || b->rs_group != RS_NONE || (t->flags & 8) != 0 || b->gpu_owned;
     vk_textures_evict_prealloc(est_bytes);
-    bool dedicated = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est_bytes);
+    bool dedicated = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_placed_tight_ram(), is_rt, est_bytes);
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                   .flags = dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
     VmaAllocationInfo alloc_info = {0};
@@ -934,7 +940,8 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 #endif
         est_bytes = tex_est_image_bytes(t, tw, th, depth, layers, levels, samples, vf);
         vk_textures_evict_prealloc(est_bytes);
-        ai.flags = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est_bytes) ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
+        ai.flags = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_placed_tight_ram(), is_rt, est_bytes)
+                       ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &alloc_info));
         depthfmt = false;
     }
@@ -1433,8 +1440,8 @@ static bool tex_font_atlas_hash_on(void) {
     static int on = -1;
     if (on < 0) {
         on = heap_font_atlas_hash_env_on(getenv("LARECOMP_FONT_ATLAS_HASH")) ? 1 : 0;
-        LOG("[vk] textures: 2D R8 font atlas 20-frame hash & eviction guard %s (LARECOMP_FONT_ATLAS_HASH=%d)\n",
-            on ? "enabled" : "disabled", on);
+        LOG("[vk] textures: 2048x4096 R8 font atlas incremental 1/%d-slice hash & eviction guard %s (LARECOMP_FONT_ATLAS_HASH=%d)\n",
+            HEAP_FONT_ATLAS_SLICES, on ? "enabled" : "disabled", on);
     }
     return on != 0;
 }
@@ -1503,6 +1510,7 @@ static HeapTexEvictInfo tex_evict_info(const NvnTexture *t, const TexBackend *b)
         .alloc_bytes = __atomic_load_n(&b->alloc_bytes, __ATOMIC_RELAXED),
         .last_seq = b->last_seq,
         .last_frame = b->last_frame,
+        .presented_frame = b->presented_frame,
         .width = t->width,
         .height = t->height,
         .levels = t->levels ? t->levels : 1u,
@@ -1519,6 +1527,7 @@ static HeapTexEvictInfo tex_evict_info(const NvnTexture *t, const TexBackend *b)
         .pinned = vk_tex_pinned(t),
         .has_pending_cpu = pending_cpu,
         .is_font_atlas = font_guard,
+        .in_world = vk_in_world(),
     };
 }
 
@@ -1543,6 +1552,8 @@ static uint64_t evict_texture_entry(TexBackend *b) {
     b->same_run = 0;
     b->rt_frame = 0;
     b->rt_oneoff = false;
+    b->font_slice_valid = false;
+    b->font_slice_cursor = 0;
     return ab;
 }
 
@@ -1574,7 +1585,12 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
         if (!heap_tex_evict_eligible(&info, done, now, min_idle)) continue;
         cands[nc++] = (TexEvictCand){i, b->last_frame, info.alloc_bytes};
     }
-    if (!nc) { free(cands); return; }
+    if (!nc) {
+        free(cands);
+        g_tex_evict_last_frame = now ? now : 1;
+        g_tex_evict_low_yield = true;
+        return;
+    }
     // Sorted oldest last_frame first, so >=150-frame idle textures are always evicted before 12..149-frame emergency ones.
     qsort(cands, (size_t)nc, sizeof *cands, tex_evict_cmp);
 
@@ -1590,15 +1606,17 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
         evicted++;
     }
     free(cands);
+    g_tex_evict_last_frame = now ? now : 1;
+    g_tex_evict_low_yield = freed_bytes < (uint64_t)HEAP_TEX_LOW_YIELD_MIN_BYTES;
     if (evicted) {
-        g_tex_evict_last_frame = now ? now : 1;
         vk_collect_dead();  // destroys views then images/VMA allocations immediately since seq <= done
         static int nlog;
         if (nlog++ < 32 || !(nlog % 10))
-            LOG("[vk] texture budget eviction (%s): evicted %d (%llu MB, %d stale RTs), live %llu MB / %llu MB budget (target %llu MB, %d resident)\n",
+            LOG("[vk] texture budget eviction (%s): evicted %d (%llu MB, %d stale RTs), live %llu MB / %llu MB budget (target %llu MB, %d resident)%s\n",
                 reason, evicted, (unsigned long long)(freed_bytes >> 20), evicted_rt,
                 (unsigned long long)(g_tex_live_bytes >> 20), (unsigned long long)(budget >> 20),
-                (unsigned long long)(target >> 20), __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED));
+                (unsigned long long)(target >> 20), __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED),
+                g_tex_evict_low_yield ? " [low-yield 90f backoff]" : "");
     }
 }
 
@@ -1606,7 +1624,9 @@ void vk_textures_evict_prealloc(uint64_t req_bytes) {
     tex_evict_read_env();
     if (g_nlive <= 0) return;
     uint64_t budget = heap_tex_budget_bytes(vk_placed_tight_ram(), g_tex_bud_env);
-    if (!heap_tex_prealloc_should_evict(g_tex_live_bytes, budget, req_bytes)) return;
+    if (!heap_tex_prealloc_should_evict_ex(g_tex_live_bytes, budget, req_bytes, vk_frame_counter(),
+                                           g_tex_evict_last_frame, g_tex_evict_low_yield))
+        return;
     tex_evict_to_target(budget, heap_tex_evict_low_water_bytes(budget),
                         heap_tex_evict_idle_frames(g_tex_idle_env), true, "prealloc >=4MB emergency");
 }
@@ -1680,9 +1700,11 @@ void vk_textures_evict(void) {
         }
     }
 
-    // Pass 2: LRU texture/RT budget eviction (82% low-water target; 90-frame cooldown bypassed immediately when > budget + 16 MB).
+    // Pass 2: LRU texture/RT budget eviction (82% low-water target; 45-frame emergency cooldown, 90-frame low-yield backoff).
     bool emergency = false;
-    if (!heap_tex_budget_should_evict_ex(g_tex_live_bytes, budget, now, g_tex_evict_last_frame, &emergency)) return;
+    if (!heap_tex_budget_should_evict_cooldown(g_tex_live_bytes, budget, now, g_tex_evict_last_frame,
+                                               g_tex_evict_low_yield, &emergency))
+        return;
     tex_evict_to_target(budget, heap_tex_evict_low_water_bytes(budget),
                         heap_tex_evict_idle_frames(g_tex_idle_env), emergency,
                         emergency ? "emergency >+16MB" : "cooldown");
@@ -1718,6 +1740,7 @@ void vk_textures_reset(void) {
     g_tex_live_bytes = 0;
     __atomic_store_n(&g_tex_resident, 0, __ATOMIC_RELAXED);
     g_tex_evict_last_frame = 0;
+    g_tex_evict_low_yield = false;
     g_stale_rt_last_frame = 0;
     tex_discarded_bytes = 0;
     vk_collect_dead();
@@ -2137,6 +2160,20 @@ static void tex_check_forget(TexBackend *b) {  // (before b is freed)
     while (tcheck_cur == b) pthread_cond_wait(&tcheck_idle, &tcheck_lock);
     pthread_mutex_unlock(&tcheck_lock);
 }
+static uint64_t font_atlas_hash_all_slices(const uint8_t *mem, uint64_t total,
+                                           uint64_t slices[HEAP_FONT_ATLAS_SLICES]) {
+    uint64_t acc = 0x9E3779B97F4A7C15ull ^ total;
+    for (uint8_t s = 0; s < (uint8_t)HEAP_FONT_ATLAS_SLICES; s++) {
+        uint64_t off = 0, len = 0;
+        heap_font_atlas_slice_range(total, s, &off, &len);
+        uint64_t sh = len ? tex_hash_full(mem + off, len) : 0ull;
+        slices[s] = sh;
+        acc = (acc ^ sh) * 0x100000001B3ull;
+        acc ^= acc >> 29;
+    }
+    return acc ^ (acc >> 31);
+}
+
 static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, uint64_t pre_h, uint64_t pre_sh, int pre_tp) {
     if (!t->addr || t->target == 10) return;
     uint64_t frame = vk_frame_counter();
@@ -2152,7 +2189,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     static int lin_every = -1;
     if (lin_every < 0) lin_every = !getenv("LARECOMP_LIN_STAGGER");
     if (b->uploaded && !b->dynamic && !(lin_every && (t->flags & 0x50)) &&
-        !(font_atlas && frame - b->full_frame >= (uint64_t)HEAP_FONT_ATLAS_HASH_FRAMES) &&
+        !font_atlas &&
         ((frame + ((uintptr_t)b >> 6)) & 7) &&
         !__atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE))
         return;
@@ -2191,13 +2228,13 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     if (always_full < 0) always_full = getenv("LARECOMP_TEX_FULLHASH") ? 1 : 0;
     bool full = b->dynamic || !b->uploaded || always_full;
     // (safety net: a full hash now and then - one larger than the frame's budget too, as the frame's first: TOTK's
-    // 26 MB terrain atlas never fit it and a change its samples missed stayed unseen for 20 s; CPU-written 2D R8 font
-    // atlases hash every 20 frames when bound regardless of full_hash_budget or low-RAM periodic suppression)
-    bool periodic = font_atlas ? (frame - b->full_frame >= (uint64_t)HEAP_FONT_ATLAS_HASH_FRAMES)
-                               : (frame - b->full_frame >= 120 && (full_hash_budget >= total || full_hash_budget == (4u << 20)));
+    // 26 MB terrain atlas never fit it and a change its samples missed stayed unseen for 20 s; the 2048x4096 R8 font
+    // atlas uses incremental 1/16th-slice hashing below so it never triggers an 8 MB full-hash frame spike)
+    bool periodic = !font_atlas && frame - b->full_frame >= 120 &&
+                    (full_hash_budget >= total || full_hash_budget == (4u << 20));
     if (!full && periodic) {
         full = true;
-        if (!font_atlas) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;
+        full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;
     }
     bool identified_now = !b->tp;  // (button prompts / Hero Mode icon: re-uploaded when their look changes)
     if (identified_now) b->tp = has_prehash ? pre_tp : texpatch_marker(t);
@@ -2262,19 +2299,35 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                         (unsigned long long)frame, t->width, t->height, t->depth, t->format, t->layout.levels,
                         t->layout.layers, t->flags, t->target, (unsigned long long)t->addr, (unsigned long long)total);
             }
-            if (!ch && b->uploaded && !restyle) {
+            if (!ch && b->uploaded && !restyle && !font_atlas) {
                 // (low RAM or paged-out texture: no periodic full hash of a texture the CPU hasn't written - it read
                 // every texture back in from swap, ~90 MB each 2 s on a 4 GB tablet; LARECOMP_TEX_PERIODIC=1 / 0.
-                // CPU-written 2D R8 font atlases are explicitly exempted under LARECOMP_FONT_ATLAS_HASH=1.)
-                if (!periodic || (!tex_periodic() && !font_atlas) || (b->discarded && !font_atlas)) {
+                // TotK's 2048x4096 R8 font atlas proceeds to its lightweight 1/16th-slice check below.)
+                if (!periodic || !tex_periodic() || b->discarded) {
                     prof_tex_watch_skips++;
                     return;
                 }
-                if (b->dynamic && !font_atlas) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;  // (the others took theirs above)
+                if (b->dynamic) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;  // (the others took theirs above)
             }
         }
     }
-    if (b->uploaded && b->dynamic && !always_full && !restyle && !periodic) {
+    // Incremental 1/16th-slice check strictly for TotK's 2048x4096 R8 CPU-written font atlas (512 KB/frame, <0.3 ms):
+    // catches new warning/UI glyphs within <= 16 frames with zero 8 MB full-hash frame spikes.
+    bool font_slice_changed = false;
+    if (font_atlas && b->uploaded && b->font_slice_valid && !always_full && !restyle && !written) {
+        uint8_t sidx = (uint8_t)(b->font_slice_cursor % HEAP_FONT_ATLAS_SLICES);
+        b->font_slice_cursor = (uint8_t)((sidx + 1u) % HEAP_FONT_ATLAS_SLICES);
+        uint64_t soff = 0, slen = 0;
+        heap_font_atlas_slice_range(total, sidx, &soff, &slen);
+        uint64_t sh = slen ? tex_hash_full(mem + soff, slen) : 0ull;
+        if (sh == b->font_slice_hash[sidx]) {
+            prof_tex_watch_skips++;
+            return;
+        }
+        font_slice_changed = true;
+        full = true;
+    }
+    if (b->uploaded && b->dynamic && !always_full && !restyle && !periodic && !font_slice_changed) {
         prof_tex_snap_bytes += total;
         if (texture_unchanged(b, mem, total)) return;
     }
@@ -2296,7 +2349,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     if (calm_linear < 0) calm_linear = getenv("LARECOMP_TEX_CALM_LINEAR") && atoi(getenv("LARECOMP_TEX_CALM_LINEAR"));
     extern int vk_ab(const char *what);
     bool calm = fast && dyn_every > 1 && b->dynamic && b->uploaded && total >= DYN_LARGE && b->same_run >= DYN_CALM &&
-                !restyle && !always_full && !written && !(font_atlas && periodic) &&
+                !restyle && !always_full && !written && !font_atlas &&
                 (calm_linear || !lin_dyn) && vk_ab("texcalm") != 0;
     if (calm && (frame + ((uintptr_t)b >> 6)) % (uint64_t)dyn_every && tex_hash_sample(mem, total) == b->dyn_sample) {
         prof_tex_calm_bytes += total;
@@ -2315,8 +2368,13 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         extern uint64_t drvt_tex_full[3], drvt_tex_full_bytes;
         drvt_tex_full[total < (256u << 10) ? 0 : total < (2u << 20) ? 1 : 2]++, drvt_tex_full_bytes += total;
     }
-    uint64_t h = has_prehash ? pre_h : (fast ? tex_hash_big(mem, total) : hash_full(mem, total)), last_full = b->full_frame,
-             old_sample = b->sample_hash;
+    uint64_t h = font_atlas ? font_atlas_hash_all_slices(mem, total, b->font_slice_hash)
+                            : (has_prehash ? pre_h : (fast ? tex_hash_big(mem, total) : hash_full(mem, total)));
+    if (font_atlas) {
+        b->font_slice_valid = true;
+        b->font_slice_cursor = 0;
+    }
+    uint64_t last_full = b->full_frame, old_sample = b->sample_hash;
     b->full_frame = frame;
     // (the sample is only compared while the texture isn't dynamic, and a dynamic one stays so: none for those)
     if (!fast) b->sample_hash = has_prehash ? pre_sh : fnv_sample(mem, total);
@@ -2342,8 +2400,8 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         b->same_run = b->uploaded && h == b->data_hash ? (b->same_run < 0xFFFF ? b->same_run + 1 : b->same_run) : 0;
         b->dyn_sample = tex_hash_sample(mem, total);
     }
-    if (b->discarded && h == b->disc_hash && !restyle) return;  // (its zero pages, as discarded: nothing new)
-    if (b->uploaded && h == b->data_hash && !restyle) { prof_tex_same_bytes += total; return; }
+    if (b->discarded && h == b->disc_hash && !restyle && !font_slice_changed) return;  // (its zero pages, as discarded: nothing new)
+    if (b->uploaded && h == b->data_hash && !restyle && !font_slice_changed) { prof_tex_same_bytes += total; return; }
     if (!b->uploaded && tex_discard_mode() == 2 && tex_alias_logs < 40) {  // (a new texture over discarded bytes: it reads zeros)
         for (int i = 0; i < g_nlive; i++) {
             NvnTexture *e = g_live[i];

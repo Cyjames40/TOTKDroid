@@ -2009,9 +2009,10 @@ float rt_render_size(int axis, int32_t game, int32_t output_w) {
     float k = output_w > 1920 ? output_w / 1920.0f : 1.0f;
     return w ? (axis ? h : w) / k : (float)game;
 }
-// The dynamic resolution controller's scale (a float's bits, its tier): held at 100 % while cool for maximum sharpness,
-// or thermally relaxed to TotK's native 0.90x / 0.80x tiers under LARECOMP_THERMAL_DRS=1 (default 1 on < 10 GB Android)
-// when battery >= 38.5 C or PowerManager thermal >= 3. LARECOMP_DYNRES=1: unrestricted game DRS at all temperatures.
+// The dynamic resolution controller's scale (a float's bits, its tier): held at 100 % by default for maximum sharpness,
+// or opt-in thermally relaxed to TotK's native 0.90x / 0.80x tiers under LARECOMP_THERMAL_DRS=1 (default 0)
+// when battery >= 38.5 C or PowerManager thermal >= 3, with a symmetric 300-frame minimum hold on tier changes.
+// LARECOMP_DYNRES=1: unrestricted game DRS at all temperatures.
 static bool g_drs_warm;
 static uint64_t g_drs_last_step_frame;
 static bool g_drs_logged_warm, g_drs_logged_cool;
@@ -2035,7 +2036,7 @@ static bool dynres_thermal_warm(bool *out_full_dyn) {
         vk_low_ram_auto(&total_mb);
         bool under_10gb = total_mb > 0 && total_mb < 10 * 1024;
         drs_on = eco_cpu_thermal_drs_env_on(getenv("LARECOMP_THERMAL_DRS"), under_10gb) ? 1 : 0;
-        LOG("[totk] thermal DRS: %s (LARECOMP_THERMAL_DRS, RAM %ld MB; cool 1.00x <38.5C, warm 0.80x..1.00x >=38.5C / thermal >=3)\n",
+        LOG("[totk] thermal DRS: %s (LARECOMP_THERMAL_DRS, default 0 opt-in, RAM %ld MB; cool 1.00x <38.5C, warm 0.80x..1.00x >=38.5C / thermal >=3, hold 300f)\n",
             drs_on ? "enabled" : "disabled", total_mb);
     }
     if (!drs_on) return false;
@@ -2094,8 +2095,8 @@ uint32_t rt_dynres_scale(uint32_t game) {
     return out_bits;
 }
 // The controller's tier as it stores it (tools/patches.py): while cool, a step is taken only toward a higher scale, so
-// the tier stays at 100 %; when thermally warm under LARECOMP_THERMAL_DRS=1, steps within [0.80x, 1.00x] are allowed
-// with a 90-frame cooldown so TotK's 0.90x / 0.80x tiers shed fragment heat without chattering.
+// the tier stays at 100 %; when thermally warm under LARECOMP_THERMAL_DRS=1 (opt-in), steps within [0.80x, 1.00x] are
+// allowed with a symmetric 300-frame minimum hold on both upward and downward transitions.
 static float dynres_tier_scale(uint64_t ctl, uint32_t tier) {
     if (tier == 0xffffffffu) return 1.0f;
     uint64_t end = ctl + 0x150, node = *(const uint64_t *)(uintptr_t)(ctl + 0x158);

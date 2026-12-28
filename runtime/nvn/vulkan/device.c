@@ -1082,8 +1082,8 @@ static void create_device(void) {
     VmaVulkanFunctions vf = {.vkGetInstanceProcAddr = vkGetInstanceProcAddr, .vkGetDeviceProcAddr = vkGetDeviceProcAddr};
     ai.pVulkanFunctions = &vf;  // (VMA_DYNAMIC_VULKAN_FUNCTIONS: from the driver volk loaded)
     {   // Low RAM (exec.c vk_low_ram) or < 10 GB RAM with GPU-placed guest heap (~2.1 GB pinned up front):
-        // 32 MB VMA blocks instead of VMA's 256 MB default so temporary Purah Pad map, inventory, and pause menu
-        // textures/buffers cannot grab and permanently pin a 256 MB VMA block.
+        // 16 MB VMA blocks instead of VMA's 256 MB default so temporary Purah Pad map, inventory, and pause menu
+        // textures/buffers cannot grab and permanently pin large VMA blocks and eviction frees empty blocks twice as fast.
         extern bool vk_low_ram(void), vk_low_ram_auto(long *total_mb), vk_heap_file_asked(void);
         bool vk_turnip_path_on(int setting);
         long total_mb = 0;
@@ -1926,6 +1926,7 @@ void backend_present(NvnTexture *t) {
     g_last_presented = t;
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
+    { uint64_t pf = vk_frame_counter(); b->presented_frame = pf ? pf : 1; }
     vk_end_pass();
 #ifdef __ANDROID__
     {

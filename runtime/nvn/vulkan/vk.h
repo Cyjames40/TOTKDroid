@@ -146,6 +146,7 @@ typedef struct TexBackend {
     bool discarded; // (low RAM) its guest bytes given back to the OS after the upload: zero pages there (textures.c)
     uint64_t disc_hash;  // (discarded) the full hash of its memory right after: still that one = unchanged
     bool scalable, presented;
+    uint64_t presented_frame;  // last presented frame (0 = never timestamped; protects active targets within 120 frames)
     uint8_t rs_group;  // RS_*: which output scale its allocation follows (textures.c)
     uint64_t touched_frame, frame_cleared;
     uint64_t rt_frame;  // the last frame a draw rendered into it, + 1 (0: never) - exec.c rt_one_off
@@ -174,6 +175,9 @@ typedef struct TexBackend {
     uint64_t alloc_bytes;    // VMA allocation size in bytes (0 when evicted; read atomically by vk_texture_bytes)
     uint64_t last_frame;     // last presented frame this texture was bound/sampled/rendered (textures.c LRU eviction)
     uint64_t last_seq;       // last pending submission sequence that referenced this texture (fence-safe eviction)
+    uint64_t font_slice_hash[16]; // incremental 1/16th-slice hashes for TotK's 2048x4096 R8 font glyph atlas
+    uint8_t font_slice_cursor;    // next slice [0..15] to hash on a bound frame
+    bool font_slice_valid;        // true once font_slice_hash[0..15] have been seeded from guest memory
 } TexBackend;
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)
@@ -216,6 +220,7 @@ bool vk_sync_lag_active(void);
 bool vk_heap_is_placed(void);         // true when guest HEAP_BASE is currently GPU-placed (exec.c)
 bool vk_placed_tight_ram(void);       // true on <10 GB RAM with GPU-placed guest heap (exec.c)
 bool vk_tex_pinned(const NvnTexture *t);  // true if t is bound/aliased/feedback/writeback-active in exec.c
+bool vk_in_world(void);                   // true while 3D scene passes are active (false on loading/title screens)
 uint64_t vk_frame_counter(void);
 
 // ---- shaders / pipelines (shaders.c)

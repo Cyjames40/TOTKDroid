@@ -51,7 +51,6 @@ typedef VkSpan CbwinSpan;
 #include "replay.h"
 #include "dyn_vi.h"
 #include "snap_large.h"
-#include "../tex_hash.h"
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../paths.h"
@@ -2031,12 +2030,11 @@ static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t al
     return s;
 }
 
-// Guest memory copied once per submission (4-way set-associative; UBOs & shader constants also deduplicate by content
-// across submissions while their copy still resides in the active transient ring chunk).
+// Guest memory copied once per submission (4-way set-associative per submission; zero CPU content hashing).
 #define GCOPY_WAYS 4
 #define GCOPY_SETS 1024
 #define GCOPY_TAB (GCOPY_SETS * GCOPY_WAYS)
-static struct { uint64_t addr, size, seq, ring_gen, hash; VkSpan span; } gcopy[GCOPY_TAB];
+static struct { uint64_t addr, size, seq; VkSpan span; } gcopy[GCOPY_TAB];
 static uint8_t gcopy_rr[GCOPY_SETS];
 static uint16_t gcopy_active[GCOPY_TAB];
 static int gcopy_nactive;
@@ -2046,28 +2044,13 @@ static void cbwin_cache_drop(void);
 static void guest_copy_flush(void) { gcopy_gen++; gcopy_nactive = 0; cbwin_cache_drop(); }
 static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
     uint64_t seq = vk_pending_seq() + (gcopy_gen << 40);
-    if (gcopy_active_seq == seq) {
-        // A later bind re-adds an invalidated slot. Remove it now so repeated writes cannot fill the list with duplicates (BOTWRecomp PR #752).
-        for (int i = gcopy_nactive - 1; i >= 0; i--) {
-            uint16_t s = gcopy_active[i];
-            if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size) {
-                gcopy[s].seq = 0;
-                gcopy[s].ring_gen = 0;
-                gcopy_active[i] = gcopy_active[--gcopy_nactive];
-            }
-        }
-    }
-    // Also drop any cross-submission active-chunk snapshot starting in the same set if lo..hi hits its exact start,
-    // and clear matching active-chunk entries on narrow inline uniform updates.
-    if (hi - lo <= 4096) {
-        for (uint64_t a = lo & ~255ull; a <= hi; a += 256) {
-            uint64_t h = a * 0x9E3779B97F4A7C15ull;
-            uint32_t base = ((uint32_t)(h ^ (h >> 32)) & (GCOPY_SETS - 1)) * GCOPY_WAYS;
-            for (uint32_t w = 0; w < GCOPY_WAYS; w++) {
-                uint32_t s = base + w;
-                if (gcopy[s].ring_gen && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size)
-                    gcopy[s].ring_gen = 0;
-            }
+    if (gcopy_active_seq != seq) return;
+    // A later bind re-adds an invalidated slot. Remove it now so repeated writes cannot fill the list with duplicates (BOTWRecomp PR #752).
+    for (int i = gcopy_nactive - 1; i >= 0; i--) {
+        uint16_t s = gcopy_active[i];
+        if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size) {
+            gcopy[s].seq = 0;
+            gcopy_active[i] = gcopy_active[--gcopy_nactive];
         }
     }
 }
@@ -2137,32 +2120,17 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
             prof_gcopy_reused += size;
             return gcopy[s_idx].span;
         }
-        if (gcopy[s_idx].addr == addr && gcopy[s_idx].size == size && same_addr_slot == UINT32_MAX)
+        if (gcopy[s_idx].addr == addr && same_addr_slot == UINT32_MAX)
             same_addr_slot = s_idx;
         if (gcopy[s_idx].seq != seq && free_slot == UINT32_MAX)
             free_slot = s_idx;
     }
-    bool xsub_ubo = kind != GC_VTX && size <= 65536 && heap_direct_ubo_on();
-    uint64_t content_hash = 0;
-    bool hashed = false;
-    if (xsub_ubo && same_addr_slot != UINT32_MAX && gcopy[same_addr_slot].ring_gen == ring_active_gen) {
-        content_hash = tex_hash_full((const uint8_t *)(uintptr_t)addr, size);
-        hashed = true;
-        if (content_hash == gcopy[same_addr_slot].hash && ring_pin_active_gen(gcopy[same_addr_slot].ring_gen)) {
-            if (gcopy[same_addr_slot].seq != seq && gcopy_nactive < GCOPY_TAB)
-                gcopy_active[gcopy_nactive++] = (uint16_t)same_addr_slot;
-            gcopy[same_addr_slot].seq = seq;
-            prof_gcopy_reused += size;
-            return gcopy[same_addr_slot].span;
-        }
-    }
-    uint32_t slot = same_addr_slot != UINT32_MAX ? same_addr_slot : free_slot;
+    uint32_t slot = free_slot != UINT32_MAX ? free_slot : (same_addr_slot != UINT32_MAX ? same_addr_slot : UINT32_MAX);
     if (slot == UINT32_MAX) {
         uint32_t v = gcopy_rr[set_idx] & (GCOPY_WAYS - 1);
         gcopy_rr[set_idx] = (uint8_t)((v + 1) & (GCOPY_WAYS - 1));
         slot = base + v;
     }
-    if (xsub_ubo && !hashed) content_hash = tex_hash_full((const uint8_t *)(uintptr_t)addr, size);
     prof_gcopy_bytes += size;
     prof_gcopy_kind[kind] += size;
     prof_gcopy_where[addr >= HEAP_BASE && addr < HEAP_BASE + HEAP_MAX ? 0 : addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE ? 1 : 2] += size;
@@ -2179,10 +2147,7 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
         LOG("[guest-copy] addr %llx size %llu seq %llu\n", (unsigned long long)addr,
             (unsigned long long)size, (unsigned long long)vk_pending_seq());
     stat_cb_copied += size;
-    gcopy[slot].addr = addr; gcopy[slot].size = size; gcopy[slot].seq = seq;
-    gcopy[slot].ring_gen = xsub_ubo ? ring_active_gen : 0;
-    gcopy[slot].hash = content_hash;
-    gcopy[slot].span = s;
+    gcopy[slot].addr = addr; gcopy[slot].size = size; gcopy[slot].seq = seq; gcopy[slot].span = s;
     return s;
 }
 #ifdef __ANDROID__
@@ -3347,10 +3312,11 @@ static uint64_t wb_max(void) {  // (LARECOMP_WRITEBACK_MAX=<bytes>: a larger lim
 // on the GPU: the CPU waited for the GPU ~12 times a second, and the game stuttered (2026-10-27, 8,700 waits in 20
 // minutes). Now four frames of small ones fit, in about as much memory as before.
 #define WB_SMALL 128
-#define WB_BIG 32
-#define WB_SLOTS (WB_SMALL + WB_BIG)
+#define WB_BIG_MAX HEAP_WB_BIG_SLOTS_MAX
+#define WB_SLOTS_MAX (WB_SMALL + WB_BIG_MAX)
 typedef struct { uint64_t seq, addr, pitch, off, order; uint32_t wb, hb, bpb, bh, fmt, size; bool busy; } WbEntry;  // (pitch: linear rows, 0: block-linear; off, size: its slot in wb_buf; order: when queued)
-static WbEntry wb_ent[WB_SLOTS];
+static WbEntry wb_ent[WB_SLOTS_MAX];
+static int wb_big_slots;
 static int wb_next_small, wb_next_big;
 static uint64_t wb_order;
 static VkBuffer wb_buf;
@@ -3419,14 +3385,23 @@ static void wb_queue(NvnTexture *t, uint32_t lv) {
     TexBackend *b = t->backend;
     pthread_mutex_lock(&wb_lock);
     if (!wb_buf) {
+        const char *wb_env = getenv("LARECOMP_WB_MB");
+        wb_big_slots = heap_wb_big_slots(vk_placed_tight_ram(), wb_env);
+        VkDeviceSize wb_bytes = (VkDeviceSize)WB_MAX * WB_SMALL + (VkDeviceSize)WB_SLOT * (VkDeviceSize)wb_big_slots;
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                 .size = (VkDeviceSize)WB_MAX * WB_SMALL + (VkDeviceSize)WB_SLOT * WB_BIG,
+                                 .size = wb_bytes,
                                  .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        bool wb_ded = vk_low_ram() || vk_placed_tight_ram();
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                                               VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                                               (wb_ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0)};
         VmaAllocationInfo info;
         VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &wb_buf, &wb_mem, &info));
         wb_ptr = info.pMappedData;
+        LOG("[vk] write-back buffer: %d big slots (%llu MB%s)\n", wb_big_slots,
+            (unsigned long long)(wb_bytes >> 20),
+            wb_env && *wb_env ? ", LARECOMP_WB_MB" : vk_placed_tight_ram() ? ", placed-heap tight RAM" : "");
     }
     // (the slot by the copy's size: a small one when it fits WB_MAX, a big one else)
     const FormatInfo *qfi = t->layout.fmt;
@@ -3435,7 +3410,7 @@ static void wb_queue(NvnTexture *t, uint32_t lv) {
     uint64_t qbpb = qfi ? qfi->bpb : 16, need = (uint64_t)lvw * lvh * qbpb, padded = (uint64_t)ql.wb * ql.hb * qbpb;
     bool small = (need > padded ? need : padded) <= WB_MAX;
     int *next = small ? &wb_next_small : &wb_next_big;
-    int base = small ? 0 : WB_SMALL, count = small ? WB_SMALL : WB_BIG;
+    int base = small ? 0 : WB_SMALL, count = small ? WB_SMALL : wb_big_slots;
     WbEntry *e = &wb_ent[base + *next];
     if (e->busy) {
         // Every slot still waits for the GPU. Dropped, the target's texels never reached memory: a tower's cutscene
@@ -3516,7 +3491,8 @@ void vk_wb_forget(uint64_t lo, uint64_t hi) {
     static uint64_t forgot;
     int n = 0;
     pthread_mutex_lock(&wb_lock);
-    for (int i = 0; i < WB_SLOTS; i++) {
+    int nslots = WB_SMALL + wb_big_slots;
+    for (int i = 0; i < nslots; i++) {
         WbEntry *e = &wb_ent[i];
         uint64_t end = e->addr + (e->pitch ? e->pitch * e->hb : (uint64_t)e->wb * e->hb * e->bpb);
         if (e->busy && e->addr < hi && end > lo) e->busy = false, n++;
@@ -3537,8 +3513,9 @@ static void wb_apply(uint64_t done) {
     // (a frame's and the next one's, both landed) took the older texels last - the water turned white and Link's feet
     // sank, with the sync lag off too (2026-10-27, 0.2.1 / issue #43: the 32-slot ring was full every frame, and its
     // wait kept them in order)
-    int ready[WB_SLOTS], nready = 0;
-    for (int i = 0; i < WB_SLOTS; i++) {
+    int ready[WB_SLOTS_MAX], nready = 0;
+    int nslots = WB_SMALL + wb_big_slots;
+    for (int i = 0; i < nslots; i++) {
         if (!wb_ent[i].busy || wb_ent[i].seq > done) continue;
         int k = nready++;
         for (; k > 0 && wb_ent[ready[k - 1]].order > wb_ent[i].order; k--) ready[k] = ready[k - 1];
@@ -3800,6 +3777,11 @@ static int rt_kind(uint32_t f);
 // keeps the title screen and loading screens - no scene - at 16:9
 static volatile uint64_t g_scene_frame;
 uint64_t vk_scene_frame(void) { return g_scene_frame; }
+bool vk_in_world(void) {
+    uint64_t seen = g_scene_frame;
+    uint64_t f = renderer_present_count();
+    return seen > 0 && f >= seen && f - seen <= 4;
+}
 
 static VkRect2D scissor_rect(void);
 // No submissions in the middle of a frame (LARECOMP_VK_CHUNK_US, LARECOMP_VK_SPLIT_US) while a menu is up (inventory, map,
@@ -6990,7 +6972,10 @@ static void resolve_band(Prog *pr) {
                                     .extent = {s->width, s->height, 1}, .mipLevels = 1, .arrayLayers = 1,
                                     .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                     .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
-            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+            uint64_t est = (uint64_t)s->width * s->height * 4ull;
+            bool ded = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_placed_tight_ram(), true, est);
+            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                                          .flags = ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
             if (vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL) != VK_SUCCESS) { d->image = VK_NULL_HANDLE; return; }
             d->format = s->format; d->width = s->width; d->height = s->height; d->depth = 1; d->layers = 1; d->levels = 1;
             d->samples = 1; d->aspect = s->aspect; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
@@ -7911,20 +7896,19 @@ static bool ubo_direct(uint64_t addr, uint64_t size, bool is_const_bank, VkDescr
     bool direct_on = force_env == 0 ? false : (heap_direct_ubo_on() || force_env == 1 || AB("ubo") == 1);
     bool force_all = force_env == 1 || AB("ubo") == 1;
     bool gp = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
-    if (!gp || !direct_on || !size || addr < HEAP_BASE || addr - HEAP_BASE > gmem_size ||
-        size > gmem_size - (addr - HEAP_BASE))
+    bool sync_lag = vk_sync_lag_active();
+    uint64_t min_align = g_vk.props.limits.minUniformBufferOffsetAlignment;
+    uint64_t max_range = g_vk.props.limits.maxUniformBufferRange;
+    // Fast-reject before walking ubo_inline_has() blocks so rejected draws pay zero loop overhead.
+    if (!heap_ubo_direct_eligible(direct_on, gp, addr, size, HEAP_BASE, gmem_size, min_align, max_range,
+                                  is_const_bank, sync_lag, force_all, false, false, false))
         return false;
     bool inline_marked = false;
     for (uint64_t blk = addr >> 8; blk <= (addr + size - 1) >> 8; blk++) {
         if (ubo_inline_has(blk)) { inline_marked = true; break; }
     }
-    bool bpend = bcopy_npend && bcopy_pending(addr, addr + size);
-    if (!heap_ubo_direct_eligible(direct_on, gp, addr, size, HEAP_BASE, gmem_size,
-                                  g_vk.props.limits.minUniformBufferOffsetAlignment,
-                                  g_vk.props.limits.maxUniformBufferRange,
-                                  is_const_bank, vk_sync_lag_active(), force_all,
-                                  inline_marked, bpend, false))
-        return false;
+    bool bpend = !inline_marked && bcopy_npend && bcopy_pending(addr, addr + size);
+    if (inline_marked || bpend) return false;
     uint64_t off = addr - HEAP_BASE;
     VkBuffer hb;
     VkDeviceSize ho;
@@ -7936,23 +7920,15 @@ static bool ubo_direct(uint64_t addr, uint64_t size, bool is_const_bank, VkDescr
 }
 
 static CbwinBaseCache g_cbwin_cache;
-enum { CBWIN_XSUB_SLOTS = 16 };
-static struct {
-    uint64_t addr, size, win_lo, win_hi, ring_gen, hash;
-    VkSpan span;
-} g_cbwin_xsub[CBWIN_XSUB_SLOTS];
-static void cbwin_cache_drop(void) {
-    cbwin_base_reset(&g_cbwin_cache);
-    memset(g_cbwin_xsub, 0, sizeof g_cbwin_xsub);
-}
+static void cbwin_cache_drop(void) { cbwin_base_reset(&g_cbwin_cache); }
 static _Atomic int cbwin_env = -2;
 static _Atomic int cbwin_snap_env = -1;
 
 // Constant buffers patched per draw (shader.h maxwell_cb_window): each draw receives a submission-scoped transient
-// snapshot (shared across draws while UpdateUniformBuffer only writes inside the patched row window, and reused across
-// submissions while unpatched bytes match inside the active ring chunk) plus the 16..1040-byte patch buffer for its
-// rows, keeping sync_lag and CPU writes race-free on both placed-heap and copy-mode GPUs.
-// LARECOMP_CB_WINDOW=1 / 0: force on / off; default on for Mali copy mode AND placed-heap with LARECOMP_HEAP_DIRECT_UBO=1.
+// snapshot (shared across draws while UpdateUniformBuffer only writes inside the patched row window) plus the
+// 16..1040-byte patch buffer for its rows, keeping sync_lag and CPU writes race-free on copy-mode GPUs.
+// LARECOMP_CB_WINDOW=1 / 0: force on / off; default on for Mali copy mode only (never auto-enabled on Turnip placed-heap
+// so MW_TF_CB_WINDOW never invalidates .smeta caches).
 static bool cbwin_wanted(void) {
     int cur = atomic_load_explicit(&cbwin_env, memory_order_relaxed);
     if (cur == -2) {
@@ -8008,49 +7984,17 @@ static uint64_t cbwin_rows(uint64_t addr, uint64_t size) {
     return rows;
 }
 
-static uint64_t cbwin_unpatched_hash(uint64_t addr, uint64_t size, uint64_t win_lo, uint64_t win_hi) {
-    uint64_t h0 = win_lo > addr ? tex_hash_full((const uint8_t *)(uintptr_t)addr, win_lo - addr) : 0;
-    uint64_t end = addr + size;
-    uint64_t h1 = end > win_hi ? tex_hash_full((const uint8_t *)(uintptr_t)win_hi, end - win_hi) : 0;
-    return (h0 * 0x9E3779B97F4A7C15ull) ^ (h1 + 0xC2B2AE3D27D4EB4Full);
-}
-
 static VkSpan cbwin_base_copy(uint64_t addr, uint64_t size, uint64_t win_lo, uint64_t win_hi) {
     bool can_cache = false;
     uint64_t gen = cbwin_read_begin(&can_cache);
     uint64_t seq = cbwin_seq_key(gen);
     VkSpan s;
     if (can_cache && cbwin_base_lookup(&g_cbwin_cache, seq, addr, size, win_lo, win_hi, &s)) return s;
-    bool xsub = can_cache && size <= 65536 && heap_direct_ubo_on();
-    uint32_t xs = (uint32_t)(((addr >> 8) ^ (size >> 4)) & (CBWIN_XSUB_SLOTS - 1));
-    uint64_t uh = 0;
-    if (xsub) {
-        uh = cbwin_unpatched_hash(addr, size, win_lo, win_hi);
-        if (g_cbwin_xsub[xs].ring_gen == ring_active_gen && g_cbwin_xsub[xs].addr == addr &&
-            g_cbwin_xsub[xs].size == size && g_cbwin_xsub[xs].win_lo == win_lo &&
-            g_cbwin_xsub[xs].win_hi == win_hi && g_cbwin_xsub[xs].hash == uh &&
-            cbwin_read_end_ok(gen, can_cache) && ring_pin_active_gen(g_cbwin_xsub[xs].ring_gen)) {
-            s = g_cbwin_xsub[xs].span;
-            cbwin_base_insert(&g_cbwin_cache, seq, addr, size, win_lo, win_hi, s);
-            prof_gcopy_reused += size;
-            return s;
-        }
-    }
     s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
     stat_cb_copied += size;
     stat_ubo_ring_bytes += size;
-    if (cbwin_read_end_ok(gen, can_cache)) {
+    if (cbwin_read_end_ok(gen, can_cache))
         cbwin_base_insert(&g_cbwin_cache, seq, addr, size, win_lo, win_hi, s);
-        if (xsub) {
-            g_cbwin_xsub[xs].addr = addr;
-            g_cbwin_xsub[xs].size = size;
-            g_cbwin_xsub[xs].win_lo = win_lo;
-            g_cbwin_xsub[xs].win_hi = win_hi;
-            g_cbwin_xsub[xs].ring_gen = ring_active_gen;
-            g_cbwin_xsub[xs].hash = uh;
-            g_cbwin_xsub[xs].span = s;
-        }
-    }
     return s;
 }
 
@@ -8941,6 +8885,13 @@ static VkDescriptorBufferInfo gfast_info(void) {
 #ifdef __ANDROID__
     if (gcopy_mode && gc_size) return (VkDescriptorBufferInfo){gc_span.buf, gc_span.off, gc_size};
     if (gfast_win.buffer) return gfast_win;
+    // On GPU-placed heap (gmem_placed == true), never allocate the 32 MB gfast_buf copy buffer:
+    // bind a direct window of gmem_buf instead (and compute shaders with gmem_bda reach any address via BDA).
+    if (atomic_load_explicit(&gmem_placed, memory_order_relaxed) && gmem_buf) {
+        uint64_t whole = hch_size ? hch[0].size : gmem_size;
+        uint64_t reach = g_vk.props.limits.maxStorageBufferRange & ~3ull;
+        return (VkDescriptorBufferInfo){hch_size ? hch[0].buf : gmem_buf, 0, whole < reach ? whole : reach};
+    }
 #endif
     if (!gfast_buf) {
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = GFAST_SIZE,
@@ -8994,9 +8945,10 @@ static void gfast_prepare(VkCommandBuffer cb) {
 #ifdef __ANDROID__
     // The heap placed in GPU memory (vk_heap_place) is already where the GPU works best (one memory, no bus): a
     // copy of the ranges and back, with full barriers around each dispatch, only cost time (~3 ms a frame of the
-    // overworld's light lists). Only its descriptor's reach is limited (maxStorageBufferRange, 2 GB on Adreno, the
-    // heap is larger): the table points into a window of the heap that starts at the first range instead.
-    // Deferring gfast_info() below avoids allocating an unused 32 MB gfast_buf in VMA on placed-heap devices.
+    // overworld's light lists) AND permanently leaked a 32 MB gfast_buf whenever a dispatch's storage buffers spanned
+    // > maxStorageBufferRange (128 MB on Turnip Adreno 730). Map every range fitting in the 128 MB window directly into
+    // gmem_buf and let gmem_bda (64-bit BDA pointer fallback in gmem_w()) cover any remaining ranges with zero copies
+    // and 0 MB gfast_buf allocation.
     if (gmem_buf && (hch_size || (gmem_bda && g_vk.host_import) || (!g_vk.host_import && m == 0))) {
         gmap_tab[GMAP_MAX * 4] = 0;
         uint64_t whole = hch_size ? hch[0].size : gmem_size;
@@ -9004,20 +8956,24 @@ static void gfast_prepare(VkCommandBuffer cb) {
         gfast_win = (VkDescriptorBufferInfo){hch_size ? hch[0].buf : gmem_buf, 0, whole < reach ? whole : reach};
         return;
     }
-    if (gmem_buf && !g_vk.host_import && m && m <= GMAP_MAX) {
+    if (gmem_buf && !g_vk.host_import && m) {
+        bool placed = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
         uint64_t al = g_vk.props.limits.minStorageBufferOffsetAlignment ? g_vk.props.limits.minStorageBufferOffsetAlignment : 256;
         uint64_t base = r[0].lo / al * al;
         uint64_t reach = g_vk.props.limits.maxStorageBufferRange & ~3ull;
         if (reach > gmem_size - base) reach = gmem_size - base;
-        if (r[m - 1].hi - base <= reach) {
-            for (int i = 0; i < m; i++) {
-                gmap_tab[i * 4 + 0] = (uint32_t)r[i].lo;
-                gmap_tab[i * 4 + 1] = (uint32_t)(r[i].hi - r[i].lo);
-                gmap_tab[i * 4 + 2] = (uint32_t)((r[i].lo - base) >> 2);
+        if ((m <= GMAP_MAX && r[m - 1].hi - base <= reach) || (placed && gmem_bda != 0)) {
+            int k = 0;
+            for (int i = 0; i < m && k < GMAP_MAX; i++) {
+                if (r[i].hi - base > reach) break;  // (remaining ranges handled directly via 64-bit BDA gmem_w())
+                gmap_tab[k * 4 + 0] = (uint32_t)r[i].lo;
+                gmap_tab[k * 4 + 1] = (uint32_t)(r[i].hi - r[i].lo);
+                gmap_tab[k * 4 + 2] = (uint32_t)((r[i].lo - base) >> 2);
+                k++;
             }
-            gmap_tab[GMAP_MAX * 4] = (uint32_t)m;
+            gmap_tab[GMAP_MAX * 4] = (uint32_t)k;
             gfast_win = (VkDescriptorBufferInfo){gmem_buf, base, reach};
-            return;  // (gfast_n 0: nothing to copy back, and gfast_buf stays unallocated)
+            return;  // (gfast_n 0: nothing to copy back, and gfast_buf stays 0 MB on placed-heap)
         }
     }
 #endif

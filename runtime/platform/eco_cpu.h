@@ -22,7 +22,7 @@ enum {
     ECO_CPU_DRS_COOL_TEMP_MC = 37500,    // 1 C cool-down hysteresis before locking 1.00x DRS again (<= 37.5 C)
     ECO_CPU_DRS_WARM_STATUS = 3,         // Android PowerManager THERMAL_STATUS_SEVERE (>= 3) allows 0.90x / 0.80x DRS
     ECO_CPU_DRS_MIN_SCALE_MILLI = 800,   // 0.80x minimum native DRS floor when warm (75% * 0.80 = 60%, never blurry 50%)
-    ECO_CPU_DRS_STEP_COOLDOWN_FRAMES = 90, // ~3 s hold between native DRS tier steps to prevent 1-frame tier-change churn
+    ECO_CPU_DRS_STEP_COOLDOWN_FRAMES = 300, // ~10 s symmetric minimum hold on both upward and downward DRS tier changes
 };
 
 static inline bool eco_cpu_env_on(const char *env_val) {
@@ -225,14 +225,16 @@ static inline int eco_cpu_compile_slots(int slots, int batt_temp_mc, int therm_s
     return slots;
 }
 
-// LARECOMP_THERMAL_DRS (default 1 on < 10 GB Android, 0 on >= 10 GB unless opted in):
+// LARECOMP_THERMAL_DRS (default 0, opt-in):
 //   - While cool (batt < 38.5 C and thermal <= 2): holds 1.00x of the user's 75% resolution (960x538) for full sharpness.
 //   - When warm (batt >= 38.5 C or thermal >= 3): unlocks TotK's built-in 0.90x / 0.80x DRS tiers (yielding ~68%-60%
 //     effective resolution, cutting GPU fragment heat by ~20-35% before Samsung clamps Adreno 730 to 220 MHz), restoring
-//     the 1.00x hold once cooled to <= 37.5 C and thermal <= 2.
+//     the 1.00x hold once cooled to <= 37.5 C and thermal <= 2, with a symmetric 300-frame minimum hold on both upward
+//     and downward tier changes.
 static inline bool eco_cpu_thermal_drs_env_on(const char *env_val, bool under_10gb_android) {
+    (void)under_10gb_android;
     if (env_val && *env_val) return atoi(env_val) != 0;
-    return under_10gb_android;
+    return false;
 }
 
 static inline bool eco_cpu_thermal_drs_step(bool drs_enabled, int batt_temp_mc, int therm_status, bool *warm_active) {
@@ -275,25 +277,28 @@ static inline float eco_cpu_thermal_drs_clamp_scale(float game_scale, bool full_
 //   - full_dynres (LARECOMP_DYNRES=1): allows every tier transition.
 //   - Suppresses equal-scale tier-id churn (e.g. -1 <-> 0, both 1.00x) because changing the stored tier triggers a
 //     1-frame scenery skip in TotK's caller.
-//   - Cool (!warm_active): only allows stepping UP toward 1.00x (want_scale > cur_scale).
-//   - Warm (warm_active): allows stepping within [0.80x, 1.00x] subject to a 90-frame (~3 s) cooldown between downward
-//     steps so the controller settles cleanly on 0.90x or 0.80x without chattering.
+//   - Enforces a symmetric 300-frame (~10 s) minimum hold on BOTH upward and downward tier changes so TotK never
+//     oscillates between tiers or triggers repeated 1-frame scenery skips.
+//   - Cool (!warm_active): only allows stepping UP toward 1.00x (want_scale > cur_scale) once the 300-frame hold elapses.
+//   - Warm (warm_active): allows stepping within [0.80x, 1.00x] once the 300-frame hold elapses.
 static inline bool eco_cpu_thermal_drs_allow_tier(float cur_scale, float want_scale, bool full_dynres,
                                                   bool warm_active, uint64_t now_frame, uint64_t *last_step_frame) {
     if (full_dynres) return true;
     if (want_scale >= cur_scale - 0.0005f && want_scale <= cur_scale + 0.0005f) return false;
+    bool held = last_step_frame && *last_step_frame &&
+                now_frame >= *last_step_frame &&
+                now_frame - *last_step_frame < (uint64_t)ECO_CPU_DRS_STEP_COOLDOWN_FRAMES;
     if (!warm_active) {
         if (want_scale > cur_scale + 0.0005f) {
-            if (last_step_frame) *last_step_frame = now_frame;
+            if (held) return false;
+            if (last_step_frame) *last_step_frame = now_frame ? now_frame : 1;
             return true;
         }
         return false;
     }
     float floor_s = eco_cpu_thermal_drs_min_scale(true);
     if (want_scale < floor_s - 0.005f) return false;
-    if (want_scale < cur_scale && last_step_frame && *last_step_frame &&
-        now_frame >= *last_step_frame && now_frame - *last_step_frame < (uint64_t)ECO_CPU_DRS_STEP_COOLDOWN_FRAMES)
-        return false;
-    if (last_step_frame) *last_step_frame = now_frame;
+    if (held) return false;
+    if (last_step_frame) *last_step_frame = now_frame ? now_frame : 1;
     return true;
 }
