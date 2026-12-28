@@ -1341,6 +1341,10 @@ static void tex_cache_clear(void) {
     while (tex_cache_lru_tail >= 0) tex_cache_evict_idx(tex_cache_lru_tail, true);
 }
 
+#ifdef __ANDROID__
+static uint64_t bc_shadow_alloc_bytes(const TexBackend *b);
+#endif
+
 // Their images' bytes on the GPU (the memory mappings log), *targets: the render targets' share (any thread: a racy sum)
 uint64_t vk_texture_bytes(uint64_t *targets) {
     uint64_t all = __atomic_load_n(&tex_cache_bytes, __ATOMIC_RELAXED), rt = 0;
@@ -1350,7 +1354,7 @@ uint64_t vk_texture_bytes(uint64_t *targets) {
         if (!b) continue;
         uint64_t sz = __atomic_load_n(&b->alloc_bytes, __ATOMIC_RELAXED);
 #ifdef __ANDROID__
-        if (b->bc_shadow) sz += __atomic_load_n(&b->bc_shadow->img.alloc_bytes, __ATOMIC_RELAXED);
+        sz += bc_shadow_alloc_bytes(b);
 #endif
         if (!sz) continue;
         all += sz;
@@ -1437,6 +1441,7 @@ static bool tex_font_atlas_hash_on(void) {
 
 static void clear_recreated_rt(TexBackend *b) {
     if (!b || !b->image) return;
+    if (b->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && b->format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) return;
     VkCommandBuffer cb = vk_upload_cmd();
     VkImageSubresourceRange all = {b->aspect, 0, b->levels ? b->levels : 1u, 0, b->layers ? b->layers : 1u};
     if (b->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
@@ -3150,6 +3155,10 @@ typedef struct BcShadow {
     bool dirty;
     uint32_t tt_nvn;     // (LARECOMP_TEXTURE_TRACE) the texture's NVN format
 } BcShadow;
+static uint64_t bc_shadow_alloc_bytes(const TexBackend *b) {
+    const BcShadow *s = b ? b->bc_shadow : NULL;
+    return s ? __atomic_load_n(&s->img.alloc_bytes, __ATOMIC_RELAXED) : 0;
+}
 static TexBackend *bc_dirty[16];  // (the textures with a dirty shadow: a pass's targets at most)
 static int nbc_dirty;
 
