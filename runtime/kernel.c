@@ -740,6 +740,7 @@ static void *thread_main(void *arg) {
     t_cur = t;
 #ifdef __ANDROID__
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
+    plat_eco_guest_worker_thread(t->prio);
     t->tid = (int32_t)gettid();
 #endif
     crash_handler_install();
@@ -1472,7 +1473,12 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     case 0x0D: {  // SetThreadPriority
         KObject *o = handle_get((uint32_t)x[0]);
-        if (o) ((KThread *)o)->prio = (int)x[1];
+        if (o) {
+            ((KThread *)o)->prio = (int)x[1];
+#ifdef __ANDROID__
+            if ((KThread *)o == t_cur) plat_eco_guest_worker_thread(t_cur->prio);
+#endif
+        }
         x[0] = o ? R_OK : R_INVALID_HANDLE;
         break;
     }

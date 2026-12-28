@@ -23,6 +23,8 @@ enum {
     ECO_CPU_DRS_WARM_STATUS = 3,         // Android PowerManager THERMAL_STATUS_SEVERE (>= 3) allows 0.90x / 0.80x DRS
     ECO_CPU_DRS_MIN_SCALE_MILLI = 800,   // 0.80x minimum native DRS floor when warm (75% * 0.80 = 60%, never blurry 50%)
     ECO_CPU_DRS_STEP_COOLDOWN_FRAMES = 300, // ~10 s symmetric minimum hold on both upward and downward DRS tier changes
+    ECO_CPU_GUEST_WORKER_MIN_PRIO = 48,  // Horizon/Switch thread priority >= 48 (lower priority = higher number) pinned off Prime
+    ECO_CPU_GUEST_WORKER_MAX_RAM_GB = 10, // apply low-priority guest worker Prime-offload on <10 GB Android devices
 };
 
 static inline bool eco_cpu_env_on(const char *env_val) {
@@ -301,4 +303,19 @@ static inline bool eco_cpu_thermal_drs_allow_tier(float cur_scale, float want_sc
     if (held) return false;
     if (last_step_frame) *last_step_frame = now_frame ? now_frame : 1;
     return true;
+}
+
+// LARECOMP_ECO_GUEST_WORKERS (default 1): keeps low-priority background Switch guest worker threads (prio >= 48)
+// off the 3.0 GHz Prime core (non-Prime mask 0x7F on S22: Little + 3x Big) on <10 GB Android devices with a Prime
+// cluster, leaving high-priority main/game threads (prio < 48) unrestricted for full 30 FPS responsiveness.
+static inline bool eco_cpu_guest_workers_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+static inline bool eco_cpu_guest_worker_should_pin(bool env_on, bool eco_cpu_on, uint64_t total_ram_bytes,
+                                                   uint64_t non_prime_mask, int guest_prio) {
+    if (!env_on || !eco_cpu_on || !non_prime_mask) return false;
+    if (!total_ram_bytes || total_ram_bytes >= ((uint64_t)ECO_CPU_GUEST_WORKER_MAX_RAM_GB << 30)) return false;
+    return guest_prio >= ECO_CPU_GUEST_WORKER_MIN_PRIO;
 }

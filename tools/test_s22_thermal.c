@@ -776,20 +776,36 @@ int main(void) {
     assert(heap_cbwin_placed_should_enable(1, false, true, false, false) == true);   // explicit LARECOMP_CB_WINDOW=1
     assert(heap_cbwin_placed_should_enable(1, true, false, false, false) == false);  // neither placed nor copy-mode
 
-    // --- 7. Prompt pipeline LRU burst pruning (<10 GB placed-heap Adreno cap = 1500) ---
-    assert(heap_pipe_keep_limit(false, true, false, true, 7400, NULL) == 1500);      // S22 8 GB placed-heap Adreno
+    // --- 7. Prompt pipeline LRU burst pruning (<10 GB placed-heap Adreno cap = 1800, +128 burst slack, 32/frame slice) ---
+    assert(heap_pipe_keep_limit(false, true, false, true, 7400, NULL) == 1800);      // S22 8 GB placed-heap Adreno
+    assert(heap_pipe_keep_limit(false, true, true, true, 7220, NULL) == 1800);       // S22 8 GB placed-heap + RAM saving on
     assert(heap_pipe_keep_limit(false, true, false, false, 11500, NULL) == 0);       // 12 GB+ Adreno unlimited
     assert(heap_pipe_keep_limit(true, false, false, false, 7400, NULL) == 3800);     // 8 GB Mali
-    assert(heap_pipe_keep_limit(false, true, true, false, 3600, NULL) == 1500);      // <= 4 GB low-RAM Adreno
+    assert(heap_pipe_keep_limit(false, true, true, false, 3600, NULL) == 1500);      // <= 4 GB legacy non-placed low-RAM Adreno
     assert(heap_pipe_keep_limit(false, true, false, true, 7400, "2000") == 2000);    // env override
     assert(heap_pipe_keep_limit(false, true, false, true, 7400, "0") == 0);          // env disable
     {
-        bool burst = false;
-        assert(heap_pipe_should_evict(1500, 1500, false, 20, 10, &burst) == false && !burst);
-        assert(heap_pipe_should_evict(1540, 1500, false, 5, 10, &burst) == false && !burst);  // <= keep+64 waits for 10 s
-        assert(heap_pipe_should_evict(1540, 1500, false, 10, 10, &burst) == true && !burst);  // periodic 10 s prune
-        assert(heap_pipe_should_evict(1565, 1500, false, 2, 10, &burst) == true && burst);    // > keep+64 prunes immediately!
+        bool burst = false, cont = false;
+        assert(heap_pipe_should_evict(1800, 1800, false, 20, 10, &burst) == false && !burst);
+        assert(heap_pipe_should_evict(1928, 1800, false, 5, 10, &burst) == false && !burst);  // <= keep+128 waits for 10 s
+        assert(heap_pipe_should_evict(1928, 1800, false, 10, 10, &burst) == true && !burst);  // periodic 10 s prune
+        assert(heap_pipe_should_evict(1929, 1800, false, 2, 10, &burst) == true && burst);    // > keep+128 prunes immediately!
         assert(heap_pipe_should_evict(400, 0, true, 2, 10, &burst) == true && !burst);        // OOM always prunes
+
+        // Time-sliced pipe_evict(): 32 unused pipelines per frame across consecutive frames, uncapped (0) on OOM.
+        assert(heap_pipe_evict_slice_cap(false) == 32);
+        assert(heap_pipe_evict_slice_cap(true) == 0);
+        // Periodic start at live = 1805 -> drains toward 1440 (keep * 4/5) at most 1 slice per frame (~12 subs/frame).
+        assert(heap_pipe_should_evict_slice(1805, 1800, false, 10, 10, 500, 0, false, 0, &burst, &cont) == true && !burst && !cont);
+        // Same frame (sub 2..12 on frame 500) skipped while draining!
+        assert(heap_pipe_should_evict_slice(1773, 1800, false, 10, 20, 500, 500, true, 1440, &burst, &cont) == false);
+        // Next frame (frame 501) continues draining even though live (1773) is already <= keep (1800) while > target (1440).
+        assert(heap_pipe_should_evict_slice(1773, 1800, false, 10, 20, 501, 500, true, 1440, &burst, &cont) == true && cont);
+        // Stops draining once live <= drain_target (1440).
+        assert(heap_pipe_should_evict_slice(1440, 1800, false, 10, 20, 512, 511, true, 1440, &burst, &cont) == false && !cont);
+        // Burst (> keep + 128 = 1928) triggers immediately even before next_s, while OOM always runs immediately uncapped.
+        assert(heap_pipe_should_evict_slice(1929, 1800, false, 2, 10, 600, 0, false, 0, &burst, &cont) == true && burst && !cont);
+        assert(heap_pipe_should_evict_slice(500, 0, true, 2, 10, 600, 600, false, 0, &burst, &cont) == true && !burst && !cont);
     }
 
     // --- 8. Smart thermal-aware 75% DRS policy (LARECOMP_THERMAL_DRS: default 0 opt-in, symmetric 300-frame hold) ---
@@ -921,6 +937,127 @@ int main(void) {
     assert(async_skip_nodepth_allow_ex(2, false, true, 0, true, true, true) == false);  // RS_NONE offscreen target
     assert(async_skip_nodepth_allow_ex(2, false, true, 1, false, true, true) == false); // !in_world (save-load / title screen)
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + thermal_drs, heap_vb_policy + direct_ubo + font_atlas, snap_large)\n");
+    // --- 10. Anti-microdip, quick-switch synclag hold, time-sliced texture eviction, UBO frame dedup, & eco guest workers ---
+    // 10a. LARECOMP_SYNCLAG_MENU_HOLD (default 1): holds synclag steady across brief (<180 frames / ~6 s) quick-switch
+    // strips and brief menu pauses while turning off immediately on title screens, save reloads, or >= 180f loads.
+    assert(heap_synclag_menu_hold_env_on(NULL) == true);
+    assert(heap_synclag_menu_hold_env_on("") == true);
+    assert(heap_synclag_menu_hold_env_on("1") == true);
+    assert(heap_synclag_menu_hold_env_on("0") == false);
+    // Settled in-world (world_since=158, lag_settle=30): brief quick-switch (scene 5310, now 5353 -> 43f < 180f) holds ON!
+    assert(heap_synclag_hold_allow(true, false, 158, 5353, 5310, 30, false) == true);
+    assert(heap_synclag_hold_allow(true, false, 158, 5489, 5310, 30, false) == true);   // 179 frames away -> still held
+    assert(heap_synclag_hold_allow(true, false, 158, 5490, 5310, 30, false) == false);  // 180 frames away (full load) -> OFF!
+    assert(heap_synclag_hold_allow(true, true, 158, 5353, 5310, 30, false) == false);   // title screen -> immediate OFF!
+    assert(heap_synclag_hold_allow(true, false, 0, 5353, 5310, 30, false) == false);    // save reload (world_since cleared) -> OFF!
+    assert(heap_synclag_hold_allow(true, false, 158, 187, 187, 30, true) == false);     // initial settle (< 30 frames) -> OFF
+    assert(heap_synclag_hold_allow(true, false, 158, 188, 188, 30, true) == true);      // settled in world -> ON
+    assert(heap_synclag_hold_allow(false, false, 158, 5353, 5310, 30, false) == false); // LARECOMP_SYNCLAG_MENU_HOLD=0 -> legacy OFF
+    assert(heap_synclag_hold_allow(true, false, 158, 5350, 5351, 30, false) == true);   // 1-frame async skew safe
+    assert(heap_synclag_hold_allow(true, false, 158, 10, 5350, 30, false) == false);    // reboot wrap -> OFF
+
+    // 10b. 45-frame post-menu settle window & time-sliced normal texture eviction (<= 48 textures or <= 16 MB/frame):
+    assert(heap_tex_in_post_menu_settle(1000, 0) == false);
+    assert(heap_tex_in_post_menu_settle(1000, 1000) == true);
+    assert(heap_tex_in_post_menu_settle(1044, 1000) == true);   // 44 < 45 -> deferred
+    assert(heap_tex_in_post_menu_settle(1045, 1000) == false);  // 45 >= 45 -> settle finished
+    {
+        int max_cnt = 0;
+        uint64_t max_bytes = 0;
+        heap_tex_evict_slice_limits(false, &max_cnt, &max_bytes);
+        assert(max_cnt == 48 && max_bytes == 16 * MB);
+        heap_tex_evict_slice_limits(true, &max_cnt, &max_bytes);
+        assert(max_cnt == 512 && max_bytes == UINT64_MAX);
+        assert(heap_tex_evict_slice_should_stop(false, 47, 15 * MB) == false);
+        assert(heap_tex_evict_slice_should_stop(false, 48, 4 * MB) == true);       // hits 48-texture cap
+        assert(heap_tex_evict_slice_should_stop(false, 5, 16 * MB) == true);       // hits 16-MB cap
+        assert(heap_tex_evict_slice_should_stop(true, 100, 64 * MB) == false);     // emergency uncapped bytes
+        assert(heap_tex_evict_slice_should_stop(true, 512, 64 * MB) == true);
+
+        const uint64_t BUD = 360 * MB, TGT = heap_tex_evict_low_water_bytes(BUD);
+        bool emerg = false, cont = false;
+        // Normal over-budget (365 MB) deferred during 45-frame post-menu settle window (menu exited at 1000, now 1020).
+        assert(heap_tex_budget_should_evict_slice(365 * MB, BUD, TGT, 1020, 500, 0, 1000, false, false, &emerg, &cont) == false);
+        // Emergency (> 376 MB) STILL ALLOWED during post-menu settle window!
+        assert(heap_tex_budget_should_evict_slice(377 * MB, BUD, TGT, 1020, 500, 0, 1000, false, false, &emerg, &cont) == true && emerg && !cont);
+        // Once settle expires (frame 1045), normal cooldown eviction begins slice 1.
+        assert(heap_tex_budget_should_evict_slice(365 * MB, BUD, TGT, 1045, 500, 0, 1000, false, false, &emerg, &cont) == true && !emerg && !cont);
+        // Subsequent submissions on the SAME frame (1045) skip while draining!
+        assert(heap_tex_budget_should_evict_slice(350 * MB, BUD, TGT, 1045, 500, 1045, 1000, false, true, &emerg, &cont) == false);
+        // Next frame (1046) continues draining even though live (350 MB) is <= budget (360 MB) while > target (~295 MB).
+        assert(heap_tex_budget_should_evict_slice(350 * MB, BUD, TGT, 1046, 500, 1045, 1000, false, true, &emerg, &cont) == true && !emerg && cont);
+        // Re-entering post-menu settle mid-drain pauses normal slices until settle expires again.
+        assert(heap_tex_budget_should_evict_slice(340 * MB, BUD, TGT, 1060, 500, 1046, 1050, false, true, &emerg, &cont) == false);
+        // Once live reaches target (<= 295 MB), draining finishes.
+        assert(heap_tex_budget_should_evict_slice(TGT, BUD, TGT, 1100, 500, 1046, 1050, false, true, &emerg, &cont) == false);
+    }
+
+    // 10c. LARECOMP_UBO_FRAME_DEDUP (zero-hash same-frame cross-submission UBO dedup, range invalidation, & frame reset):
+    assert(heap_ubo_frame_dedup_env_on(NULL, true) == true);    // default 1 on placed-heap
+    assert(heap_ubo_frame_dedup_env_on("", true) == true);
+    assert(heap_ubo_frame_dedup_env_on(NULL, false) == false);  // default 0 on copy-mode
+    assert(heap_ubo_frame_dedup_env_on("0", true) == false);    // explicit disable
+    assert(heap_ubo_frame_dedup_env_on("1", false) == true);    // explicit opt-in
+
+    // Half-open overlap checks [addr, addr + size) vs [lo, hi):
+    assert(heap_ubo_range_overlaps(0x1000, 0x100, 0x1000, 0x1010) == true);   // exact start overlap
+    assert(heap_ubo_range_overlaps(0x1000, 0x100, 0x10F0, 0x1200) == true);   // tail overlap
+    assert(heap_ubo_range_overlaps(0x1000, 0x100, 0x0F00, 0x1001) == true);   // head overlap
+    assert(heap_ubo_range_overlaps(0x1000, 0x100, 0x1100, 0x1200) == false);  // adjacent after (no overlap)
+    assert(heap_ubo_range_overlaps(0x1000, 0x100, 0x0F00, 0x1000) == false);  // adjacent before (no overlap)
+    assert(heap_ubo_range_overlaps(0x1000, 0, 0x1000, 0x1100) == false);      // empty entry
+    assert(heap_ubo_range_overlaps(0x1000, 0x100, 0x1050, 0x1050) == false);  // empty range
+    assert(heap_ubo_range_overlaps(UINT64_MAX - 16, 64, UINT64_MAX - 8, UINT64_MAX) == true); // overflow-safe
+
+    // Frame-scoped keys, entry validation (UBO cross-sub vs VTX submission-scoped), range invalidation, & chunk pinning:
+    {
+        uint64_t k_f10_s1 = heap_ubo_dedup_key(true, 10, 100, 1);
+        uint64_t k_f10_s2 = heap_ubo_dedup_key(true, 10, 101, 1);
+        uint64_t k_f11_s3 = heap_ubo_dedup_key(true, 11, 102, 1);
+        uint64_t k_f10_g2 = heap_ubo_dedup_key(true, 10, 101, 2);
+        assert(k_f10_s1 == k_f10_s2);  // same frame across submissions -> SAME key!
+        assert(k_f10_s1 != k_f11_s3);  // frame boundary -> resets cleanly!
+        assert(k_f10_s1 != k_f10_g2);  // guest_copy_flush gen bump -> resets cleanly!
+        // When frame_dedup == false, every submission gets a distinct key (legacy behavior).
+        assert(heap_ubo_dedup_key(false, 10, 100, 1) != heap_ubo_dedup_key(false, 10, 101, 1));
+
+        // UBO copied in sub 100 of frame 10 hits in sub 101 of frame 10, misses in frame 11; VTX stays sub-scoped!
+        assert(heap_ubo_dedup_entry_valid(true, false, k_f10_s1, k_f10_s2, 100, 101, 0x350000000ull, 1024, 0x350000000ull, 1024, true) == true);
+        assert(heap_ubo_dedup_entry_valid(true, false, k_f10_s1, k_f10_s2, 100, 101, 0x350000000ull, 1024, 0x350000000ull, 512, true) == true);
+        assert(heap_ubo_dedup_entry_valid(true, false, k_f10_s1, k_f11_s3, 100, 102, 0x350000000ull, 1024, 0x350000000ull, 1024, true) == false);
+        assert(heap_ubo_dedup_entry_valid(true, true,  k_f10_s1, k_f10_s2, 100, 101, 0x350000000ull, 1024, 0x350000000ull, 1024, true) == false); // VTX sub-scoped
+        assert(heap_ubo_dedup_entry_valid(true, true,  k_f10_s1, k_f10_s1, 100, 100, 0x350000000ull, 1024, 0x350000000ull, 1024, true) == true);  // VTX same sub ok
+
+        // Transient ring chunk pinning across submissions until frame end:
+        assert(heap_ring_chunk_pinned_for_frame(0, 10) == false);
+        assert(heap_ring_chunk_pinned_for_frame(10, 10) == true);   // pinned during frame 10
+        assert(heap_ring_chunk_pinned_for_frame(10, 11) == false);  // unpinned at frame 11 boundary
+    }
+
+    // 10d. LARECOMP_ECO_GUEST_WORKERS (priority gating & <10 GB Prime-cluster check):
+    assert(eco_cpu_guest_workers_env_on(NULL) == true);
+    assert(eco_cpu_guest_workers_env_on("") == true);
+    assert(eco_cpu_guest_workers_env_on("1") == true);
+    assert(eco_cpu_guest_workers_env_on("0") == false);
+    {
+        const uint64_t RAM_8GB = 7220ull << 20;
+        const uint64_t RAM_12GB = 11500ull << 20;
+        // High-priority main/game/audio/Havok threads (prio < 48) MUST stay unrestricted!
+        assert(eco_cpu_guest_worker_should_pin(true, true, RAM_8GB, 0x7Full, 28) == false);
+        assert(eco_cpu_guest_worker_should_pin(true, true, RAM_8GB, 0x7Full, 44) == false);  // TotK main thread
+        assert(eco_cpu_guest_worker_should_pin(true, true, RAM_8GB, 0x7Full, 47) == false);  // boundary prio 47
+        // Low-priority background guest workers (prio >= 48) pinned to non-Prime 0x7F on <10 GB S22!
+        assert(eco_cpu_guest_worker_should_pin(true, true, RAM_8GB, 0x7Full, 48) == true);   // boundary prio 48
+        assert(eco_cpu_guest_worker_should_pin(true, true, RAM_8GB, 0x7Full, 52) == true);
+        assert(eco_cpu_guest_worker_should_pin(true, true, RAM_8GB, 0x7Full, 58) == true);
+        // Gated off on >= 10 GB phones, 2-cluster SoCs (mask 0), LARECOMP_ECO_GUEST_WORKERS=0, or LARECOMP_ECO_CPU=0.
+        assert(eco_cpu_guest_worker_should_pin(true, true, RAM_12GB, 0x7Full, 52) == false);
+        assert(eco_cpu_guest_worker_should_pin(true, true, RAM_8GB, 0, 52) == false);
+        assert(eco_cpu_guest_worker_should_pin(false, true, RAM_8GB, 0x7Full, 52) == false);
+        assert(eco_cpu_guest_worker_should_pin(true, false, RAM_8GB, 0x7Full, 52) == false);
+        assert(eco_cpu_guest_worker_should_pin(true, true, 0, 0x7Full, 52) == false);
+    }
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy + synclag_hold + sliced_evict + ubo_frame_dedup + font_atlas, snap_large)\n");
     return 0;
 }

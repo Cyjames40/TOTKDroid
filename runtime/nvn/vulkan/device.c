@@ -2106,6 +2106,7 @@ void backend_present(NvnTexture *t) {
     vk_heap_file_frame();
 #endif
     g_frame_counter++;
+    vk_gcopy_frame_end();
 #ifdef __ANDROID__
     vk_timing_trace_frame(total_frames);
     if (!vk_async_on()) present_game_half();  // (same place as before; LARECOMP_VK_ASYNC: on the game's thread)

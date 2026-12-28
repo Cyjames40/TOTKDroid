@@ -215,6 +215,8 @@ void vk_textures_evict(void);         // stale menu/map RT trimmer + LRU texture
 void vk_textures_evict_prealloc(uint64_t req_bytes);  // pre-allocation emergency eviction for >= 4 MB textures/RTs when over budget
 void vk_textures_reload_trim(void);   // prompt stale-RT + dead-resource trim on [synclag] off save-reload transitions
 void vk_note_reload_trim(void);       // game/render signal for [synclag] off save-reload resource cleanup
+void vk_note_menu_exit(uint64_t frame); // starts 45-frame post-menu settle window deferring normal texture eviction
+void vk_gcopy_frame_end(void);        // clears frame-scoped gcopy table cleanly at frame boundary
 void vk_set_sync_lag_active(bool active); // live nvnSyncWait lag state so placed-heap UBO direct-bind avoids CPU-ahead races
 bool vk_sync_lag_active(void);
 bool vk_heap_is_placed(void);         // true when guest HEAP_BASE is currently GPU-placed (exec.c)

@@ -1779,18 +1779,42 @@ static uint64_t ring_idle_frames(void) {
     }
     return heap_ring_idle_frames(vk_low_ram(), ring_placed_tight_ram(), env_idle);
 }
-typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame; } Chunk;  // frame: last picked
+typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame, gen, frame_pin; } Chunk;  // frame: last picked
 static Chunk *chunks;
 static int nchunks, active = -1;
 static uint64_t ring_retire_last_frame;
 static uint64_t ring_active_gen = 1;  // bumped whenever active chunk rotates/resets (guards cross-submission span reuse)
+static uint64_t ring_chunk_gen = 1;   // unique monotonic generation per chunk activation (guards same-frame gcopy spans)
 static void vc_collect_dead_if_any(void);
+
+static inline uint64_t ring_cur_frame_id(void) {
+    return vk_frame_counter() + 1ull;
+}
 
 static inline bool ring_pin_active_gen(uint64_t gen) {
     if (!gen || active < 0 || gen != ring_active_gen) return false;
     chunks[active].seq = vk_pending_seq();
     chunks[active].frame = renderer_present_count();
     return true;
+}
+
+static inline bool ring_pin_chunk_gen(uint64_t cgen, uint64_t cur_frame, uint64_t pending_seq) {
+    if (!cgen) return false;
+    if (active >= 0 && chunks[active].gen == cgen) {
+        chunks[active].seq = pending_seq;
+        chunks[active].frame = renderer_present_count();
+        chunks[active].frame_pin = cur_frame;
+        return true;
+    }
+    for (int i = 0; i < nchunks; i++) {
+        if (chunks[i].gen == cgen) {
+            chunks[i].seq = pending_seq;
+            chunks[i].frame = renderer_present_count();
+            chunks[i].frame_pin = cur_frame;
+            return true;
+        }
+    }
+    return false;
 }
 
 static int new_chunk(uint64_t size) {
@@ -1826,7 +1850,9 @@ static void ring_trim_idle(uint64_t done, uint64_t now) {
     uint64_t csize = CHUNK_SIZE;
     int keep = RING_KEEP;
     uint64_t idle = ring_idle_frames();
+    uint64_t cur_frame = ring_cur_frame_id();
     for (int i = nchunks - 1; i >= 0; i--) {
+        if (heap_ring_chunk_pinned_for_frame(chunks[i].frame_pin, cur_frame)) continue;
         if (!heap_ring_should_retire_chunk(nchunks, keep, chunks[i].size, csize, i == active,
                                            chunks[i].seq, done, chunks[i].frame, now, idle))
             continue;
@@ -1911,25 +1937,34 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     // Chunks idle past the idle window go back to the driver: a burst of copies (hundreds of MB a frame after a load on a Mali,
     // BOTWRecompAndroid #89, or opening Purah Pad map / inventory / pause menu on 8 GB placed-heap) must not retain burst chunks.
     uint64_t now = renderer_present_count();
+    uint64_t cur_frame = ring_cur_frame_id();
     uint64_t csize = CHUNK_SIZE;
     int keep = RING_KEEP;
     ring_trim_idle(done, now);
     int pick = -1;
     if (nchunks <= 64) {
         uint64_t csizes[64], cseqs[64];
-        for (int i = 0; i < nchunks; i++) { csizes[i] = chunks[i].size; cseqs[i] = chunks[i].seq; }
+        for (int i = 0; i < nchunks; i++) {
+            csizes[i] = chunks[i].size;
+            cseqs[i] = heap_ring_chunk_pinned_for_frame(chunks[i].frame_pin, cur_frame) ? UINT64_MAX : chunks[i].seq;
+        }
         pick = heap_ring_pick_chunk(nchunks, active, keep, size, csize, done, csizes, cseqs);
     } else {
         for (int i = 0; i < nchunks; i++)
-            if (i != active && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
+            if (i != active && !heap_ring_chunk_pinned_for_frame(chunks[i].frame_pin, cur_frame) &&
+                chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
     }
     if (pick < 0) pick = new_chunk(size > csize ? size : csize);
     active = pick;
     ring_active_gen++;
     if (!ring_active_gen) ring_active_gen = 1;
+    ring_chunk_gen++;
+    if (!ring_chunk_gen) ring_chunk_gen = 1;
     chunks[pick].used = size;
     chunks[pick].seq = pending;
     chunks[pick].frame = now;
+    chunks[pick].gen = ring_chunk_gen;
+    chunks[pick].frame_pin = 0;
     stat_upload_bytes += size;
     return (VkSpan){chunks[pick].buf, 0, chunks[pick].ptr};
 }
@@ -2030,29 +2065,98 @@ static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t al
     return s;
 }
 
-// Guest memory copied once per submission (4-way set-associative per submission; zero CPU content hashing).
+// Guest memory copied once per submission, or once per frame across submissions for UBOs/constants when
+// LARECOMP_UBO_FRAME_DEDUP=1 (default 1 on placed-heap; 4-way set-associative, zero CPU content hashing).
 #define GCOPY_WAYS 4
 #define GCOPY_SETS 1024
 #define GCOPY_TAB (GCOPY_SETS * GCOPY_WAYS)
-static struct { uint64_t addr, size, seq; VkSpan span; } gcopy[GCOPY_TAB];
+static struct { uint64_t addr, size, key, sub_seq, chunk_gen; VkSpan span; } gcopy[GCOPY_TAB];
 static uint8_t gcopy_rr[GCOPY_SETS];
 static uint16_t gcopy_active[GCOPY_TAB];
 static int gcopy_nactive;
-static uint64_t gcopy_active_seq;
-static uint64_t gcopy_gen;  // bumped to drop every shared copy (guest memory written mid-list)
+static uint64_t gcopy_active_key;
+static uint64_t gcopy_gen;  // bumped to drop every shared copy (guest memory written mid-list / reset)
+#ifdef __ANDROID__
+static int ubo_frame_dedup_env = -2;  // -2: unread, -1: unset (default 1 on placed-heap), 0: off, 1: on
+static bool ubo_frame_dedup_logged;
+#endif
+
+static bool ubo_frame_dedup_on(void) {
+#ifdef __ANDROID__
+    if (ubo_frame_dedup_env == -2) {
+        const char *e = getenv("LARECOMP_UBO_FRAME_DEDUP");
+        ubo_frame_dedup_env = (e && *e) ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }
+    bool gp = gmem_placed_();
+    bool on = ubo_frame_dedup_env >= 0 ? (ubo_frame_dedup_env != 0) : heap_ubo_frame_dedup_env_on(NULL, gp);
+    if (on && !ubo_frame_dedup_logged) {
+        ubo_frame_dedup_logged = true;
+        LOG("[vk] same-frame cross-submission UBO dedup enabled (LARECOMP_UBO_FRAME_DEDUP=1%s)\n",
+            gp ? ", placed-heap" : "");
+    }
+    return on;
+#else
+    return false;
+#endif
+}
+
+// Cross-thread writeback invalidation queue (wb_apply / gcopy_retire may run on non-render threads; drained lock-free on hot path).
+enum { GCOPY_WB_INV_MAX = 64 };
+static pthread_mutex_t gcopy_wb_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t lo, hi; } gcopy_wb_inv[GCOPY_WB_INV_MAX];
+static _Atomic uint32_t gcopy_wb_inv_n;
+static bool gcopy_wb_inv_overflow;
+
+static void guest_copy_invalidate_async(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return;
+    pthread_mutex_lock(&gcopy_wb_lock);
+    uint32_t n = atomic_load_explicit(&gcopy_wb_inv_n, memory_order_relaxed);
+    if (n < GCOPY_WB_INV_MAX) {
+        gcopy_wb_inv[n].lo = lo;
+        gcopy_wb_inv[n].hi = hi;
+        atomic_store_explicit(&gcopy_wb_inv_n, n + 1, memory_order_release);
+    } else {
+        gcopy_wb_inv_overflow = true;
+        atomic_store_explicit(&gcopy_wb_inv_n, GCOPY_WB_INV_MAX, memory_order_release);
+    }
+    pthread_mutex_unlock(&gcopy_wb_lock);
+}
+
 static void cbwin_cache_drop(void);
-static void guest_copy_flush(void) { gcopy_gen++; gcopy_nactive = 0; cbwin_cache_drop(); }
+static void guest_copy_flush(void) { gcopy_gen++; gcopy_nactive = 0; gcopy_active_key = 0; cbwin_cache_drop(); }
+void vk_gcopy_frame_end(void) { gcopy_nactive = 0; gcopy_active_key = 0; }
 static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
-    uint64_t seq = vk_pending_seq() + (gcopy_gen << 40);
-    if (gcopy_active_seq != seq) return;
+    if (hi <= lo || !gcopy_nactive) return;
+    uint64_t active_key = heap_ubo_dedup_key(ubo_frame_dedup_on(), ring_cur_frame_id(), vk_pending_seq(), gcopy_gen);
+    if (gcopy_active_key != active_key) return;
     // A later bind re-adds an invalidated slot. Remove it now so repeated writes cannot fill the list with duplicates (BOTWRecomp PR #752).
     for (int i = gcopy_nactive - 1; i >= 0; i--) {
         uint16_t s = gcopy_active[i];
-        if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size) {
-            gcopy[s].seq = 0;
+        if (gcopy[s].key == active_key && heap_ubo_range_overlaps(gcopy[s].addr, gcopy[s].size, lo, hi)) {
+            gcopy[s].key = 0;
             gcopy_active[i] = gcopy_active[--gcopy_nactive];
         }
     }
+}
+
+static void gcopy_drain_wb_inv(void) {
+    if (!atomic_load_explicit(&gcopy_wb_inv_n, memory_order_acquire)) return;
+    struct { uint64_t lo, hi; } local[GCOPY_WB_INV_MAX];
+    uint32_t n = 0;
+    bool ovf = false;
+    pthread_mutex_lock(&gcopy_wb_lock);
+    n = atomic_load_explicit(&gcopy_wb_inv_n, memory_order_relaxed);
+    if (n > GCOPY_WB_INV_MAX) n = GCOPY_WB_INV_MAX;
+    if (n) memcpy(local, gcopy_wb_inv, n * sizeof local[0]);
+    ovf = gcopy_wb_inv_overflow;
+    gcopy_wb_inv_overflow = false;
+    atomic_store_explicit(&gcopy_wb_inv_n, 0, memory_order_release);
+    pthread_mutex_unlock(&gcopy_wb_lock);
+    if (ovf) {
+        guest_copy_flush();
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) guest_copy_invalidate(local[i].lo, local[i].hi);
 }
 // Buffer copies made on the GPU (gpu_buffer_copy, below): their destinations, until the submission that copies is done.
 // The CPU copy they replace was in guest memory at once, so a draw reading one (guest_copy) reads the GPU's bytes.
@@ -2108,21 +2212,36 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
         static int nlog;
         if (nlog++ < 8) LOG("[vk] uniforms at %llx read before a GPU buffer copy into them lands (offset not aligned)\n", (unsigned long long)addr);
     }
-    uint64_t seq = vk_pending_seq() + (gcopy_gen << 40), h = addr * 0x9E3779B97F4A7C15ull;
-    if (gcopy_active_seq != seq) { gcopy_active_seq = seq; gcopy_nactive = 0; }
+    gcopy_drain_wb_inv();
+    bool fdedup = ubo_frame_dedup_on();
+    bool is_vtx = (kind == GC_VTX);
+    uint64_t cur_frame = ring_cur_frame_id();
+    uint64_t pending = vk_pending_seq();
+    uint64_t active_key = heap_ubo_dedup_key(fdedup, cur_frame, pending, gcopy_gen);
+    uint64_t h = addr * 0x9E3779B97F4A7C15ull;
+    if (gcopy_active_key != active_key) { gcopy_active_key = active_key; gcopy_nactive = 0; }
     uint32_t set_idx = (uint32_t)(h ^ (h >> 32)) & (GCOPY_SETS - 1);
     uint32_t base = set_idx * GCOPY_WAYS;
     uint32_t free_slot = UINT32_MAX, same_addr_slot = UINT32_MAX;
+    bool allow_larger = AB("gcreuse") != 0;
     for (uint32_t w = 0; w < GCOPY_WAYS; w++) {
         uint32_t s_idx = base + w;
-        if (gcopy[s_idx].seq == seq && gcopy[s_idx].addr == addr &&
-            (gcopy[s_idx].size == size || (gcopy[s_idx].size > size && AB("gcreuse") != 0))) {
+        if (heap_ubo_dedup_entry_valid(fdedup, is_vtx, gcopy[s_idx].key, active_key, gcopy[s_idx].sub_seq, pending,
+                                       gcopy[s_idx].addr, gcopy[s_idx].size, addr, size, allow_larger)) {
+            if (gcopy[s_idx].sub_seq != pending) {
+                if (!ring_pin_chunk_gen(gcopy[s_idx].chunk_gen, cur_frame, pending)) {
+                    gcopy[s_idx].key = 0;
+                    if (free_slot == UINT32_MAX) free_slot = s_idx;
+                    continue;
+                }
+                gcopy[s_idx].sub_seq = pending;
+            }
             prof_gcopy_reused += size;
             return gcopy[s_idx].span;
         }
         if (gcopy[s_idx].addr == addr && same_addr_slot == UINT32_MAX)
             same_addr_slot = s_idx;
-        if (gcopy[s_idx].seq != seq && free_slot == UINT32_MAX)
+        if (gcopy[s_idx].key != active_key && free_slot == UINT32_MAX)
             free_slot = s_idx;
     }
     uint32_t slot = free_slot != UINT32_MAX ? free_slot : (same_addr_slot != UINT32_MAX ? same_addr_slot : UINT32_MAX);
@@ -2135,8 +2254,10 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     prof_gcopy_kind[kind] += size;
     prof_gcopy_where[addr >= HEAP_BASE && addr < HEAP_BASE + HEAP_MAX ? 0 : addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE ? 1 : 2] += size;
     if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) prof_gcopy_alias[(addr - ALIAS_BASE) >> 28] += size;
-    if (gcopy[slot].seq != seq && gcopy_nactive < GCOPY_TAB) gcopy_active[gcopy_nactive++] = (uint16_t)slot;
+    if (gcopy[slot].key != active_key && gcopy_nactive < GCOPY_TAB) gcopy_active[gcopy_nactive++] = (uint16_t)slot;
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+    uint64_t cgen = active >= 0 ? chunks[active].gen : 0;
+    if (fdedup && !is_vtx && active >= 0) chunks[active].frame_pin = cur_frame;
     if (kind == GC_VTX) stat_vb_ring_bytes += size;
     else stat_ubo_ring_bytes += size;
     static int log_copy = -1, logged_copy;
@@ -2145,9 +2266,10 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     if (log_copy_from < 0) { const char *e = getenv("LARECOMP_LOG_GUEST_COPY_FROM"); log_copy_from = e ? atol(e) : 0; }
     if (log_copy && renderer_present_count() >= (uint64_t)log_copy_from && size >= 65536 && logged_copy++ < 32)
         LOG("[guest-copy] addr %llx size %llu seq %llu\n", (unsigned long long)addr,
-            (unsigned long long)size, (unsigned long long)vk_pending_seq());
+            (unsigned long long)size, (unsigned long long)pending);
     stat_cb_copied += size;
-    gcopy[slot].addr = addr; gcopy[slot].size = size; gcopy[slot].seq = seq; gcopy[slot].span = s;
+    gcopy[slot].addr = addr; gcopy[slot].size = size; gcopy[slot].key = active_key;
+    gcopy[slot].sub_seq = pending; gcopy[slot].chunk_gen = cgen; gcopy[slot].span = s;
     return s;
 }
 #ifdef __ANDROID__
@@ -3532,6 +3654,13 @@ static void wb_apply(uint64_t done) {
             for (uint32_t y = 0; y < e->hb; y++)
                 memcpy((uint8_t *)(uintptr_t)(e->addr + y * e->pitch), wb_ptr + (size_t)e->off + (size_t)y * e->wb * e->bpb, (size_t)e->wb * e->bpb);
         else tegra_swizzle(wb_ptr + (size_t)e->off, (uint8_t *)(uintptr_t)e->addr, e->wb, e->hb, 1, e->bpb, e->bh, 0);
+        {
+            uint64_t bh_rows = 1ull << (e->bh < 6 ? e->bh : 5);
+            uint64_t wb_len = e->pitch ? (uint64_t)e->hb * e->pitch
+                                       : (uint64_t)e->wb * (((uint64_t)e->hb + bh_rows - 1ull) & ~(bh_rows - 1ull)) * e->bpb;
+            if (!wb_len) wb_len = e->size;
+            guest_copy_invalidate_async(e->addr, e->addr + wb_len);
+        }
         {   // LARECOMP_LOG_WB_NAN=1: the auto exposure's small targets - inf / NaN in them, and a black frame (the
             // 2x2 luminance of the previous image near 0) with the 12x1 parameters and the 1x1 average at that point
             static int on = -1;
@@ -3901,8 +4030,11 @@ static void begin_pass(void) {
         static uint32_t last_w, last_h;
         static int log_scene = -1;
         if (log_scene < 0) log_scene = getenv("LARECOMP_LOG_SCENE") ? atoi(getenv("LARECOMP_LOG_SCENE")) : 0;
-        bool first = g_scene_frame != renderer_present_count();
-        g_scene_frame = renderer_present_count();
+        uint64_t cur_f = renderer_present_count();
+        uint64_t prev_scene = g_scene_frame;
+        bool first = prev_scene != cur_f;
+        g_scene_frame = cur_f;
+        if (prev_scene > 0 && cur_f >= prev_scene + 4) vk_note_menu_exit(cur_f);
         {   // (LARECOMP_LOG_SCENE=2: also the viewport the game draws its scene at, when it changes - its dynamic
             // resolution renders into part of its fixed targets)
             static float last_vw, last_vh;
@@ -5596,29 +5728,67 @@ static int pipe_keep(void) {
     return pipe_keep_val;
 }
 
+static uint32_t pipe_evict_next_s;
+static bool pipe_evict_draining;
+static bool pipe_evict_drain_burst;
+static int pipe_evict_target;
+static int pipe_evict_drain_gone;
+static uint64_t pipe_evict_slice_frame;
+
 static void pipe_evict(void) {
-    static uint32_t next;
     int keep = pipe_keep();
-    bool oom = atomic_exchange(&pipe_oom, 0) != 0;  // (out of memory: now, and down to 3/4 of the live ones)
+    bool oom = atomic_exchange(&pipe_oom, 0) != 0;  // (out of memory: now, uncapped, down to 3/4 of live)
     int approx = atomic_load_explicit(&live_gpipes, memory_order_relaxed);
-    bool burst = false;
-    if (!heap_pipe_should_evict(approx, keep, oom, g_exec_s, next, &burst)) return;
-    if (!burst || g_exec_s >= next) next = g_exec_s + 10;  // (periodic check every 10 s; bursts bypass immediately)
+    uint64_t now_frame = vk_frame_counter() + 1ull;
+    bool burst = false, cont = false;
+    if (!heap_pipe_should_evict_slice(approx, keep, oom, g_exec_s, pipe_evict_next_s, now_frame,
+                                      pipe_evict_slice_frame, pipe_evict_draining, pipe_evict_target,
+                                      &burst, &cont)) {
+        if (pipe_evict_draining && !oom && approx <= pipe_evict_target) {
+            pipe_evict_draining = false;
+            pipe_evict_next_s = g_exec_s + 10;
+        }
+        return;
+    }
     int live = 0;
     for (size_t i = 0; i < pipe_cache.capacity; i++) {
         Pipe *p = pipe_cache.entries[i].object;
         if (p && !p->evicted && atomic_load(&p->state) == 1) live++;
     }
-    if (!oom && live <= keep) return;
+    if (!oom && !cont && live <= keep) {
+        pipe_evict_draining = false;
+        pipe_evict_next_s = g_exec_s + 10;
+        return;
+    }
+    if (oom) {
+        pipe_evict_draining = false;
+        pipe_evict_drain_gone = 0;
+        pipe_evict_target = live * 3 / 4;
+        pipe_evict_drain_burst = false;
+    } else if (!cont) {
+        pipe_evict_draining = true;
+        pipe_evict_drain_gone = 0;
+        pipe_evict_drain_burst = burst;
+        pipe_evict_target = burst ? keep * 9 / 10 : keep * 4 / 5;
+    } else if (burst && !pipe_evict_drain_burst) {
+        pipe_evict_drain_burst = true;
+    }
+    int target = pipe_evict_target;
+    if (!oom && live <= target) {
+        pipe_evict_draining = false;
+        pipe_evict_next_s = g_exec_s + 10;
+        return;
+    }
     uint64_t done = vk_completed_seq(), pend = vk_pending_seq();
-    int target = oom ? live * 3 / 4 : burst ? keep * 9 / 10 : keep * 4 / 5, gone = 0;
+    int slice_cap = heap_pipe_evict_slice_cap(oom);
+    int gone = 0;
     // Oldest first: 120 s -> 30 s, then 10 s -> 2 s -> completed prior submissions when a burst exceeds pipe_keep.
     static const uint32_t ages[5] = {120, 30, 10, 2, 0};
-    int npasses = (oom || burst) ? 5 : 4;
-    for (int pass = 0; pass < npasses && live > target; pass++) {
+    int npasses = (oom || pipe_evict_drain_burst) ? 5 : 4;
+    for (int pass = 0; pass < npasses && live > target && (!slice_cap || gone < slice_cap); pass++) {
         if (pass >= 2 && !oom && live <= keep) break;  // (below cap already: keep <30 s pipelines warm)
         uint32_t age = ages[pass];
-        for (size_t i = 0; i < pipe_cache.capacity && live > target; i++) {
+        for (size_t i = 0; i < pipe_cache.capacity && live > target && (!slice_cap || gone < slice_cap); i++) {
             Pipe *p = pipe_cache.entries[i].object;
             if (!p || p->evicted || p == last_pipeline || atomic_load(&p->state) != 1) continue;
             if (p->seq > done) continue;
@@ -5631,10 +5801,22 @@ static void pipe_evict(void) {
             live--, gone++;
         }
     }
-    static int nlog;
-    if (gone && nlog++ < 24)
-        LOG("[vk] pipelines: %d %s ones destroyed, %d kept (cap %d)\n",
-            gone, burst ? "burst-LRU" : "unused", live, keep);
+    if (!oom) {
+        pipe_evict_slice_frame = now_frame;
+        pipe_evict_drain_gone += gone;
+        if (slice_cap && gone >= slice_cap && live > target) return;  // continue next frame
+        pipe_evict_draining = false;
+        pipe_evict_next_s = g_exec_s + 10;
+        static int nlog;
+        if (pipe_evict_drain_gone && nlog++ < 24)
+            LOG("[vk] pipelines: %d %s ones destroyed (sliced), %d kept (cap %d)\n",
+                pipe_evict_drain_gone, pipe_evict_drain_burst ? "burst-LRU" : "unused", live, keep);
+        pipe_evict_drain_gone = 0;
+        return;
+    }
+    static int nlog_oom;
+    if (gone && nlog_oom++ < 24)
+        LOG("[vk] pipelines: %d oom ones destroyed, %d kept (cap %d)\n", gone, live, keep);
 }
 
 // ---- freeing programs and their pipelines (render thread; nothing building with them, the GPU done with them).
@@ -9248,6 +9430,7 @@ static void gcopy_retire(uint64_t done) {
     int k = 0;
     for (int i = 0; i < gc_nback; i++) {
         if (gc_back[i].seq <= (gc_back[i].shadow ? lagged : done)) {  // (the plain copies' chunks are reused by done)
+            guest_copy_invalidate_async(gc_back[i].addr, gc_back[i].addr + gc_back[i].len);
             if (!gc_back[i].shadow) {
                 if (gc_back[i].pre) {
                     gcopy_back_changed((uint8_t *)(uintptr_t)gc_back[i].addr, gc_back[i].src, gc_back[i].pre, gc_back[i].len);
@@ -10399,6 +10582,10 @@ static void note_gmem_store(int stage) {
         for (int i = 0; i < 16; i++)
             if (st.sbuf[stage][i].addr && st.sbuf[stage][i].size)
                 gmem_note_write(st.sbuf[stage][i].addr, st.sbuf[stage][i].size);
+    if (gcopy_nactive > 0 && ubo_frame_dedup_on())
+        for (int i = 0; i < 16; i++)
+            if (st.sbuf[stage][i].addr && st.sbuf[stage][i].size)
+                guest_copy_invalidate(st.sbuf[stage][i].addr, st.sbuf[stage][i].addr + st.sbuf[stage][i].size);
     static long at = -2;
     if (at == -2) at = getenv("LARECOMP_LOG_STORES") ? atol(getenv("LARECOMP_LOG_STORES")) : -1;
     if (at < 0 || (long)renderer_present_count() != at || !st.program) return;
@@ -10799,6 +10986,25 @@ void vk_exec_reset(void) {
             (unsigned long long)atomic_load(&stat_stolen_jobs));
     }
     gcopy_gen++;
+    gcopy_nactive = 0;
+    gcopy_active_key = 0;
+#ifdef __ANDROID__
+    ubo_frame_dedup_logged = false;
+#endif
+    g_scene_frame = 0;
+    pipe_evict_next_s = 0;
+    pipe_evict_draining = false;
+    pipe_evict_drain_burst = false;
+    pipe_evict_target = 0;
+    pipe_evict_drain_gone = 0;
+    pipe_evict_slice_frame = 0;
+    pthread_mutex_lock(&gcopy_wb_lock);
+    gcopy_wb_inv_overflow = false;
+    atomic_store_explicit(&gcopy_wb_inv_n, 0, memory_order_release);
+    pthread_mutex_unlock(&gcopy_wb_lock);
+    for (int i = 0; i < nchunks; i++) chunks[i].frame_pin = 0;
+    ring_chunk_gen++;
+    if (!ring_chunk_gen) ring_chunk_gen = 1;
     cbpatch_dedupe_reset(&g_cbpatch_dedupe);
     cbwin_cache_drop();
 #ifdef __ANDROID__
@@ -13508,6 +13714,7 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
                     memcpy((uint8_t *)(uintptr_t)dst + (uint64_t)z * img + (uint64_t)y * row + x * 2, &value, sizeof value);
                 }
     } else memcpy((void *)(uintptr_t)dst, out.ptr, total);
+    guest_copy_invalidate(dst, dst + total);
     {   static int nlog, max = -1;
         if (max < 0) max = !getenv("LARECOMP_LOG_READBACK") ? 0 : atoi(getenv("LARECOMP_LOG_READBACK")) > 1 ? 1 << 30 : 20;
         if (nlog++ < max) {
@@ -14627,6 +14834,7 @@ static void exec_list(uint64_t handle, int depth) {
             }
             renderer_flush();
             memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
+            guest_copy_invalidate(r->x[1], r->x[1] + r->x[2]);
             break;
         default: break;
         }

@@ -136,6 +136,8 @@ int plat_thermal_headroom_milli(void);
 // LARECOMP_ECO_CPU (default 1 on Android; 0 off): middle/big cluster render affinity and throttled background compiles.
 bool plat_eco_cpu_on(void);
 void plat_eco_bg_thread(void);
+// LARECOMP_ECO_GUEST_WORKERS (default 1 on <10 GB Android): pin low-prio (prio >= 48) guest workers off Prime core.
+void plat_eco_guest_worker_thread(int guest_prio);
 #endif
 #endif
 

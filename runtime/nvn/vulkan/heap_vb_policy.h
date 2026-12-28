@@ -44,8 +44,15 @@ enum {
     HEAP_FONT_ATLAS_WIDTH = 2048,         // TotK's dynamic CPU-written 2D R8 font glyph atlas exact width
     HEAP_FONT_ATLAS_HEIGHT = 4096,        // TotK's dynamic CPU-written 2D R8 font glyph atlas exact height
     HEAP_FONT_ATLAS_SLICES = 16,          // incremental 1/16th slice check per bound frame (512 KB of 8 MB -> <0.3 ms, zero frame spikes)
-    HEAP_PIPE_KEEP_PLACED_8GB = 1500,     // default graphics pipeline cap on <10 GB placed-heap (matches prog_keep)
-    HEAP_PIPE_BURST_SLACK = 64,           // overshoot above pipe_keep that triggers immediate burst LRU pruning without waiting 10 s
+    HEAP_PIPE_KEEP_PLACED_8GB = 1800,     // default graphics pipeline cap on <10 GB placed-heap (avoids 1500-cap menu churn)
+    HEAP_PIPE_KEEP_LOW_RAM = 1500,        // legacy non-placed low-RAM / non-Adreno graphics pipeline cap
+    HEAP_PIPE_BURST_SLACK = 128,          // overshoot above pipe_keep that triggers immediate burst LRU pruning
+    HEAP_PIPE_EVICT_SLICE_MAX = 32,       // max unused VkPipelines destroyed per frame during time-sliced pruning (0 = uncapped on OOM)
+    HEAP_SYNCLAG_MENU_HOLD_FRAMES = 180,  // ~6 s grace hold keeping synclag steady across brief weapon/shield quick-switch & menu pauses
+    HEAP_POST_MENU_SETTLE_FRAMES = 45,    // ~1.5 s post-menu settle window deferring normal cooldown texture eviction (emergency >+16 MB still allowed)
+    HEAP_TEX_EVICT_SLICE_MAX_COUNT = 48,  // max textures evicted per frame during normal time-sliced cooldown eviction
+    HEAP_TEX_EVICT_SLICE_MAX_BYTES = (16 << 20), // max bytes evicted per frame during normal time-sliced cooldown eviction (16 MB)
+    HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT = 512,    // emergency >+16 MB eviction cap (uncapped bytes for OOM safety)
     HEAP_TEX_PAGEOUT_NONE = 0,            // do not advise/reclaim guest texture pages
     HEAP_TEX_PAGEOUT_KEEP = 1,            // MADV_PAGEOUT (fallback MADV_COLD): move to swap/zram, contents preserved
     HEAP_TEX_PAGEOUT_ZERO = 2,            // MADV_DONTNEED: zero pages (never permitted for ALIAS_BASE or placed HEAP_BASE)
@@ -164,7 +171,8 @@ static inline bool heap_cbwin_placed_should_enable(int cbwin_env, bool direct_ub
 // Graphics pipeline keep limit (LARECOMP_PIPE_KEEP):
 //   - Explicit env var overrides (0 = never evict, >0 = exact cap).
 //   - Mali with >= 7 GB RAM (or RAM saving off): 3800.
-//   - Non-Adreno, low-RAM, OR < 10 GB placed-heap (placed_tight_ram): 1500 (prevents unbounded Turnip pipeline growth).
+//   - < 10 GB placed-heap (placed_tight_ram): 1800 (avoids frequent menu/quick-switch re-eviction churn).
+//   - Non-Adreno or legacy non-placed low-RAM: 1500.
 //   - 12 GB+ Adreno: 0 (unlimited).
 static inline int heap_pipe_keep_limit(bool is_mali, bool is_adreno, bool low_ram, bool placed_tight_ram,
                                        long total_mb, const char *env_val) {
@@ -173,11 +181,12 @@ static inline int heap_pipe_keep_limit(bool is_mali, bool is_adreno, bool low_ra
         return v > 0 ? v : 0;
     }
     if (is_mali && (!low_ram || total_mb >= 7000)) return 3800;
-    if (!is_adreno || low_ram || placed_tight_ram) return HEAP_PIPE_KEEP_PLACED_8GB;
+    if (placed_tight_ram) return HEAP_PIPE_KEEP_PLACED_8GB;
+    if (!is_adreno || low_ram) return HEAP_PIPE_KEEP_LOW_RAM;
     return 0;
 }
 
-// True when pipe_evict() should run now: immediately on OOM or when live pipelines burst past keep + 64 (so Scope/Map
+// True when pipe_evict() should run now: immediately on OOM or when live pipelines burst past keep + 128 (so Scope/Map
 // compile bursts cannot overshoot LARECOMP_PIPE_KEEP by +400-500 while waiting for the 10 s periodic timer), or at the
 // 10 s periodic check whenever live > keep.
 static inline bool heap_pipe_should_evict(int live_pipes, int keep, bool oom, uint32_t now_s, uint32_t next_s,
@@ -188,6 +197,91 @@ static inline bool heap_pipe_should_evict(int live_pipes, int keep, bool oom, ui
     if (keep <= 0 || live_pipes <= keep) return false;
     if (burst) return true;
     return now_s >= next_s;
+}
+
+// Per-frame pipeline destruction cap for time-sliced pipe_evict(): 32 unused pipelines/frame during normal/burst
+// cleanup (eliminates 360-pipeline single-frame microdips), or 0 (uncapped) on OOM.
+static inline int heap_pipe_evict_slice_cap(bool oom) {
+    return oom ? 0 : HEAP_PIPE_EVICT_SLICE_MAX;
+}
+
+// Time-sliced trigger for pipe_evict() (called on each submission, ~12x/frame):
+//   - OOM: runs immediately, uncapped.
+//   - Active multi-frame drain (draining == true): runs at most ONE 32-pipeline slice per frame across consecutive
+//     frames until live_pipes <= drain_target.
+//   - Idle (!draining): starts a new drain when live_pipes > keep + 128 (burst) or live_pipes > keep && now_s >= next_s.
+static inline bool heap_pipe_should_evict_slice(int live_pipes, int keep, bool oom, uint32_t now_s, uint32_t next_s,
+                                                uint64_t now_frame, uint64_t last_slice_frame, bool draining,
+                                                int drain_target, bool *out_burst, bool *out_continue_drain) {
+    if (out_burst) *out_burst = false;
+    if (out_continue_drain) *out_continue_drain = false;
+    if (oom) return live_pipes > 0;
+    if (keep <= 0) return false;
+    bool burst = live_pipes > keep + HEAP_PIPE_BURST_SLACK;
+    if (out_burst) *out_burst = burst;
+    if (draining) {
+        if (live_pipes <= drain_target) return false;
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        if (out_continue_drain) *out_continue_drain = true;
+        return true;
+    }
+    if (live_pipes <= keep) return false;
+    return burst || now_s >= next_s;
+}
+
+// LARECOMP_SYNCLAG_MENU_HOLD (default 1): keeps synclag active across brief (<180 frames / ~6 s) D-Pad weapon/shield
+// quick-switch strips and brief menu pauses so gameplay resumption never stalls on a 49-159 ms synchronous GPU wait,
+// while still allowing immediate [synclag] off on title screens, save reloads, or full loading screens (>= 180 frames).
+static inline bool heap_synclag_menu_hold_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+static inline bool heap_synclag_hold_allow(bool menu_hold_on, bool on_title, uint64_t world_since, uint64_t now_frame,
+                                           uint64_t scene_frame, uint64_t lag_settle, bool world) {
+    if (!world_since || now_frame < world_since || now_frame - world_since < lag_settle) return false;
+    if (world) return true;
+    if (!menu_hold_on || on_title || !scene_frame) return false;
+    if (now_frame < scene_frame) return (scene_frame - now_frame) <= 4ull;
+    return (now_frame - scene_frame) < (uint64_t)HEAP_SYNCLAG_MENU_HOLD_FRAMES;
+}
+
+// LARECOMP_UBO_FRAME_DEDUP (default 1 on placed-heap, 0 otherwise unless opted in): zero-hash same-frame
+// cross-submission UBO deduplication for gcopy (keeps 4-way gcopy entries alive across all ~12 submissions of a frame,
+// invalidating overlapping ranges on CMD_UPDATE_UNIFORM_BUFFER / GPU writebacks / buffer copies, and clearing at frame end).
+static inline bool heap_ubo_frame_dedup_env_on(const char *env_val, bool gmem_placed) {
+    if (env_val && *env_val) return atoi(env_val) != 0;
+    return gmem_placed;
+}
+
+// Overflow-safe half-open range overlap test: [addr, addr + size) intersects [lo, hi).
+static inline bool heap_ubo_range_overlaps(uint64_t addr, uint64_t size, uint64_t lo, uint64_t hi) {
+    if (!size || hi <= lo) return false;
+    uint64_t end = (UINT64_MAX - addr < size) ? UINT64_MAX : (addr + size);
+    return addr < hi && lo < end;
+}
+
+// Active cache key for gcopy: frame-scoped when frame_dedup is enabled, submission-scoped otherwise.
+static inline uint64_t heap_ubo_dedup_key(bool frame_dedup, uint64_t frame_id, uint64_t pending_seq, uint64_t gen) {
+    uint64_t base = frame_dedup ? (frame_id ? frame_id : 1ull) : pending_seq;
+    return (base & ((1ull << 40) - 1ull)) | (gen << 40);
+}
+
+// Validates a 4-way gcopy entry hit:
+//   - Vertex/index copies (is_vtx) stay strictly submission-scoped (entry_sub_seq == pending_seq).
+//   - UBO/const copies stay valid across submissions within the same frame when frame_dedup is active.
+static inline bool heap_ubo_dedup_entry_valid(bool frame_dedup, bool is_vtx, uint64_t entry_key, uint64_t active_key,
+                                              uint64_t entry_sub_seq, uint64_t pending_seq, uint64_t entry_addr,
+                                              uint64_t entry_size, uint64_t want_addr, uint64_t want_size,
+                                              bool allow_larger) {
+    if (entry_key != active_key || entry_addr != want_addr) return false;
+    if ((is_vtx || !frame_dedup) && entry_sub_seq != pending_seq) return false;
+    return entry_size == want_size || (allow_larger && entry_size > want_size);
+}
+
+// True while a transient ring chunk is pinned by same-frame gcopy entries and must not be reused or retired until frame end.
+static inline bool heap_ring_chunk_pinned_for_frame(uint64_t chunk_frame_pin, uint64_t cur_frame_id) {
+    return chunk_frame_pin != 0 && chunk_frame_pin == cur_frame_id;
 }
 
 // Program cache keep limit (LARECOMP_PROG_KEEP):
@@ -391,6 +485,66 @@ static inline bool heap_tex_budget_should_evict(uint64_t live_bytes, uint64_t bu
                                                 uint64_t now_frame, uint64_t last_evict_frame) {
     return heap_tex_budget_should_evict_cooldown(live_bytes, budget_bytes, now_frame, last_evict_frame,
                                                  false, NULL);
+}
+
+// 45-frame (~1.5 s) post-menu settle window: defers normal cooldown texture eviction right after closing a menu or
+// weapon/shield quick-switch strip so resuming gameplay never stalls on texture eviction (emergency >+16 MB still allowed).
+static inline bool heap_tex_in_post_menu_settle(uint64_t now_frame, uint64_t menu_exit_frame) {
+    return menu_exit_frame != 0 && now_frame >= menu_exit_frame &&
+           now_frame - menu_exit_frame < (uint64_t)HEAP_POST_MENU_SETTLE_FRAMES;
+}
+
+// Per-frame limits for texture budget eviction:
+//   - Normal cooldown eviction: time-sliced to at most 48 textures or 16 MB per frame across consecutive frames.
+//   - Emergency (>+16 MB) / prealloc / reload eviction: uncapped bytes (up to 512 textures) for OOM safety.
+static inline void heap_tex_evict_slice_limits(bool emergency, int *out_max_count, uint64_t *out_max_bytes) {
+    if (out_max_count) *out_max_count = emergency ? HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT : HEAP_TEX_EVICT_SLICE_MAX_COUNT;
+    if (out_max_bytes) *out_max_bytes = emergency ? UINT64_MAX : (uint64_t)HEAP_TEX_EVICT_SLICE_MAX_BYTES;
+}
+
+static inline bool heap_tex_evict_slice_should_stop(bool emergency, int evicted, uint64_t freed_bytes) {
+    if (emergency) return evicted >= HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT;
+    return evicted >= HEAP_TEX_EVICT_SLICE_MAX_COUNT || freed_bytes >= (uint64_t)HEAP_TEX_EVICT_SLICE_MAX_BYTES;
+}
+
+// Time-sliced + post-menu-settle gate for general texture budget eviction (called per submission, ~12x/frame):
+//   - Emergency (> budget + 16 MB): bypasses post-menu settle window, respects 45f emergency / 90f low-yield cooldown,
+//     runs uncapped for OOM safety.
+//   - Active multi-frame normal drain (draining == true): pauses during post-menu settle, runs at most ONE 48-tex /
+//     16-MB slice per frame across consecutive frames until live_bytes <= target_bytes.
+//   - New normal trigger (!draining): requires live_bytes > budget_bytes, outside 45-frame post-menu settle window,
+//     and 90-frame cooldown elapsed.
+static inline bool heap_tex_budget_should_evict_slice(uint64_t live_bytes, uint64_t budget_bytes, uint64_t target_bytes,
+                                                      uint64_t now_frame, uint64_t last_evict_frame,
+                                                      uint64_t last_slice_frame, uint64_t menu_exit_frame,
+                                                      bool prev_low_yield, bool draining,
+                                                      bool *out_emergency, bool *out_continue_drain) {
+    if (out_emergency) *out_emergency = false;
+    if (out_continue_drain) *out_continue_drain = false;
+    if (!budget_bytes) return false;
+    bool emergency = live_bytes > heap_tex_emergency_ceiling_bytes(budget_bytes);
+    if (emergency) {
+        uint64_t ecd = heap_tex_evict_cooldown_frames(true, prev_low_yield);
+        bool ecd_ok = !last_evict_frame || now_frame < last_evict_frame || now_frame - last_evict_frame >= ecd;
+        if (ecd_ok) {
+            if (out_emergency) *out_emergency = true;
+            return true;
+        }
+        if (!draining) return false;
+    }
+    if (draining) {
+        if (live_bytes <= target_bytes) return false;
+        if (heap_tex_in_post_menu_settle(now_frame, menu_exit_frame)) return false;
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        if (out_continue_drain) *out_continue_drain = true;
+        return true;
+    }
+    if (live_bytes <= budget_bytes) return false;
+    if (heap_tex_in_post_menu_settle(now_frame, menu_exit_frame)) return false;
+    uint64_t ncd = heap_tex_evict_cooldown_frames(false, prev_low_yield);
+    if (last_evict_frame && now_frame >= last_evict_frame && now_frame - last_evict_frame < ncd)
+        return false;
+    return true;
 }
 
 // True before allocating a >= 4 MB texture/RT when live_bytes is already over budget, subject to the same

@@ -1259,12 +1259,20 @@ void plat_render_thread_pin(void) {
 
 static pthread_once_t g_eco_bg_once = PTHREAD_ONCE_INIT;
 static uint64_t g_eco_bg_mask;
+static uint64_t g_eco_all_mask;
+static uint64_t g_eco_total_ram_bytes;
 static int g_eco_bg_k;
 
 static void init_eco_bg_mask_once(void) {
     long mhz[64] = {0};
     int n = read_cpu_max_freqs(mhz);
     eco_cpu_bg_mask(mhz, n, &g_eco_bg_mask, &g_eco_bg_k);
+    uint64_t all = 0;
+    for (int c = 0; c < n && c < 64; c++)
+        if (mhz[c] > 0) all |= 1ull << c;
+    g_eco_all_mask = all;
+    long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psz > 0) g_eco_total_ram_bytes = (uint64_t)pages * (uint64_t)psz;
 }
 
 // Background shader compiler / translator thread setup when LARECOMP_ECO_CPU=1: lowers scheduling priority (nice +10)
@@ -1282,6 +1290,34 @@ void plat_eco_bg_thread(void) {
         if (!atomic_exchange(&logged, 1))
             LOG("[android] eco-cpu: background compiler threads nice +10, non-prime mask %#llx (%d cores): %s\n",
                 (unsigned long long)g_eco_bg_mask, g_eco_bg_k, r ? strerror(errno) : "ok");
+    }
+}
+
+// Pin low-priority Switch background guest worker threads (prio >= 48) off the Prime core (non-Prime mask 0x7F on S22)
+// on <10 GB Android devices with a Prime cluster, keeping main/game threads (prio < 48) unrestricted for 30 FPS.
+void plat_eco_guest_worker_thread(int guest_prio) {
+    static _Atomic int env_on = -1;
+    int v = atomic_load_explicit(&env_on, memory_order_relaxed);
+    if (v < 0) {
+        v = eco_cpu_guest_workers_env_on(getenv("LARECOMP_ECO_GUEST_WORKERS")) ? 1 : 0;
+        atomic_store_explicit(&env_on, v, memory_order_relaxed);
+    }
+    if (!v || !plat_eco_cpu_on()) return;
+    pthread_once(&g_eco_bg_once, init_eco_bg_mask_once);
+    if (eco_cpu_guest_worker_should_pin(true, true, g_eco_total_ram_bytes, g_eco_bg_mask, guest_prio)) {
+        cpu_set_t set;
+        mask_to_cpuset(g_eco_bg_mask, &set);
+        int r = sched_setaffinity(0, sizeof set, &set);
+        static atomic_int logged;
+        if (!atomic_exchange(&logged, 1))
+            LOG("[android] eco-cpu: low-prio guest workers (prio >= %d) on non-prime mask %#llx (%d cores, RAM %llu MB, LARECOMP_ECO_GUEST_WORKERS=1): %s\n",
+                ECO_CPU_GUEST_WORKER_MIN_PRIO, (unsigned long long)g_eco_bg_mask, g_eco_bg_k,
+                (unsigned long long)(g_eco_total_ram_bytes >> 20), r ? strerror(errno) : "ok");
+    } else if (g_eco_all_mask && !g_pinned) {
+        // High-priority guest thread (prio < 48): restore unrestricted mask in case parent was a prio >= 48 worker.
+        cpu_set_t set;
+        mask_to_cpuset(g_eco_all_mask, &set);
+        sched_setaffinity(0, sizeof set, &set);
     }
 }
 

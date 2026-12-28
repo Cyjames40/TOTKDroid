@@ -10,6 +10,7 @@
 #include "../platform.h"
 #ifdef __ANDROID__
 #include "../platform/eco_cpu.h"
+#include "vulkan/heap_vb_policy.h"
 #endif
 #include "nvn.h"
 #include "vulkan/watchdog.h"
@@ -20,6 +21,7 @@ static void texture_retire_drain(void);
 #ifdef __ANDROID__
 static void texreg_retire_out(void);
 void vk_note_reload_trim(void);
+void vk_note_menu_exit(uint64_t frame);
 void vk_set_sync_lag_active(bool active);
 #endif
 
@@ -353,15 +355,27 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         if (LAG_SETTLE < 0) LAG_SETTLE = getenv("LARECOMP_LAG_SETTLE") ? atoi(getenv("LARECOMP_LAG_SETTLE")) : 30;
         static int away_s = -1;
         if (away_s < 0) away_s = getenv("LARECOMP_LAG_AWAY_S") ? atoi(getenv("LARECOMP_LAG_AWAY_S")) : 15;
+        static int menu_hold = -1;
+        if (menu_hold < 0) {
+            menu_hold = heap_synclag_menu_hold_env_on(getenv("LARECOMP_SYNCLAG_MENU_HOLD")) ? 1 : 0;
+            if (menu_hold)
+                LOG("[synclag] quick-switch menu grace hold enabled (%d frames, LARECOMP_SYNCLAG_MENU_HOLD=1)\n",
+                    HEAP_SYNCLAG_MENU_HOLD_FRAMES);
+        }
         extern uint64_t vk_scene_frame(void), renderer_present_count(void);
         static uint64_t world_since, away_since_ns;
+        static bool prev_in_menu;
         uint64_t now = renderer_present_count(), seen = vk_scene_frame(), now_ns = plat_now_ns();
-        bool world = !framepace_on_title() && seen && (now - seen < 20 || framepace_in_menu());
+        bool on_title = framepace_on_title();
+        bool in_menu = framepace_in_menu();
+        if (prev_in_menu && !in_menu) vk_note_menu_exit(now);
+        prev_in_menu = in_menu;
+        bool world = !on_title && seen && ((now >= seen ? now - seen < 20 : seen - now <= 4) || in_menu);
         if (!world) {
             if (!away_since_ns) away_since_ns = now_ns;
             if (world_since && now_ns - away_since_ns >= (uint64_t)away_s * 1000000000ull) {
                 LOG("[synclag] off until the world has been back for %d frames (away %d s: title %d, scene %llu frames "
-                    "ago)\n", (int)LAG_SETTLE, away_s, framepace_on_title(), (unsigned long long)(seen ? now - seen : 0));
+                    "ago)\n", (int)LAG_SETTLE, away_s, on_title, (unsigned long long)(seen && now >= seen ? now - seen : 0));
                 world_since = 0;
 #ifdef __ANDROID__
                 texreg_retire_out();
@@ -373,7 +387,8 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
             away_since_ns = 0;
             if (!world_since) world_since = now;
         }
-        if (!world_since || !world || now - world_since < (uint64_t)LAG_SETTLE) lag = 0;
+        if (!heap_synclag_hold_allow(menu_hold != 0, on_title, world_since, now, seen, (uint64_t)LAG_SETTLE, world))
+            lag = 0;
         static bool was_on;
         if ((lag > 0) != was_on && (was_on = lag > 0))
             LOG("[synclag] on at frame %llu (the world back since frame %llu)\n", (unsigned long long)now,
