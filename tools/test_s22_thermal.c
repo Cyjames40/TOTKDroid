@@ -25,6 +25,11 @@ static bool mock_has_cooled(uint64_t start_off, uint64_t end_off, void *ctx) {
     return start_off < m->cooled_hi && end_off > m->cooled_lo;
 }
 
+static bool near_f(float a, float b) {
+    float d = a - b;
+    return d > -1e-5f && d < 1e-5f;
+}
+
 int main(void) {
     // --- 1. vc_coalesce.h (LARECOMP_VC_SMART_COALESCE) ---
     assert(vc_smart_coalesce_env_on(NULL) == true);
@@ -478,10 +483,11 @@ int main(void) {
                                      true, false, true, 1, false) == HEAP_TEX_PAGEOUT_NONE);
     }
 
-    // --- 4d. Quiet stale menu/RT-only eviction + opt-in general budget hysteresis/cooldown ---
-    // General budget: default 0 (OFF) on <10 GB placed-heap (prevents open-world thrashing); LARECOMP_TEX_BUDGET_MB opts in.
-    assert(heap_tex_budget_bytes(true, NULL) == 0);
-    assert(heap_tex_budget_bytes(true, "") == 0);
+    // --- 4d. Placed-heap 320 MB texture budget, 82% low-water, +16 MB emergency bypass, & stale RT trimmer ---
+    // General budget: default 320 MB on <10 GB placed-heap (protects Samsung GameHub from Scope/Map +147 MB bursts);
+    // 0 (OFF) on >=10 GB or non-placed unless LARECOMP_TEX_BUDGET_MB opts in.
+    assert(heap_tex_budget_bytes(true, NULL) == (320ull << 20));
+    assert(heap_tex_budget_bytes(true, "") == (320ull << 20));
     assert(heap_tex_budget_bytes(false, NULL) == 0);
     assert(heap_tex_budget_bytes(true, "0") == 0);
     assert(heap_tex_budget_bytes(true, "-1") == 0);
@@ -489,14 +495,28 @@ int main(void) {
     assert(heap_tex_budget_bytes(false, "320") == (320ull << 20));   // explicit opt-in on any device
     assert(heap_tex_budget_bytes(true, "9999") == (2048ull << 20));  // clamped <= 2048 MB
 
-    // Opt-in budget 85% low-water hysteresis & 90-frame cooldown.
-    assert(heap_tex_evict_low_water_bytes(400 * MB) == 340 * MB);
+    // Budget 82% low-water target (~262.4 MB at 320 MB), 90-frame normal cooldown, +16 MB emergency bypass, & pre-alloc eviction.
+    assert(heap_tex_evict_low_water_bytes(400 * MB) == 328 * MB);
+    assert(heap_tex_evict_low_water_bytes(320 * MB) == (320 * MB * 82) / 100);
+    assert(heap_tex_emergency_ceiling_bytes(0) == 0);
+    assert(heap_tex_emergency_ceiling_bytes(320 * MB) == 336 * MB);
     assert(heap_tex_budget_should_evict(350 * MB, 0, 500, 0) == false);          // disabled
-    assert(heap_tex_budget_should_evict(400 * MB, 400 * MB, 500, 0) == false);   // not above budget
-    assert(heap_tex_budget_should_evict(401 * MB, 400 * MB, 500, 0) == true);    // first trigger
-    assert(heap_tex_budget_should_evict(401 * MB, 400 * MB, 589, 500) == false); // within 90-frame cooldown
-    assert(heap_tex_budget_should_evict(401 * MB, 400 * MB, 590, 500) == true);  // cooldown elapsed (>= 90)
-    assert(heap_tex_budget_should_evict(401 * MB, 400 * MB, 10, 500) == true);   // reboot frame wrap
+    assert(heap_tex_budget_should_evict(320 * MB, 320 * MB, 500, 0) == false);   // not above budget
+    assert(heap_tex_budget_should_evict(321 * MB, 320 * MB, 500, 0) == true);    // first trigger
+    assert(heap_tex_budget_should_evict(336 * MB, 320 * MB, 589, 500) == false); // <= budget + 16 MB respects 90-frame cooldown
+    assert(heap_tex_budget_should_evict(336 * MB, 320 * MB, 590, 500) == true);  // cooldown elapsed (>= 90)
+    assert(heap_tex_budget_should_evict(321 * MB, 320 * MB, 10, 500) == true);   // reboot frame wrap
+    {
+        bool emerg = true;
+        assert(heap_tex_budget_should_evict_ex(336 * MB, 320 * MB, 505, 500, &emerg) == false && !emerg);
+        // Crossing emergency ceiling (> 336 MB) bypasses the 90-frame cooldown immediately!
+        assert(heap_tex_budget_should_evict_ex(336 * MB + 1, 320 * MB, 505, 500, &emerg) == true && emerg);
+    }
+    // Pre-allocation eviction before >= 4 MB texture/RT creation when already over budget:
+    assert(heap_tex_prealloc_should_evict(321 * MB, 320 * MB, 4 * MB) == true);
+    assert(heap_tex_prealloc_should_evict(320 * MB, 320 * MB, 8 * MB) == false); // not over budget yet
+    assert(heap_tex_prealloc_should_evict(350 * MB, 320 * MB, 2 * MB) == false); // small < 4 MB allocation skips pre-alloc pass
+    assert(heap_tex_prealloc_should_evict(350 * MB, 0, 16 * MB) == false);       // budget disabled
 
     // Stale menu/map/scope RT trimmer (LARECOMP_STALE_RT_IDLE_FRAMES): default 60 on <10 GB placed-heap, 0 elsewhere.
     assert(heap_stale_rt_idle_frames(true, NULL) == 60);
@@ -659,6 +679,179 @@ int main(void) {
     }
     assert(snap_large_may_copy_ex(&sl, 167 + 30, true, 30) == true && !sl.busy && sl.calm == 0);
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor smart gate/auto/thermal, eco_cpu Big+Prime & compile cap, heap_vb_policy, snap_large)\n");
+    // Explicit "In-place reads: On" (settings or LARECOMP_FEEDBACK_INPLACE=1) MUST NEVER flip to "copies again"
+    // after 30+ narrow-FOV Scope frames with 1..7 draws (prevents post-Scope 171-fbcopy / 122 ms stall).
+    assert(snap_large_forced_inplace(1, NULL, NULL, NULL) == true);
+    assert(snap_large_forced_inplace(-1, "1", NULL, NULL) == true);
+    assert(snap_large_forced_inplace(-1, NULL, NULL, NULL) == false);
+    assert(snap_large_forced_inplace(0, NULL, NULL, NULL) == false);
+    assert(snap_large_forced_inplace(1, "1", "1", NULL) == false);   // LARECOMP_FEEDBACK_COPY wins
+    assert(snap_large_forced_inplace(1, NULL, NULL, "1") == false);  // explicit LARECOMP_FEEDBACK_SNAP_LARGE=1 wins
+    {
+        SnapLarge forced_sl = {0};
+        for (uint64_t f = 200; f < 260; f++) {
+            assert(snap_large_may_copy_forced(&forced_sl, f, true, 30, true) == false);
+            assert(forced_sl.busy && forced_sl.calm == 0);
+            snap_large_count(&forced_sl);
+            snap_large_count(&forced_sl);
+            snap_large_count(&forced_sl);
+        }
+        // Exiting Scope on frame 260 stays strictly in-place (zero fbcopy burst).
+        assert(snap_large_may_copy_forced(&forced_sl, 260, true, 30, true) == false && forced_sl.busy);
+    }
+
+    // --- 6. Placed-heap zero-copy UBO & cbwin policy (LARECOMP_HEAP_DIRECT_UBO) ---
+    assert(heap_direct_ubo_env_on(NULL) == true);
+    assert(heap_direct_ubo_env_on("") == true);
+    assert(heap_direct_ubo_env_on("1") == true);
+    assert(heap_direct_ubo_env_on("0") == false);
+    {
+        const uint64_t HEAP_LO = 0x340000000ull, GMEM_SZ = 2144ull * MB;
+        const uint64_t ALIGN = 64, MAX_UBO = 65536;
+        // Immutable shader compiler constant bank (cb1): safe zero-copy direct even while sync_lag is active!
+        assert(heap_ubo_direct_eligible(true, true, HEAP_LO + 0x100000, 1024, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        true, true, false, false, false, false) == true);
+        // Mutable game UBO (cb3+): blocked from live gmem_buf while sync_lag is active (prevents CPU-ahead races),
+        // allowed directly when sync_lag is off OR LARECOMP_UBO_DIRECT=1 forces direct binding.
+        assert(heap_ubo_direct_eligible(true, true, HEAP_LO + 0x200000, 4096, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        false, true, false, false, false, false) == false);
+        assert(heap_ubo_direct_eligible(true, true, HEAP_LO + 0x200000, 4096, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        false, false, false, false, false, false) == true);
+        assert(heap_ubo_direct_eligible(false, true, HEAP_LO + 0x200000, 4096, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        false, true, true, false, false, false) == true);
+        // Alignment, max range, inline UpdateUniformBuffer marks, pending GPU bufcopy, CPU patch, and bounds checks:
+        assert(heap_ubo_direct_eligible(true, true, HEAP_LO + 32, 256, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        true, false, false, false, false, false) == false);  // unaligned (32 % 64 != 0)
+        assert(heap_ubo_direct_eligible(true, true, HEAP_LO + 64, MAX_UBO + 16, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        true, false, false, false, false, false) == false);  // > maxUniformBufferRange
+        assert(heap_ubo_direct_eligible(true, true, HEAP_LO + 64, 256, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        true, false, false, true, false, false) == false);   // inline_marked
+        assert(heap_ubo_direct_eligible(true, true, HEAP_LO + 64, 256, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        true, false, false, false, true, false) == false);   // bcopy_pend
+        assert(heap_ubo_direct_eligible(true, true, HEAP_LO + 64, 256, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        true, false, false, false, false, true) == false);   // needs_cpu_patch
+        assert(heap_ubo_direct_eligible(true, false, HEAP_LO + 64, 256, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        true, false, false, false, false, false) == false);  // not placed
+        assert(heap_ubo_direct_eligible(false, true, HEAP_LO + 64, 256, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        true, false, false, false, false, false) == false);  // direct_ubo disabled
+        assert(heap_ubo_direct_eligible(true, true, 0x200100000ull, 256, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        true, false, false, false, false, false) == false);  // ALIAS_BASE (< HEAP_LO)
+        assert(heap_ubo_direct_eligible(true, true, HEAP_LO + GMEM_SZ - 128, 256, HEAP_LO, GMEM_SZ, ALIGN, MAX_UBO,
+                                        true, false, false, false, false, false) == false);  // past end of placed heap
+    }
+    // Placed-heap cbwin enablement: automatic on placed-heap when LARECOMP_HEAP_DIRECT_UBO=1, plus Mali copy-mode.
+    assert(heap_cbwin_placed_should_enable(-1, true, true, false, false) == true);   // S22 placed-heap + direct_ubo
+    assert(heap_cbwin_placed_should_enable(-1, false, true, false, false) == false); // LARECOMP_HEAP_DIRECT_UBO=0
+    assert(heap_cbwin_placed_should_enable(-1, true, false, true, true) == true);    // Mali copy-mode
+    assert(heap_cbwin_placed_should_enable(-1, true, false, true, false) == false);  // non-Mali copy-mode
+    assert(heap_cbwin_placed_should_enable(0, true, true, false, false) == false);   // explicit LARECOMP_CB_WINDOW=0
+    assert(heap_cbwin_placed_should_enable(1, false, true, false, false) == true);   // explicit LARECOMP_CB_WINDOW=1
+    assert(heap_cbwin_placed_should_enable(1, true, false, false, false) == false);  // neither placed nor copy-mode
+
+    // --- 7. Prompt pipeline LRU burst pruning (<10 GB placed-heap Adreno cap = 1500) ---
+    assert(heap_pipe_keep_limit(false, true, false, true, 7400, NULL) == 1500);      // S22 8 GB placed-heap Adreno
+    assert(heap_pipe_keep_limit(false, true, false, false, 11500, NULL) == 0);       // 12 GB+ Adreno unlimited
+    assert(heap_pipe_keep_limit(true, false, false, false, 7400, NULL) == 3800);     // 8 GB Mali
+    assert(heap_pipe_keep_limit(false, true, true, false, 3600, NULL) == 1500);      // <= 4 GB low-RAM Adreno
+    assert(heap_pipe_keep_limit(false, true, false, true, 7400, "2000") == 2000);    // env override
+    assert(heap_pipe_keep_limit(false, true, false, true, 7400, "0") == 0);          // env disable
+    {
+        bool burst = false;
+        assert(heap_pipe_should_evict(1500, 1500, false, 20, 10, &burst) == false && !burst);
+        assert(heap_pipe_should_evict(1540, 1500, false, 5, 10, &burst) == false && !burst);  // <= keep+64 waits for 10 s
+        assert(heap_pipe_should_evict(1540, 1500, false, 10, 10, &burst) == true && !burst);  // periodic 10 s prune
+        assert(heap_pipe_should_evict(1565, 1500, false, 2, 10, &burst) == true && burst);    // > keep+64 prunes immediately!
+        assert(heap_pipe_should_evict(400, 0, true, 2, 10, &burst) == true && !burst);        // OOM always prunes
+    }
+
+    // --- 8. Smart thermal-aware 75% DRS policy (LARECOMP_THERMAL_DRS) ---
+    assert(eco_cpu_thermal_drs_env_on(NULL, true) == true);
+    assert(eco_cpu_thermal_drs_env_on("", true) == true);
+    assert(eco_cpu_thermal_drs_env_on(NULL, false) == false);
+    assert(eco_cpu_thermal_drs_env_on("1", false) == true);
+    assert(eco_cpu_thermal_drs_env_on("0", true) == false);
+    {
+        bool warm = false;
+        // Cool (< 38.5 C and thermal <= 2): holds full 1.00x of 75% resolution (960x538).
+        assert(eco_cpu_thermal_drs_step(true, 38400, 2, &warm) == false && !warm);
+        assert(near_f(eco_cpu_thermal_drs_min_scale(warm), 1.0f));
+        assert(near_f(eco_cpu_thermal_drs_clamp_scale(0.80f, false, warm), 1.0f));
+
+        // Battery hits 38.5 C -> unlocks TotK's native 0.90x / 0.80x DRS tiers (clamped >= 0.80x, never blurry 50%).
+        assert(eco_cpu_thermal_drs_step(true, 38500, 2, &warm) == true && warm);
+        assert(near_f(eco_cpu_thermal_drs_min_scale(warm), 0.80f));
+        assert(near_f(eco_cpu_thermal_drs_clamp_scale(1.00f, false, warm), 1.00f));
+        assert(near_f(eco_cpu_thermal_drs_clamp_scale(0.90f, false, warm), 0.90f));
+        assert(near_f(eco_cpu_thermal_drs_clamp_scale(0.80f, false, warm), 0.80f));
+        assert(near_f(eco_cpu_thermal_drs_clamp_scale(0.50f, false, warm), 0.80f));
+
+        // 1 C hysteresis holds warm DRS mode at 38.0 C and 37.6 C, restoring 1.00x lock at <= 37.5 C & thermal <= 2.
+        assert(eco_cpu_thermal_drs_step(true, 37600, 2, &warm) == true && warm);
+        assert(eco_cpu_thermal_drs_step(true, 37500, 2, &warm) == false && !warm);
+        assert(near_f(eco_cpu_thermal_drs_clamp_scale(0.80f, false, warm), 1.0f));
+
+        // PowerManager SEVERE (>= 3) unlocks 0.90x / 0.80x DRS even if battery sensor lags below 38.5 C.
+        assert(eco_cpu_thermal_drs_step(true, 36500, 3, &warm) == true && warm);
+        assert(eco_cpu_thermal_drs_step(true, 36500, 3, &warm) == true && warm);
+        assert(eco_cpu_thermal_drs_step(true, 36500, 2, &warm) == false && !warm);
+
+        // LARECOMP_DYNRES=1 (full_dynres) passes raw game scale through untouched.
+        assert(near_f(eco_cpu_thermal_drs_clamp_scale(0.50f, true, false), 0.50f));
+
+        // Tier step controller: suppresses equal-scale -1 <-> 0 churn and enforces 90-frame downward cooldown.
+        uint64_t last_step = 0;
+        assert(eco_cpu_thermal_drs_allow_tier(1.0f, 1.0f, false, true, 100, &last_step) == false);   // equal-scale churn
+        assert(eco_cpu_thermal_drs_allow_tier(1.0f, 0.90f, false, false, 100, &last_step) == false); // cool blocks drop
+        assert(eco_cpu_thermal_drs_allow_tier(1.0f, 0.90f, false, true, 100, &last_step) == true && last_step == 100);
+        assert(eco_cpu_thermal_drs_allow_tier(0.90f, 0.80f, false, true, 189, &last_step) == false); // < 90 frames
+        assert(eco_cpu_thermal_drs_allow_tier(0.90f, 0.80f, false, true, 190, &last_step) == true && last_step == 190);
+        assert(eco_cpu_thermal_drs_allow_tier(0.80f, 0.70f, false, true, 300, &last_step) == false); // below 0.80x floor
+        assert(eco_cpu_thermal_drs_allow_tier(0.80f, 0.90f, false, true, 200, &last_step) == true);  // upward allowed immediately
+        assert(eco_cpu_thermal_drs_allow_tier(0.90f, 1.00f, false, false, 205, &last_step) == true); // cool recovery to 1.00x
+    }
+
+    // --- 9. Visual/stutter bug fixes: R8 font-atlas protection & save-load flicker guards ---
+    assert(heap_font_atlas_hash_env_on(NULL) == true);
+    assert(heap_font_atlas_hash_env_on("") == true);
+    assert(heap_font_atlas_hash_env_on("1") == true);
+    assert(heap_font_atlas_hash_env_on("0") == false);
+    assert(heap_tex_is_font_atlas(0x1, 1, false, 2048, 4096) == true);   // TotK 2048x4096 R8 CPU glyph atlas
+    assert(heap_tex_is_font_atlas(0x1, 1, false, 1024, 1024) == true);   // 1024x1024 R8 CPU font atlas
+    assert(heap_tex_is_font_atlas(0x25, 1, false, 2048, 4096) == false); // RGBA8 is not R8 font atlas
+    assert(heap_tex_is_font_atlas(0x1, 3, false, 2048, 4096) == false);  // 2D array is not 2D font atlas
+    assert(heap_tex_is_font_atlas(0x1, 1, true, 2048, 4096) == false);   // GPU-owned RT is not CPU font atlas
+    assert(heap_tex_is_font_atlas(0x1, 1, false, 512, 2048) == false);   // < 1024 width excluded
+    {
+        HeapTexEvictInfo font_atlas = {
+            .alloc_bytes = 8 * MB, .last_seq = 10, .last_frame = 10,
+            .width = 2048, .height = 4096, .levels = 1, .layers = 1, .target = 1, .rs_group = 0,
+            .has_image = true, .gpu_owned = false, .uploaded = true, .discarded = false,
+            .has_guest_addr = true, .is_depth = false, .presented = false, .pinned = false,
+            .has_pending_cpu = false, .is_font_atlas = true,
+        };
+        assert(heap_tex_evict_eligible(&font_atlas, 100, 10000, 12) == false);
+        assert(heap_stale_rt_evict_eligible(&font_atlas, 100, 10000, 12) == false);
+
+        // RS_OUT (rs_group == 2, 1920x1080 final composition / UI / save-load backdrop RT) is strictly protected
+        // from stale-RT trimming and budget eviction so multi-second save loads never flash uninitialized buffers.
+        HeapTexEvictInfo out_rt = {
+            .alloc_bytes = 8 * MB, .last_seq = 10, .last_frame = 10,
+            .width = 1920, .height = 1080, .levels = 1, .layers = 1, .target = 1, .rs_group = 2,
+            .has_image = true, .gpu_owned = true, .uploaded = false, .discarded = false,
+            .has_guest_addr = true, .is_depth = false, .presented = false, .pinned = false,
+            .has_pending_cpu = false, .is_font_atlas = false,
+        };
+        assert(heap_stale_rt_evict_eligible(&out_rt, 100, 10000, 12) == false);
+        assert(heap_tex_evict_eligible(&out_rt, 100, 10000, 12) == false);
+    }
+    // Guarded async_skip_nodepth_allow_ex: ONLY skips blended no-depth-test VFX on in-world RS_SCENE passes with depth bound;
+    // never skips !has_depth_rt 2D UI/loading passes, RS_OUT composition passes, or !in_world save-load transitions.
+    assert(async_skip_nodepth_allow_ex(1, false, true, 1, true, true, true) == true);
+    assert(async_skip_nodepth_allow_ex(2, false, false, 1, true, true, true) == false); // no depth target bound (2D UI/loading)
+    assert(async_skip_nodepth_allow_ex(2, false, true, 2, true, true, true) == false);  // RS_OUT final/UI target
+    assert(async_skip_nodepth_allow_ex(2, false, true, 0, true, true, true) == false);  // RS_NONE offscreen target
+    assert(async_skip_nodepth_allow_ex(2, false, true, 1, false, true, true) == false); // !in_world (save-load / title screen)
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + thermal_drs, heap_vb_policy + direct_ubo + font_atlas, snap_large)\n");
     return 0;
 }

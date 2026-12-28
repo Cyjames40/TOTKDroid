@@ -916,6 +916,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 #endif
     extern bool vk_low_ram(void);
     uint64_t est_bytes = tex_est_image_bytes(t, tw, th, depth, layers, levels, samples, vf);
+    vk_textures_evict_prealloc(est_bytes);
     bool dedicated = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est_bytes);
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                   .flags = dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
@@ -932,12 +933,16 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         b->fmt_listed = false;
 #endif
         est_bytes = tex_est_image_bytes(t, tw, th, depth, layers, levels, samples, vf);
+        vk_textures_evict_prealloc(est_bytes);
         ai.flags = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est_bytes) ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &alloc_info));
         depthfmt = false;
     }
-    __atomic_store_n(&b->alloc_bytes, alloc_info.size, __ATOMIC_RELAXED);
-    g_tex_live_bytes += alloc_info.size;
+    VmaAllocationInfo real_info = {0};
+    vmaGetAllocationInfo(g_vk.vma, b->mem, &real_info);
+    uint64_t real_bytes = real_info.size ? real_info.size : alloc_info.size;
+    __atomic_store_n(&b->alloc_bytes, real_bytes, __ATOMIC_RELAXED);
+    g_tex_live_bytes += real_bytes;
     __atomic_add_fetch(&g_tex_resident, 1, __ATOMIC_RELAXED);
     b->last_frame = vk_frame_counter();
     b->last_seq = vk_pending_seq();
@@ -1344,6 +1349,9 @@ uint64_t vk_texture_bytes(uint64_t *targets) {
         TexBackend *b = t ? t->backend : NULL;
         if (!b) continue;
         uint64_t sz = __atomic_load_n(&b->alloc_bytes, __ATOMIC_RELAXED);
+#ifdef __ANDROID__
+        if (b->bc_shadow) sz += __atomic_load_n(&b->bc_shadow->img.alloc_bytes, __ATOMIC_RELAXED);
+#endif
         if (!sz) continue;
         all += sz;
         if (b->rs_group != RS_NONE || renderer_format_is_depth(t->format)) rt += sz;
@@ -1417,6 +1425,29 @@ static void live_remove(TexBackend *b) {
     b->reg = 0;
 }
 
+static bool tex_font_atlas_hash_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = heap_font_atlas_hash_env_on(getenv("LARECOMP_FONT_ATLAS_HASH")) ? 1 : 0;
+        LOG("[vk] textures: 2D R8 font atlas 20-frame hash & eviction guard %s (LARECOMP_FONT_ATLAS_HASH=%d)\n",
+            on ? "enabled" : "disabled", on);
+    }
+    return on != 0;
+}
+
+static void clear_recreated_rt(TexBackend *b) {
+    if (!b || !b->image) return;
+    VkCommandBuffer cb = vk_upload_cmd();
+    VkImageSubresourceRange all = {b->aspect, 0, b->levels ? b->levels : 1u, 0, b->layers ? b->layers : 1u};
+    if (b->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+        VkClearDepthStencilValue ds_zero = {0.0f, 0u};
+        vkCmdClearDepthStencilImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, &ds_zero, 1, &all);
+    } else {
+        VkClearColorValue c_zero = {{0, 0, 0, 0}};
+        vkCmdClearColorImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, &c_zero, 1, &all);
+    }
+}
+
 static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) {
@@ -1424,6 +1455,9 @@ static TexBackend *tex_backend(NvnTexture *t) {
             vk_collect_dead();
             b->rs_group = tex_scale_group(t);
             create_image(t, b);
+            // Zero-initialize recreated non-CPU-backed / render-target images so recycled VMA/KGSL pages never flash stale garbage.
+            if (!t->addr || b->rs_group != RS_NONE || renderer_format_is_depth(t->format))
+                clear_recreated_rt(b);
         } else if (rs_stale(b)) {  // output resolution changed: reallocate
             destroy_image(b);
             create_image(t, b);
@@ -1458,6 +1492,8 @@ static HeapTexEvictInfo tex_evict_info(const NvnTexture *t, const TexBackend *b)
 #ifdef __ANDROID__
     if (b->bc_shadow) pending_cpu = true;
 #endif
+    bool font_guard = tex_font_atlas_hash_on() &&
+                      heap_tex_is_font_atlas(t->format, t->target, b->gpu_owned, t->width, t->height);
     return (HeapTexEvictInfo){
         .alloc_bytes = __atomic_load_n(&b->alloc_bytes, __ATOMIC_RELAXED),
         .last_seq = b->last_seq,
@@ -1477,6 +1513,7 @@ static HeapTexEvictInfo tex_evict_info(const NvnTexture *t, const TexBackend *b)
         .presented = b->presented,
         .pinned = vk_tex_pinned(t),
         .has_pending_cpu = pending_cpu,
+        .is_font_atlas = font_guard,
     };
 }
 
@@ -1504,34 +1541,116 @@ static uint64_t evict_texture_entry(TexBackend *b) {
     return ab;
 }
 
-// Stale menu/map/scope render-target trimmer + opt-in LRU texture budget eviction.
-// Runs on the render thread after submissions when no pass is open.
-//   1. Lightweight stale RT trimmer (LARECOMP_STALE_RT_IDLE_FRAMES, default 60 frames on <10 GB placed-heap):
-//      ONLY evicts non-pinned, non-persistent, >512x512 GPU-owned render targets once idle >= 60 frames and
-//      last_seq <= done_seq, calling vk_collect_dead() so menu/map/scope RT spikes drop cleanly with zero
-//      open-world texture thrashing.
-//   2. General texture budget eviction (LARECOMP_TEX_BUDGET_MB, default 0 / OFF):
-//      Only runs if the user explicitly opts in, with 85% low-water hysteresis and a 90-frame cooldown.
-void vk_textures_evict(void) {
-    static const char *bud_env, *idle_env, *stale_rt_env;
-    static bool env_read;
-    if (!env_read) {
-        bud_env = getenv("LARECOMP_TEX_BUDGET_MB");
-        idle_env = getenv("LARECOMP_TEX_EVICT_IDLE_FRAMES");
-        stale_rt_env = getenv("LARECOMP_STALE_RT_IDLE_FRAMES");
-        env_read = true;
+static const char *g_tex_bud_env, *g_tex_idle_env, *g_tex_stale_rt_env;
+static bool g_tex_env_read;
+static void tex_evict_read_env(void) {
+    if (g_tex_env_read) return;
+    g_tex_bud_env = getenv("LARECOMP_TEX_BUDGET_MB");
+    g_tex_idle_env = getenv("LARECOMP_TEX_EVICT_IDLE_FRAMES");
+    g_tex_stale_rt_env = getenv("LARECOMP_STALE_RT_IDLE_FRAMES");
+    g_tex_env_read = true;
+}
+
+static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle, bool emergency, const char *reason) {
+    if (g_nlive <= 0 || g_tex_live_bytes <= target) return;
+    uint64_t now = vk_frame_counter();
+    uint64_t done = vk_completed_seq();
+    uint64_t min_idle = emergency && idle > (uint64_t)HEAP_TEX_EMERGENCY_IDLE_FRAMES
+                            ? (uint64_t)HEAP_TEX_EMERGENCY_IDLE_FRAMES
+                            : idle;
+    TexEvictCand *cands = malloc((size_t)g_nlive * sizeof *cands);
+    if (!cands) return;
+    int nc = 0;
+    for (int i = 0; i < g_nlive; i++) {
+        NvnTexture *t = g_live[i];
+        TexBackend *b = t ? t->backend : NULL;
+        if (!b || !b->image) continue;
+        HeapTexEvictInfo info = tex_evict_info(t, b);
+        if (!heap_tex_evict_eligible(&info, done, now, min_idle)) continue;
+        cands[nc++] = (TexEvictCand){i, b->last_frame, info.alloc_bytes};
     }
+    if (!nc) { free(cands); return; }
+    // Sorted oldest last_frame first, so >=150-frame idle textures are always evicted before 12..149-frame emergency ones.
+    qsort(cands, (size_t)nc, sizeof *cands, tex_evict_cmp);
+
+    int evicted = 0, evicted_rt = 0;
+    uint64_t freed_bytes = 0;
+    for (int k = 0; k < nc && g_tex_live_bytes > target && evicted < 512; k++) {
+        NvnTexture *t = g_live[cands[k].idx];
+        TexBackend *b = t ? t->backend : NULL;
+        if (!b || !b->image) continue;
+        if (!emergency && now >= b->last_frame && now - b->last_frame < idle) break;
+        if (b->gpu_owned) evicted_rt++;
+        freed_bytes += evict_texture_entry(b);
+        evicted++;
+    }
+    free(cands);
+    if (evicted) {
+        g_tex_evict_last_frame = now ? now : 1;
+        vk_collect_dead();  // destroys views then images/VMA allocations immediately since seq <= done
+        static int nlog;
+        if (nlog++ < 32 || !(nlog % 10))
+            LOG("[vk] texture budget eviction (%s): evicted %d (%llu MB, %d stale RTs), live %llu MB / %llu MB budget (target %llu MB, %d resident)\n",
+                reason, evicted, (unsigned long long)(freed_bytes >> 20), evicted_rt,
+                (unsigned long long)(g_tex_live_bytes >> 20), (unsigned long long)(budget >> 20),
+                (unsigned long long)(target >> 20), __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED));
+    }
+}
+
+void vk_textures_evict_prealloc(uint64_t req_bytes) {
+    tex_evict_read_env();
+    if (g_nlive <= 0) return;
+    uint64_t budget = heap_tex_budget_bytes(vk_placed_tight_ram(), g_tex_bud_env);
+    if (!heap_tex_prealloc_should_evict(g_tex_live_bytes, budget, req_bytes)) return;
+    tex_evict_to_target(budget, heap_tex_evict_low_water_bytes(budget),
+                        heap_tex_evict_idle_frames(g_tex_idle_env), true, "prealloc >=4MB emergency");
+}
+
+void vk_textures_reload_trim(void) {
+    tex_evict_read_env();
+    if (g_nlive <= 0) return;
+    uint64_t now = vk_frame_counter();
+    uint64_t done = vk_completed_seq();
+    int evicted_rt = 0;
+    uint64_t freed_rt = 0;
+    for (int i = 0; i < g_nlive && evicted_rt < 128; i++) {
+        NvnTexture *t = g_live[i];
+        TexBackend *b = t ? t->backend : NULL;
+        if (!b || !b->image || !b->gpu_owned) continue;
+        HeapTexEvictInfo info = tex_evict_info(t, b);
+        if (!heap_stale_rt_evict_eligible(&info, done, now, HEAP_RELOAD_RT_IDLE_FRAMES)) continue;
+        freed_rt += evict_texture_entry(b);
+        evicted_rt++;
+    }
+    if (evicted_rt) {
+        vk_collect_dead();
+        LOG("[vk] reload trim ([synclag] off): evicted %d stale RTs (%llu MB), live %llu MB (%d resident)\n",
+            evicted_rt, (unsigned long long)(freed_rt >> 20),
+            (unsigned long long)(g_tex_live_bytes >> 20),
+            __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED));
+    }
+    uint64_t budget = heap_tex_budget_bytes(vk_placed_tight_ram(), g_tex_bud_env);
+    if (budget && g_tex_live_bytes > budget) {
+        tex_evict_to_target(budget, heap_tex_evict_low_water_bytes(budget),
+                            heap_tex_evict_idle_frames(g_tex_idle_env), true, "reload over-budget");
+    }
+}
+
+// Stale menu/map/scope render-target trimmer + LRU texture budget eviction (default 320 MB on <10 GB placed-heap).
+// Runs on the render thread after submissions when no pass is open.
+void vk_textures_evict(void) {
+    tex_evict_read_env();
     if (g_nlive <= 0) return;
 
     bool placed_tight = vk_placed_tight_ram();
-    uint64_t stale_rt_idle = heap_stale_rt_idle_frames(placed_tight, stale_rt_env);
-    uint64_t budget = heap_tex_budget_bytes(placed_tight, bud_env);
+    uint64_t stale_rt_idle = heap_stale_rt_idle_frames(placed_tight, g_tex_stale_rt_env);
+    uint64_t budget = heap_tex_budget_bytes(placed_tight, g_tex_bud_env);
     if (!stale_rt_idle && (!budget || g_tex_live_bytes <= budget)) return;
 
     uint64_t now = vk_frame_counter();
     uint64_t done = vk_completed_seq();
 
-    // Pass 1: Quiet stale menu/map/scope render-target trimmer (never touches sampled textures).
+    // Pass 1: Quiet stale menu/map/scope render-target trimmer (never touches sampled textures or RS_OUT targets).
     if (stale_rt_idle && (!g_stale_rt_last_frame || now < g_stale_rt_last_frame || now - g_stale_rt_last_frame >= 30)) {
         g_stale_rt_last_frame = now ? now : 1;
         int evicted_rt = 0;
@@ -1556,46 +1675,12 @@ void vk_textures_evict(void) {
         }
     }
 
-    // Pass 2: Opt-in general LRU texture/RT budget eviction (disabled by default; 85% low-water + 90-frame cooldown).
-    if (!heap_tex_budget_should_evict(g_tex_live_bytes, budget, now, g_tex_evict_last_frame)) return;
-    g_tex_evict_last_frame = now ? now : 1;
-
-    uint64_t idle = heap_tex_evict_idle_frames(idle_env);
-    uint64_t target = heap_tex_evict_low_water_bytes(budget);
-    TexEvictCand *cands = malloc((size_t)g_nlive * sizeof *cands);
-    if (!cands) return;
-    int nc = 0;
-    for (int i = 0; i < g_nlive; i++) {
-        NvnTexture *t = g_live[i];
-        TexBackend *b = t ? t->backend : NULL;
-        if (!b || !b->image) continue;
-        HeapTexEvictInfo info = tex_evict_info(t, b);
-        if (!heap_tex_evict_eligible(&info, done, now, idle)) continue;
-        cands[nc++] = (TexEvictCand){i, b->last_frame, info.alloc_bytes};
-    }
-    if (!nc) { free(cands); return; }
-    qsort(cands, (size_t)nc, sizeof *cands, tex_evict_cmp);
-
-    int evicted = 0, evicted_rt = 0;
-    uint64_t freed_bytes = 0;
-    for (int k = 0; k < nc && g_tex_live_bytes > target && evicted < 512; k++) {
-        NvnTexture *t = g_live[cands[k].idx];
-        TexBackend *b = t ? t->backend : NULL;
-        if (!b || !b->image) continue;
-        if (b->gpu_owned) evicted_rt++;
-        freed_bytes += evict_texture_entry(b);
-        evicted++;
-    }
-    free(cands);
-    if (evicted) {
-        vk_collect_dead();  // destroys views then images/VMA allocations immediately since seq <= done
-        static int nlog;
-        if (nlog++ < 24 || !(nlog % 10))
-            LOG("[vk] texture budget eviction: evicted %d (%llu MB, %d stale RTs), live %llu MB / %llu MB budget (target %llu MB, %d resident)\n",
-                evicted, (unsigned long long)(freed_bytes >> 20), evicted_rt,
-                (unsigned long long)(g_tex_live_bytes >> 20), (unsigned long long)(budget >> 20),
-                (unsigned long long)(target >> 20), __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED));
-    }
+    // Pass 2: LRU texture/RT budget eviction (82% low-water target; 90-frame cooldown bypassed immediately when > budget + 16 MB).
+    bool emergency = false;
+    if (!heap_tex_budget_should_evict_ex(g_tex_live_bytes, budget, now, g_tex_evict_last_frame, &emergency)) return;
+    tex_evict_to_target(budget, heap_tex_evict_low_water_bytes(budget),
+                        heap_tex_evict_idle_frames(g_tex_idle_env), emergency,
+                        emergency ? "emergency >+16MB" : "cooldown");
 }
 
 void backend_texture_destroyed(NvnTexture *t) {
@@ -1747,6 +1832,8 @@ static void tex_try_pageout(const NvnTexture *t, TexBackend *b, uint64_t total, 
                             uint64_t h, const uint8_t *mem) {
     if (!tracked || b->dynamic || linear || b->rs_group != RS_NONE || b->gpu_owned || b->scalable ||
         b->tp > 0 || total < (64u << 10))
+        return;
+    if (tex_font_atlas_hash_on() && heap_tex_is_font_atlas(t->format, t->target, b->gpu_owned, t->width, t->height))
         return;
     int kind = heap_tex_pageout_kind(t->addr, total, ALIAS_BASE, ALIAS_SIZE, HEAP_BASE, HEAP_MAX,
                                      vk_heap_is_placed(), vk_vamm_range_placed(t->addr, total),
@@ -2055,9 +2142,13 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     // old contents and kept them: stretched "curtains" and scenery that came and went (TOTK too, POCO F7 Ultra, the
     // user's video, 2026-11-27). Few textures are linear, and page tracking makes most checks free.
     // LARECOMP_LIN_STAGGER=1: every 8th frame, as before.
+    bool font_atlas = tex_font_atlas_hash_on() &&
+                      heap_tex_is_font_atlas(t->format, t->target, b->gpu_owned, t->width, t->height);
     static int lin_every = -1;
     if (lin_every < 0) lin_every = !getenv("LARECOMP_LIN_STAGGER");
-    if (b->uploaded && !b->dynamic && !(lin_every && (t->flags & 0x50)) && ((frame + ((uintptr_t)b >> 6)) & 7) &&
+    if (b->uploaded && !b->dynamic && !(lin_every && (t->flags & 0x50)) &&
+        !(font_atlas && frame - b->full_frame >= (uint64_t)HEAP_FONT_ATLAS_HASH_FRAMES) &&
+        ((frame + ((uintptr_t)b >> 6)) & 7) &&
         !__atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE))
         return;
     const FormatInfo *fi = t->layout.fmt;
@@ -2095,9 +2186,14 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     if (always_full < 0) always_full = getenv("LARECOMP_TEX_FULLHASH") ? 1 : 0;
     bool full = b->dynamic || !b->uploaded || always_full;
     // (safety net: a full hash now and then - one larger than the frame's budget too, as the frame's first: TOTK's
-    // 26 MB terrain atlas never fit it and a change its samples missed stayed unseen for 20 s)
-    bool periodic = frame - b->full_frame >= 120 && (full_hash_budget >= total || full_hash_budget == (4u << 20));
-    if (!full && periodic) { full = true; full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0; }
+    // 26 MB terrain atlas never fit it and a change its samples missed stayed unseen for 20 s; CPU-written 2D R8 font
+    // atlases hash every 20 frames when bound regardless of full_hash_budget or low-RAM periodic suppression)
+    bool periodic = font_atlas ? (frame - b->full_frame >= (uint64_t)HEAP_FONT_ATLAS_HASH_FRAMES)
+                               : (frame - b->full_frame >= 120 && (full_hash_budget >= total || full_hash_budget == (4u << 20)));
+    if (!full && periodic) {
+        full = true;
+        if (!font_atlas) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;
+    }
     bool identified_now = !b->tp;  // (button prompts / Hero Mode icon: re-uploaded when their look changes)
     if (identified_now) b->tp = has_prehash ? pre_tp : texpatch_marker(t);
     bool restyle = b->tp > 0 && b->uploaded && b->tp_gen != texpatch_generation();
@@ -2163,9 +2259,13 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
             }
             if (!ch && b->uploaded && !restyle) {
                 // (low RAM or paged-out texture: no periodic full hash of a texture the CPU hasn't written - it read
-                // every texture back in from swap, ~90 MB each 2 s on a 4 GB tablet; LARECOMP_TEX_PERIODIC=1 / 0)
-                if (!periodic || !tex_periodic() || b->discarded) { prof_tex_watch_skips++; return; }
-                if (b->dynamic) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;  // (the others took theirs above)
+                // every texture back in from swap, ~90 MB each 2 s on a 4 GB tablet; LARECOMP_TEX_PERIODIC=1 / 0.
+                // CPU-written 2D R8 font atlases are explicitly exempted under LARECOMP_FONT_ATLAS_HASH=1.)
+                if (!periodic || (!tex_periodic() && !font_atlas) || (b->discarded && !font_atlas)) {
+                    prof_tex_watch_skips++;
+                    return;
+                }
+                if (b->dynamic && !font_atlas) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;  // (the others took theirs above)
             }
         }
     }
@@ -2191,7 +2291,8 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     if (calm_linear < 0) calm_linear = getenv("LARECOMP_TEX_CALM_LINEAR") && atoi(getenv("LARECOMP_TEX_CALM_LINEAR"));
     extern int vk_ab(const char *what);
     bool calm = fast && dyn_every > 1 && b->dynamic && b->uploaded && total >= DYN_LARGE && b->same_run >= DYN_CALM &&
-                !restyle && !always_full && !written && (calm_linear || !lin_dyn) && vk_ab("texcalm") != 0;
+                !restyle && !always_full && !written && !(font_atlas && periodic) &&
+                (calm_linear || !lin_dyn) && vk_ab("texcalm") != 0;
     if (calm && (frame + ((uintptr_t)b >> 6)) % (uint64_t)dyn_every && tex_hash_sample(mem, total) == b->dyn_sample) {
         prof_tex_calm_bytes += total;
         return;
@@ -3064,6 +3165,8 @@ static void bc_shadow_destroy(TexBackend *b) {
     for (int i = 0; i < nbc_dirty; i++)
         if (bc_dirty[i] == b) bc_dirty[i--] = bc_dirty[--nbc_dirty];
     if (!s) return;
+    uint64_t sb = __atomic_exchange_n(&s->img.alloc_bytes, 0, __ATOMIC_RELAXED);
+    g_tex_live_bytes = g_tex_live_bytes >= sb ? g_tex_live_bytes - sb : 0;
     views_forget(&s->img);
     defer((Dead){.img = s->img.image, .mem = s->img.mem});
     free(s->drawn);
@@ -3144,12 +3247,18 @@ static BcShadow *bc_shadow_create(NvnTexture *t, TexBackend *b, VkFormat vf, uin
         free(s);
         return NULL;
     }
+    VmaAllocationInfo s_info = {0};
+    vmaGetAllocationInfo(g_vk.vma, i->mem, &s_info);
+    __atomic_store_n(&i->alloc_bytes, s_info.size, __ATOMIC_RELAXED);
+    g_tex_live_bytes += s_info.size;
     vk_image_init_layout(vk_upload_cmd(), i->image, VK_IMAGE_ASPECT_COLOR_BIT);
     s->tt_nvn = t->format;
     if (texture_trace_on()) tt_note_alloc(i->mem, t->format, b->bc_vf, vf, TT_SHADOW, 0);
     s->bsize = bsize;
     bc_shadow_fill(t, b, s, from);
     if (from) {  // (replaced: not dirty - vk_bc_shadows_resolve decoded it)
+        uint64_t fb = __atomic_exchange_n(&from->img.alloc_bytes, 0, __ATOMIC_RELAXED);
+        g_tex_live_bytes = g_tex_live_bytes >= fb ? g_tex_live_bytes - fb : 0;
         views_forget(&from->img);
         defer((Dead){.img = from->img.image, .mem = from->img.mem});
         free(from->drawn);

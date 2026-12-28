@@ -28,9 +28,29 @@ static inline int snap_large_hold_parse(const char *env_val) {
     return v > SNAP_LARGE_HOLD_MAX ? SNAP_LARGE_HOLD_MAX : v;
 }
 
+// True when the user explicitly forced in-place feedback target reads (Settings > Driver compatibility > In-place reads
+// On: inplace_reads_setting > 0, or LARECOMP_FEEDBACK_INPLACE=1) without LARECOMP_FEEDBACK_COPY or an explicit
+// LARECOMP_FEEDBACK_SNAP_LARGE=1 override. Under explicit in-place settings, snap_large must NEVER flip back to
+// "large draws read copies again" after 30 quiet Scope/menu frames (preventing the post-Scope 171-fbcopy / 122 ms stall).
+static inline bool snap_large_forced_inplace(int inplace_reads_setting, const char *feedback_inplace_env,
+                                             const char *feedback_copy_env, const char *snap_large_env) {
+    if (feedback_copy_env && *feedback_copy_env) return false;
+    if (snap_large_env && *snap_large_env && atoi(snap_large_env) != 0) return false;
+    bool env_inplace = feedback_inplace_env && *feedback_inplace_env && atoi(feedback_inplace_env) != 0;
+    return inplace_reads_setting > 0 || env_inplace;
+}
+
 // Before each candidate draw: closes the previous active frame. adapt false: only the limit per frame (as 0.5.6-0.5.8).
-// True: this draw may read copies.
-static inline bool snap_large_may_copy_ex(SnapLarge *s, uint64_t frame, bool adapt, int hold) {
+// When forced_inplace is true, holds s->busy = true and returns false so Scope/menu narrow-FOV frames (1..7 draws)
+// never exit in-place mode into post-Scope full-screen copy bursts.
+static inline bool snap_large_may_copy_forced(SnapLarge *s, uint64_t frame, bool adapt, int hold, bool forced_inplace) {
+    if (forced_inplace) {
+        s->frame = frame;
+        s->draws = 0;
+        s->calm = 0;
+        s->busy = true;
+        return false;
+    }
     if (frame != s->frame) {
         if (s->draws >= SNAP_LARGE_MAX) s->busy = true, s->calm = 0;
         else if (s->busy && s->draws > 0) {
@@ -40,6 +60,11 @@ static inline bool snap_large_may_copy_ex(SnapLarge *s, uint64_t frame, bool ada
         s->frame = frame, s->draws = 0;
     }
     return !(adapt && s->busy) && s->draws < SNAP_LARGE_MAX;
+}
+
+// True: this draw may read copies.
+static inline bool snap_large_may_copy_ex(SnapLarge *s, uint64_t frame, bool adapt, int hold) {
+    return snap_large_may_copy_forced(s, frame, adapt, hold, false);
 }
 
 static inline bool snap_large_may_copy(SnapLarge *s, uint64_t frame, bool adapt) {

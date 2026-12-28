@@ -20,14 +20,22 @@ enum {
     HEAP_RING_IDLE_FRAMES_DEFAULT = 300,  // ~10 s at 30 fps
     HEAP_RING_IDLE_FRAMES_TIGHT = 150,    // ~5 s at 30 fps (~2.5 s at 60 fps menus) to reclaim menu bursts promptly
     HEAP_VMA_BLOCK_TIGHT_MB = 32,         // VMA preferredLargeHeapBlockSize on low-RAM or <10 GB GPU-placed heap (vs 256 MB default)
-    HEAP_TEX_BUDGET_PLACED_8GB_MB = 0,    // disabled by default: TotK's active open-world set is ~310-350 MB (stale RT trimmer handles menu spikes)
-    HEAP_TEX_EVICT_LOW_WATER_PCT = 85,    // opt-in budget eviction low-water target (85% of budget) to avoid cliff thrashing
-    HEAP_TEX_EVICT_COOLDOWN_FRAMES = 90,  // minimum frames between opt-in general texture budget eviction passes
-    HEAP_TEX_EVICT_IDLE_FRAMES_DEFAULT = 150,  // ~5 s at 30 fps (~2.5 s at 60 fps menus) before opt-in general texture eviction
+    HEAP_TEX_BUDGET_PLACED_8GB_MB = 320,  // default 320 MB GPU texture/RT cap on <10 GB placed-heap (82% target ~262 MB keeps GameHub alive)
+    HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~262 MB at 320 MB) to avoid cliff thrashing
+    HEAP_TEX_EMERGENCY_OVER_MB = 16,      // live_bytes > budget + 16 MB (336 MB) immediately bypasses 90-frame cooldown
+    HEAP_TEX_PREALLOC_EVICT_MIN_BYTES = (4 << 20), // >= 4 MB texture/RT alloc while already over budget triggers immediate pre-alloc eviction
+    HEAP_TEX_EVICT_COOLDOWN_FRAMES = 90,  // minimum frames between non-emergency general texture budget eviction passes
+    HEAP_TEX_EVICT_IDLE_FRAMES_DEFAULT = 150,  // ~5 s at 30 fps (~2.5 s at 60 fps menus) before normal general texture eviction
+    HEAP_TEX_EMERGENCY_IDLE_FRAMES = 12,  // fallback emergency idle floor (still fence-completed & non-pinned) during Scope/Map spikes
     HEAP_STALE_RT_IDLE_FRAMES_PLACED_8GB = 60, // ~2 s at 30 fps before trimming stale >512x512 menu/map/scope RTs on <10 GB placed-heap
+    HEAP_RELOAD_RT_IDLE_FRAMES = 12,      // prompt stale-RT trim idle floor on [synclag] off save-reload transitions
     HEAP_TEX_DEDICATED_MIN_BYTES = (1 << 20),  // >= 1 MB images get dedicated VkDeviceMemory on tight RAM so eviction releases memory immediately
     HEAP_VC_DEDICATED_MIN_BYTES = (2 << 20),   // >= 2 MB vcache buffers get dedicated VkDeviceMemory on tight RAM to avoid pinning 32 MB image blocks
     HEAP_TEX_SMALL_ICON_MAX_DIM = 512,    // protect small offscreen 3D icon renders (e.g. fused weapon icons <= 512x512) from RT eviction
+    HEAP_FONT_ATLAS_MIN_DIM = 1024,       // CPU-written 2D R8 font glyph atlases (fmt 0x1, !gpu_owned, >= 1024x1024)
+    HEAP_FONT_ATLAS_HASH_FRAMES = 20,     // periodic full-hash interval (frames) when bound so new pop-up glyphs never stay unseen
+    HEAP_PIPE_KEEP_PLACED_8GB = 1500,     // default graphics pipeline cap on <10 GB placed-heap (matches prog_keep)
+    HEAP_PIPE_BURST_SLACK = 64,           // overshoot above pipe_keep that triggers immediate burst LRU pruning without waiting 10 s
     HEAP_TEX_PAGEOUT_NONE = 0,            // do not advise/reclaim guest texture pages
     HEAP_TEX_PAGEOUT_KEEP = 1,            // MADV_PAGEOUT (fallback MADV_COLD): move to swap/zram, contents preserved
     HEAP_TEX_PAGEOUT_ZERO = 2,            // MADV_DONTNEED: zero pages (never permitted for ALIAS_BASE or placed HEAP_BASE)
@@ -91,6 +99,85 @@ static inline bool async_skip_nodepth_allow(int mode, bool kkeep_strict, bool no
     if (mode <= 0 || kkeep_strict || !nodepth_draw) return false;
     if (mode >= 2) return true;
     return blended;
+}
+
+// Guarded variant for draw_: ONLY allows async-skipping blended no-depth-test draws when a depth target IS bound on an
+// in-world 3D scene pass (RS_SCENE = 1). Pure 2D passes (!has_depth_rt), final composition / UI / HUD targets
+// (RS_OUT = 2), and save-load / title transitions (!in_world) always wait synchronously so UI text never drops and
+// loading screens never flicker across double-buffered targets.
+static inline bool async_skip_nodepth_allow_ex(int mode, bool kkeep_strict, bool has_depth_rt, uint8_t rs_group,
+                                               bool in_world, bool nodepth_draw, bool blended) {
+    if (!has_depth_rt || rs_group != 1u || !in_world) return false;
+    return async_skip_nodepth_allow(mode, kkeep_strict, nodepth_draw, blended);
+}
+
+// LARECOMP_HEAP_DIRECT_UBO (default 1): enables zero-copy placed-heap UBO binding (where safe against CPU-write and
+// sync_lag hazards), placed-heap cbwin snapshot+patch sharing, and active-chunk cross-submission UBO deduplication.
+static inline bool heap_direct_ubo_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+// Zero-corruption direct placed-heap UBO eligibility:
+//   - Requires LARECOMP_HEAP_DIRECT_UBO=1 (or explicit force_all_direct), gmem_placed, non-empty size <= max_ubo_range,
+//     [addr, addr + size) inside [heap_base, heap_base + gmem_size), and (addr - heap_base) aligned to min_ubo_align.
+//   - Rejects ranges touched by mid-command-list UpdateUniformBuffer (inline_marked), pending GPU buffer copies
+//     (bcopy_pend), or CPU-side widescreen/upsample constant patching (needs_cpu_patch).
+//   - sync_lag safety: immutable shader compiler constant banks (is_const_bank, cb1) are always safe to bind directly
+//     even while sync_lag lets the CPU run 1 frame ahead; mutable game constant buffers (cb3+) bind directly only when
+//     sync_lag is inactive (!sync_lag_active) or LARECOMP_UBO_DIRECT=1 explicitly forces direct game UBOs.
+static inline bool heap_ubo_direct_eligible(bool direct_ubo_on, bool gmem_placed, uint64_t addr, uint64_t size,
+                                            uint64_t heap_base, uint64_t gmem_size, uint64_t min_ubo_align,
+                                            uint64_t max_ubo_range, bool is_const_bank, bool sync_lag_active,
+                                            bool force_all_direct, bool inline_marked, bool bcopy_pend,
+                                            bool needs_cpu_patch) {
+    if ((!direct_ubo_on && !force_all_direct) || !gmem_placed || !size || size > max_ubo_range) return false;
+    if (inline_marked || bcopy_pend || needs_cpu_patch) return false;
+    if (addr < heap_base || addr - heap_base > gmem_size || size > gmem_size - (addr - heap_base)) return false;
+    uint64_t off = addr - heap_base;
+    if (min_ubo_align > 1 && (off % min_ubo_align) != 0) return false;
+    if (!is_const_bank && sync_lag_active && !force_all_direct) return false;
+    return true;
+}
+
+// Whether cbwin (submission-scoped 64 KB UBO snapshot + tiny per-draw row patch buffer) should be active:
+//   - Explicit LARECOMP_CB_WINDOW (cbwin_env == 0 or 1) wins when gmem_placed or gcopy_mode is active.
+//   - Otherwise enabled automatically on Mali copy mode AND on GPU-placed heap when LARECOMP_HEAP_DIRECT_UBO=1 so
+//     inline UpdateUniformBuffer writes stop invalidating and re-uploading 64 KB UBOs on every draw.
+static inline bool heap_cbwin_placed_should_enable(int cbwin_env, bool direct_ubo_on, bool gmem_placed,
+                                                   bool gcopy_mode, bool mali_prop) {
+    if (cbwin_env >= 0) return cbwin_env != 0 && (gmem_placed || gcopy_mode);
+    if (gmem_placed && direct_ubo_on) return true;
+    return !gmem_placed && gcopy_mode && mali_prop;
+}
+
+// Graphics pipeline keep limit (LARECOMP_PIPE_KEEP):
+//   - Explicit env var overrides (0 = never evict, >0 = exact cap).
+//   - Mali with >= 7 GB RAM (or RAM saving off): 3800.
+//   - Non-Adreno, low-RAM, OR < 10 GB placed-heap (placed_tight_ram): 1500 (prevents unbounded Turnip pipeline growth).
+//   - 12 GB+ Adreno: 0 (unlimited).
+static inline int heap_pipe_keep_limit(bool is_mali, bool is_adreno, bool low_ram, bool placed_tight_ram,
+                                       long total_mb, const char *env_val) {
+    if (env_val && *env_val) {
+        int v = atoi(env_val);
+        return v > 0 ? v : 0;
+    }
+    if (is_mali && (!low_ram || total_mb >= 7000)) return 3800;
+    if (!is_adreno || low_ram || placed_tight_ram) return HEAP_PIPE_KEEP_PLACED_8GB;
+    return 0;
+}
+
+// True when pipe_evict() should run now: immediately on OOM or when live pipelines burst past keep + 64 (so Scope/Map
+// compile bursts cannot overshoot LARECOMP_PIPE_KEEP by +400-500 while waiting for the 10 s periodic timer), or at the
+// 10 s periodic check whenever live > keep.
+static inline bool heap_pipe_should_evict(int live_pipes, int keep, bool oom, uint32_t now_s, uint32_t next_s,
+                                          bool *out_burst) {
+    bool burst = keep > 0 && live_pipes > keep + HEAP_PIPE_BURST_SLACK;
+    if (out_burst) *out_burst = burst;
+    if (oom) return live_pipes > 0;
+    if (keep <= 0 || live_pipes <= keep) return false;
+    if (burst) return true;
+    return now_s >= next_s;
 }
 
 // Program cache keep limit (LARECOMP_PROG_KEEP):
@@ -231,12 +318,12 @@ static inline int heap_tex_pageout_kind(uint64_t addr, uint64_t size, uint64_t a
 }
 
 // GPU texture/RT residency budget (LARECOMP_TEX_BUDGET_MB):
-//   - Unset/empty: 0 (disabled) on all devices including < 10 GB placed-heap (TotK's active open-world set sits around
-//     310-350 MB, so general budget eviction thrashes open-world textures; stale menu/map RTs are trimmed separately).
+//   - Unset/empty: 320 MB on < 10 GB GPU-placed heap (82% target ~262 MB, emergency ceiling 336 MB so Scope/Map bursts
+//     never push total gpu mem to 745 MB and kill Samsung GameHub); 0 (disabled) on 12 GB+ or non-placed mode.
 //   - Explicit "0" (or <= 0): disabled.
-//   - Explicit > 0: opt-in cap in MB (clamped to 64..2048 MB), with 85% low-water hysteresis and 90-frame cooldown.
+//   - Explicit > 0: cap in MB (clamped to 64..2048 MB), with 82% low-water hysteresis, 90-frame normal cooldown, and
+//     +16 MB emergency cooldown bypass.
 static inline uint64_t heap_tex_budget_bytes(bool placed_tight_ram, const char *env_val) {
-    (void)placed_tight_ram;
     if (env_val && *env_val) {
         long mb = atol(env_val);
         if (mb <= 0) return 0ull;
@@ -244,22 +331,60 @@ static inline uint64_t heap_tex_budget_bytes(bool placed_tight_ram, const char *
         if (mb > 2048) mb = 2048;
         return (uint64_t)mb << 20;
     }
-    return (uint64_t)HEAP_TEX_BUDGET_PLACED_8GB_MB << 20;
+    return placed_tight_ram ? ((uint64_t)HEAP_TEX_BUDGET_PLACED_8GB_MB << 20) : 0ull;
 }
 
-// 85% low-water target for opt-in general texture budget eviction so residency drops cleanly below the cap.
+// 82% low-water target for general texture budget eviction (~262 MB at 320 MB budget) so residency drops cleanly below cap.
 static inline uint64_t heap_tex_evict_low_water_bytes(uint64_t budget_bytes) {
     return (budget_bytes * (uint64_t)HEAP_TEX_EVICT_LOW_WATER_PCT) / 100ull;
 }
 
-// True when opt-in general texture budget eviction should run (above budget and past 90-frame cooldown).
-static inline bool heap_tex_budget_should_evict(uint64_t live_bytes, uint64_t budget_bytes,
-                                                uint64_t now_frame, uint64_t last_evict_frame) {
+// Emergency ceiling (budget + 16 MB): crossing this immediately bypasses the 90-frame cooldown.
+static inline uint64_t heap_tex_emergency_ceiling_bytes(uint64_t budget_bytes) {
+    return budget_bytes ? budget_bytes + ((uint64_t)HEAP_TEX_EMERGENCY_OVER_MB << 20) : 0ull;
+}
+
+// True when general texture budget eviction should run:
+//   - Immediately (bypassing the 90-frame cooldown) when live_bytes > budget_bytes + 16 MB (emergency ceiling).
+//   - Otherwise when live_bytes > budget_bytes and at least 90 frames have elapsed since last_evict_frame.
+static inline bool heap_tex_budget_should_evict_ex(uint64_t live_bytes, uint64_t budget_bytes,
+                                                   uint64_t now_frame, uint64_t last_evict_frame,
+                                                   bool *out_emergency) {
+    if (out_emergency) *out_emergency = false;
     if (!budget_bytes || live_bytes <= budget_bytes) return false;
+    bool emergency = live_bytes > heap_tex_emergency_ceiling_bytes(budget_bytes);
+    if (out_emergency) *out_emergency = emergency;
+    if (emergency) return true;
     if (last_evict_frame && now_frame >= last_evict_frame &&
         now_frame - last_evict_frame < (uint64_t)HEAP_TEX_EVICT_COOLDOWN_FRAMES)
         return false;
     return true;
+}
+
+static inline bool heap_tex_budget_should_evict(uint64_t live_bytes, uint64_t budget_bytes,
+                                                uint64_t now_frame, uint64_t last_evict_frame) {
+    return heap_tex_budget_should_evict_ex(live_bytes, budget_bytes, now_frame, last_evict_frame, NULL);
+}
+
+// True before allocating a >= 4 MB texture/RT when live_bytes is already over budget: triggers immediate pre-allocation
+// LRU eviction (bypassing cooldown) so back-to-back large Scope/Map textures/RTs reclaim memory before vmaCreateImage.
+static inline bool heap_tex_prealloc_should_evict(uint64_t live_bytes, uint64_t budget_bytes, uint64_t req_bytes) {
+    return budget_bytes > 0 && req_bytes >= (uint64_t)HEAP_TEX_PREALLOC_EVICT_MIN_BYTES && live_bytes > budget_bytes;
+}
+
+// LARECOMP_FONT_ATLAS_HASH (default 1): exempts CPU-written 2D R8 font atlases from low-RAM periodic hash suppression
+// (hashing every 20 frames when bound) and protects them from GPU texture budget eviction.
+static inline bool heap_font_atlas_hash_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+// Matches CPU-written 2D R8 font glyph atlases (e.g. TotK's 2048x4096 R8 fmt 0x1 glyph sheet):
+// fmt == 0x1 (R8), target == 1 (2D), !gpu_owned, width >= 1024, height >= 1024.
+static inline bool heap_tex_is_font_atlas(uint32_t nvn_fmt, uint8_t target, bool gpu_owned,
+                                          uint32_t width, uint32_t height) {
+    return nvn_fmt == 0x1u && target == 1u && !gpu_owned &&
+           width >= (uint32_t)HEAP_FONT_ATLAS_MIN_DIM && height >= (uint32_t)HEAP_FONT_ATLAS_MIN_DIM;
 }
 
 // Minimum idle frames before an unused texture can be evicted under opt-in general budget eviction
@@ -321,32 +446,36 @@ typedef struct {
     bool presented;
     bool pinned;           // currently bound RT, copy-alias, feedback, band, keep_screen, or writeback
     bool has_pending_cpu;  // pending_rgba, WriteTexels rect, or bc_shadow
+    bool is_font_atlas;    // CPU-written 2D R8 >=1024x1024 font glyph atlas (strictly protected from eviction)
 } HeapTexEvictInfo;
 
 // Lightweight stale menu/map/scope render-target eligibility (LARECOMP_STALE_RT_IDLE_FRAMES):
 //   - ONLY evicts GPU-owned render targets (never touches sampled CPU-uploaded textures -> zero open-world thrashing).
-//   - Strictly requires non-pinned, non-presented, no pending CPU work, last_seq <= done_seq, idle >= idle_frames.
+//   - Strictly requires non-pinned, non-presented, non-font-atlas, no pending CPU work, last_seq <= done_seq, idle >= idle_frames.
 //   - Strictly protects persistent targets (arrays/layers>1, mipmapped/levels>1, 3D/cubemaps/target!=1, unscaled
-//     non-depth RS_NONE targets) and small offscreen 3D renders (fused weapon icons <= 512x512).
+//     non-depth RS_NONE targets), final composition / loading-screen RS_OUT targets (rs_group == 2), and small
+//     offscreen 3D renders (fused weapon icons <= 512x512).
 static inline bool heap_stale_rt_evict_eligible(const HeapTexEvictInfo *t, uint64_t done_seq,
                                                 uint64_t now_frame, uint64_t idle_frames) {
     if (!t || !idle_frames || !t->has_image || !t->alloc_bytes || !t->gpu_owned) return false;
-    if (t->pinned || t->presented || t->has_pending_cpu) return false;
+    if (t->pinned || t->presented || t->has_pending_cpu || t->is_font_atlas) return false;
     if (t->last_seq > done_seq) return false;
     if (now_frame >= t->last_frame && now_frame - t->last_frame < idle_frames) return false;
     if (t->target != 1 || t->levels > 1 || t->layers > 1) return false;
+    if (t->rs_group == 2) return false;  // protect RS_OUT (1920x1080 final composition / UI / save-load backdrop RTs)
     if (t->rs_group == 0 && !t->is_depth) return false;
     if (t->width <= HEAP_TEX_SMALL_ICON_MAX_DIM && t->height <= HEAP_TEX_SMALL_ICON_MAX_DIM) return false;
     return true;
 }
 
-// Strictly safe eligibility check for opt-in general LRU texture/RT budget eviction:
-//   - GPU-owned render targets delegate to heap_stale_rt_evict_eligible (same strict icon/persistent protections).
+// Strictly safe eligibility check for LRU texture/RT budget eviction:
+//   - Never evicts protected CPU-written 2D R8 font atlases (t->is_font_atlas).
+//   - GPU-owned render targets delegate to heap_stale_rt_evict_eligible (same strict icon/RS_OUT/persistent protections).
 //   - Sampled CPU-uploaded textures (!gpu_owned): eligible when uploaded, backed by guest RAM, not zero-discarded,
 //     non-pinned, fence-completed (last_seq <= done_seq), and idle >= idle_frames.
 static inline bool heap_tex_evict_eligible(const HeapTexEvictInfo *t, uint64_t done_seq,
                                            uint64_t now_frame, uint64_t idle_frames) {
-    if (!t || !t->has_image || !t->alloc_bytes) return false;
+    if (!t || !t->has_image || !t->alloc_bytes || t->is_font_atlas) return false;
     if (t->gpu_owned) return heap_stale_rt_evict_eligible(t, done_seq, now_frame, idle_frames);
     if (t->pinned || t->presented || t->has_pending_cpu) return false;
     if (t->last_seq > done_seq) return false;

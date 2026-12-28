@@ -35,12 +35,25 @@ int main(void) {
     while (back < 100 && !frame(&s, f, 2, true)) back++, f++;
     CHECK(back == SNAP_LARGE_CALM, "back after %d frames", back);
     for (int i = 0; i < 50; i++) CHECK(frame(&s, ++f, 2, true) == 2, "shrine after the world %d", i);
-    // a loading screen (no such draw for long) does it too, whatever its length
+    // a quiet gap (pause menu, ability wheel, map, loading screen with 0 large draws) MUST stay in-place so returning
+    // to the open world never flips back to full-screen copies on frame 1 (commit 7bf4dd6)
     for (uint64_t gap = 1; gap < 5000000000ull; gap = gap * 3 + 1) {
         s = (SnapLarge){0}, f = 10;
         frame(&s, f, 40, true), frame(&s, f + 1, 40, true);
         int n = frame(&s, f + 2 + gap, 2, true);
-        CHECK(n == (gap >= SNAP_LARGE_CALM ? 2 : 0), "gap %llu: %d", (unsigned long long)gap, n);
+        CHECK(n == 0, "quiet gap %llu: %d", (unsigned long long)gap, n);
+    }
+    // explicit "In-place reads: On" (settings or LARECOMP_FEEDBACK_INPLACE=1): never flips back to copies after 30+ Scope frames
+    CHECK(snap_large_forced_inplace(1, NULL, NULL, NULL), "settings forced inplace");
+    CHECK(!snap_large_forced_inplace(-1, NULL, NULL, NULL), "auto not forced inplace");
+    s = (SnapLarge){0};
+    for (f = 1; f <= 60; f++) {
+        int copies = 0;
+        for (int i = 0; i < 3; i++) {
+            copies += snap_large_may_copy_forced(&s, f, true, SNAP_LARGE_CALM, true);
+            snap_large_count(&s);
+        }
+        CHECK(copies == 0 && s.busy, "forced inplace Scope frame %llu: %d", (unsigned long long)f, copies);
     }
     // =1: eight a frame, always
     s = (SnapLarge){0};

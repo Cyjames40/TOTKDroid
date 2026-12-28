@@ -207,7 +207,12 @@ void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags as
 void vk_defer_image(VkImage img, VmaAllocation mem);
 void vk_defer_view(VkImageView v);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
-void vk_textures_evict(void);         // stale menu/map RT trimmer + opt-in LRU texture budget eviction
+void vk_textures_evict(void);         // stale menu/map RT trimmer + LRU texture budget eviction (with emergency ceiling bypass)
+void vk_textures_evict_prealloc(uint64_t req_bytes);  // pre-allocation emergency eviction for >= 4 MB textures/RTs when over budget
+void vk_textures_reload_trim(void);   // prompt stale-RT + dead-resource trim on [synclag] off save-reload transitions
+void vk_note_reload_trim(void);       // game/render signal for [synclag] off save-reload resource cleanup
+void vk_set_sync_lag_active(bool active); // live nvnSyncWait lag state so placed-heap UBO direct-bind avoids CPU-ahead races
+bool vk_sync_lag_active(void);
 bool vk_heap_is_placed(void);         // true when guest HEAP_BASE is currently GPU-placed (exec.c)
 bool vk_placed_tight_ram(void);       // true on <10 GB RAM with GPU-placed guest heap (exec.c)
 bool vk_tex_pinned(const NvnTexture *t);  // true if t is bound/aliased/feedback/writeback-active in exec.c

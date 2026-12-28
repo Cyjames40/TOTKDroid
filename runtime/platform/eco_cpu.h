@@ -18,6 +18,11 @@ enum {
     ECO_CPU_SHED_PRIME_TEMP_MC = 37500,  // shed Prime core on render thread (0xF0 -> 0x70) at >= 37.5 C battery
     ECO_CPU_SHED_PRIME_COOL_MC = 36500,  // 1 C cool-down hysteresis before restoring Prime core (<= 36.5 C)
     ECO_CPU_SHED_PRIME_STATUS = 2,       // Android PowerManager THERMAL_STATUS_MODERATE (2) sheds Prime; <= 1 restores
+    ECO_CPU_DRS_WARM_TEMP_MC = 38500,    // allow TotK native 0.90x / 0.80x DRS tiers at >= 38.5 C battery
+    ECO_CPU_DRS_COOL_TEMP_MC = 37500,    // 1 C cool-down hysteresis before locking 1.00x DRS again (<= 37.5 C)
+    ECO_CPU_DRS_WARM_STATUS = 3,         // Android PowerManager THERMAL_STATUS_SEVERE (>= 3) allows 0.90x / 0.80x DRS
+    ECO_CPU_DRS_MIN_SCALE_MILLI = 800,   // 0.80x minimum native DRS floor when warm (75% * 0.80 = 60%, never blurry 50%)
+    ECO_CPU_DRS_STEP_COOLDOWN_FRAMES = 90, // ~3 s hold between native DRS tier steps to prevent 1-frame tier-change churn
 };
 
 static inline bool eco_cpu_env_on(const char *env_val) {
@@ -218,4 +223,77 @@ static inline int eco_cpu_compile_slots(int slots, int batt_temp_mc, int therm_s
     if (hot && slots > 1) slots = 1;
     if (slots < 1) slots = 1;
     return slots;
+}
+
+// LARECOMP_THERMAL_DRS (default 1 on < 10 GB Android, 0 on >= 10 GB unless opted in):
+//   - While cool (batt < 38.5 C and thermal <= 2): holds 1.00x of the user's 75% resolution (960x538) for full sharpness.
+//   - When warm (batt >= 38.5 C or thermal >= 3): unlocks TotK's built-in 0.90x / 0.80x DRS tiers (yielding ~68%-60%
+//     effective resolution, cutting GPU fragment heat by ~20-35% before Samsung clamps Adreno 730 to 220 MHz), restoring
+//     the 1.00x hold once cooled to <= 37.5 C and thermal <= 2.
+static inline bool eco_cpu_thermal_drs_env_on(const char *env_val, bool under_10gb_android) {
+    if (env_val && *env_val) return atoi(env_val) != 0;
+    return under_10gb_android;
+}
+
+static inline bool eco_cpu_thermal_drs_step(bool drs_enabled, int batt_temp_mc, int therm_status, bool *warm_active) {
+    if (!drs_enabled) {
+        if (warm_active) *warm_active = false;
+        return false;
+    }
+    bool warm = warm_active ? *warm_active : false;
+    bool hit_temp = batt_temp_mc >= ECO_CPU_DRS_WARM_TEMP_MC;
+    bool hit_pm = therm_status >= ECO_CPU_DRS_WARM_STATUS;
+    if (!warm) {
+        if (hit_temp || hit_pm) warm = true;
+    } else {
+        bool cool_temp = batt_temp_mc < 0 || batt_temp_mc <= ECO_CPU_DRS_COOL_TEMP_MC;
+        bool cool_pm = therm_status < 0 || therm_status < ECO_CPU_DRS_WARM_STATUS;
+        if (cool_temp && cool_pm) warm = false;
+    }
+    if (warm_active) *warm_active = warm;
+    return warm;
+}
+
+static inline float eco_cpu_thermal_drs_min_scale(bool warm_active) {
+    return warm_active ? ((float)ECO_CPU_DRS_MIN_SCALE_MILLI / 1000.0f) : 1.0f;
+}
+
+// Clamps TotK's requested dynamic resolution scale float (rt_dynres_scale):
+//   - full_dynres (LARECOMP_DYNRES=1): passes game_scale through untouched.
+//   - Cool (!warm_active): locks to 1.00f for maximum sharpness.
+//   - Warm (warm_active): allows 1.00x, 0.90x, and 0.80x native tiers, clamping anything below 0.80f to 0.80f.
+static inline float eco_cpu_thermal_drs_clamp_scale(float game_scale, bool full_dynres, bool warm_active) {
+    if (full_dynres) return game_scale;
+    if (!warm_active) return 1.0f;
+    float floor_s = eco_cpu_thermal_drs_min_scale(true);
+    if (game_scale < floor_s) return floor_s;
+    if (game_scale > 1.0f) return 1.0f;
+    return game_scale;
+}
+
+// Decides whether TotK's dynamic resolution controller may store a new tier id (rt_dynres_tier):
+//   - full_dynres (LARECOMP_DYNRES=1): allows every tier transition.
+//   - Suppresses equal-scale tier-id churn (e.g. -1 <-> 0, both 1.00x) because changing the stored tier triggers a
+//     1-frame scenery skip in TotK's caller.
+//   - Cool (!warm_active): only allows stepping UP toward 1.00x (want_scale > cur_scale).
+//   - Warm (warm_active): allows stepping within [0.80x, 1.00x] subject to a 90-frame (~3 s) cooldown between downward
+//     steps so the controller settles cleanly on 0.90x or 0.80x without chattering.
+static inline bool eco_cpu_thermal_drs_allow_tier(float cur_scale, float want_scale, bool full_dynres,
+                                                  bool warm_active, uint64_t now_frame, uint64_t *last_step_frame) {
+    if (full_dynres) return true;
+    if (want_scale >= cur_scale - 0.0005f && want_scale <= cur_scale + 0.0005f) return false;
+    if (!warm_active) {
+        if (want_scale > cur_scale + 0.0005f) {
+            if (last_step_frame) *last_step_frame = now_frame;
+            return true;
+        }
+        return false;
+    }
+    float floor_s = eco_cpu_thermal_drs_min_scale(true);
+    if (want_scale < floor_s - 0.005f) return false;
+    if (want_scale < cur_scale && last_step_frame && *last_step_frame &&
+        now_frame >= *last_step_frame && now_frame - *last_step_frame < (uint64_t)ECO_CPU_DRS_STEP_COOLDOWN_FRAMES)
+        return false;
+    if (last_step_frame) *last_step_frame = now_frame;
+    return true;
 }

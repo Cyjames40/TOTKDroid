@@ -8,11 +8,20 @@
 #include "../settings.h"
 #include "../framepace.h"
 #include "../platform.h"
+#ifdef __ANDROID__
+#include "../platform/eco_cpu.h"
+#endif
 #include "nvn.h"
 #include "vulkan/watchdog.h"
 #include "vulkan/writeback_policy.h"
 
 void renderer_sync(void);
+static void texture_retire_drain(void);
+#ifdef __ANDROID__
+static void texreg_retire_out(void);
+void vk_note_reload_trim(void);
+void vk_set_sync_lag_active(bool active);
+#endif
 
 static uint64_t next_debug_id = 1;
 
@@ -354,6 +363,11 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
                 LOG("[synclag] off until the world has been back for %d frames (away %d s: title %d, scene %llu frames "
                     "ago)\n", (int)LAG_SETTLE, away_s, framepace_on_title(), (unsigned long long)(seen ? now - seen : 0));
                 world_since = 0;
+#ifdef __ANDROID__
+                texreg_retire_out();
+                vk_note_reload_trim();
+#endif
+                texture_retire_drain();
             }
         } else {
             away_since_ns = 0;
@@ -367,6 +381,9 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     }
     extern int vk_ab(const char *what);
     int ab = vk_ab("synclag");
+#ifdef __ANDROID__
+    vk_set_sync_lag_active(vk_async_on() && (ab >= 0 ? ab == 1 : lag > 0));
+#endif
     bool lag_now = vk_async_on() && !flush && !whole && (ab >= 0 ? ab == 1 : lag > 0);
     static uint64_t prev_newest_seq;  // (kept with the lag off too: turned on, it waits one frame back, not more)
     bool newest = vk_async_on() && sync_of(A(0))->lseq == g_newest_fence_lseq;
@@ -1992,28 +2009,93 @@ float rt_render_size(int axis, int32_t game, int32_t output_w) {
     float k = output_w > 1920 ? output_w / 1920.0f : 1.0f;
     return w ? (axis ? h : w) / k : (float)game;
 }
-// The dynamic resolution controller's scale (a float's bits, its tier): held at 100 % - each step of its tiers gave a
-// frame without the world (tools/patches.py). LARECOMP_DYNRES=1: the game's own.
-uint32_t rt_dynres_scale(uint32_t game) {
+// The dynamic resolution controller's scale (a float's bits, its tier): held at 100 % while cool for maximum sharpness,
+// or thermally relaxed to TotK's native 0.90x / 0.80x tiers under LARECOMP_THERMAL_DRS=1 (default 1 on < 10 GB Android)
+// when battery >= 38.5 C or PowerManager thermal >= 3. LARECOMP_DYNRES=1: unrestricted game DRS at all temperatures.
+static bool g_drs_warm;
+static uint64_t g_drs_last_step_frame;
+static bool g_drs_logged_warm, g_drs_logged_cool;
+RT_ON_RESET(dynres_thermal_reset) {
+    g_drs_warm = false;
+    g_drs_last_step_frame = 0;
+    g_drs_logged_warm = false;
+    g_drs_logged_cool = false;
+}
+
+static bool dynres_thermal_warm(bool *out_full_dyn) {
     static int dyn = -1;
     if (dyn < 0) dyn = getenv("LARECOMP_DYNRES") && atoi(getenv("LARECOMP_DYNRES"));
+    if (out_full_dyn) *out_full_dyn = dyn != 0;
+    if (dyn) return true;
+#ifdef __ANDROID__
+    static int drs_on = -1;
+    if (drs_on < 0) {
+        extern bool vk_low_ram_auto(long *total_mb);
+        long total_mb = 0;
+        vk_low_ram_auto(&total_mb);
+        bool under_10gb = total_mb > 0 && total_mb < 10 * 1024;
+        drs_on = eco_cpu_thermal_drs_env_on(getenv("LARECOMP_THERMAL_DRS"), under_10gb) ? 1 : 0;
+        LOG("[totk] thermal DRS: %s (LARECOMP_THERMAL_DRS, RAM %ld MB; cool 1.00x <38.5C, warm 0.80x..1.00x >=38.5C / thermal >=3)\n",
+            drs_on ? "enabled" : "disabled", total_mb);
+    }
+    if (!drs_on) return false;
+    static uint64_t poll_frame = ~0ull;
+    extern uint64_t renderer_present_count(void);
+    uint64_t pf = renderer_present_count();
+    if (pf != poll_frame) {
+        poll_frame = pf;
+        bool prev = g_drs_warm;
+        int batt_mc = plat_batt_temp_mc();
+        int tstat = plat_thermal_status();
+        bool warm = eco_cpu_thermal_drs_step(true, batt_mc, tstat, &g_drs_warm);
+        if (warm != prev) {
+            if (warm && !g_drs_logged_warm) {
+                g_drs_logged_warm = true;
+                LOG("[totk] thermal DRS ceiling: 1.00x -> 0.80x..1.00x native tiers allowed (batt %.1fC, thermal %d)\n",
+                    batt_mc >= 0 ? batt_mc / 1000.0 : -1.0, tstat);
+            } else if (!warm && !g_drs_logged_cool) {
+                g_drs_logged_cool = true;
+                LOG("[totk] thermal DRS ceiling: 0.80x..1.00x -> 1.00x sharpness hold restored (batt %.1fC, thermal %d)\n",
+                    batt_mc >= 0 ? batt_mc / 1000.0 : -1.0, tstat);
+            }
+        }
+    }
+    return g_drs_warm;
+#else
+    return false;
+#endif
+}
+
+uint32_t rt_dynres_scale(uint32_t game) {
+    bool full_dyn = false;
+    bool warm = dynres_thermal_warm(&full_dyn);
+    float game_f = 1.0f;
+    memcpy(&game_f, &game, 4);
+#ifdef __ANDROID__
+    float out_f = eco_cpu_thermal_drs_clamp_scale(game_f, full_dyn, warm);
+#else
+    float out_f = full_dyn ? game_f : 1.0f;
+    (void)warm;
+#endif
+    uint32_t out_bits = 0x3f800000u;
+    memcpy(&out_bits, &out_f, 4);
     static uint32_t last = 0x3f800000u;
     static int changes;
     if (game != last) {  // (the tier the game wanted: the first 40 changes)
         extern uint64_t renderer_present_count(void);
-        float was, now;
-        memcpy(&was, &last, 4), memcpy(&now, &game, 4);
+        float was;
+        memcpy(&was, &last, 4);
         if (changes++ < 40)
-            LOG("[totk] frame %llu: the game's dynamic resolution %.2f -> %.2f (%s)\n",
-                (unsigned long long)renderer_present_count(), was, now, dyn ? "taken" : "held at 1.00");
+            LOG("[totk] frame %llu: the game's dynamic resolution %.2f -> %.2f (%s %.2f)\n",
+                (unsigned long long)renderer_present_count(), was, game_f,
+                full_dyn ? "taken" : warm ? "thermal DRS" : "held at", out_f);
         last = game;
     }
-    return dyn ? game : 0x3f800000u;
+    return out_bits;
 }
-// The controller's tier as it stores it (tools/patches.py): a step is taken only toward a higher scale, so the tier
-// stays where it starts (-1, 100 %) or climbs there and stays. Its tiers are a list from [ctl + 0x158] to ctl + 0x150:
-// each node's tier id at node - 8, its scale at node - 0x14 (main+0x584748's walk); -1, or an id not in the list,
-// scales 100 %.
+// The controller's tier as it stores it (tools/patches.py): while cool, a step is taken only toward a higher scale, so
+// the tier stays at 100 %; when thermally warm under LARECOMP_THERMAL_DRS=1, steps within [0.80x, 1.00x] are allowed
+// with a 90-frame cooldown so TotK's 0.90x / 0.80x tiers shed fragment heat without chattering.
 static float dynres_tier_scale(uint64_t ctl, uint32_t tier) {
     if (tier == 0xffffffffu) return 1.0f;
     uint64_t end = ctl + 0x150, node = *(const uint64_t *)(uintptr_t)(ctl + 0x158);
@@ -2028,17 +2110,23 @@ static float dynres_tier_scale(uint64_t ctl, uint32_t tier) {
     return 1.0f;
 }
 uint32_t rt_dynres_tier(uint64_t ctl, uint32_t cur, uint32_t want) {
-    static int dyn = -1;
-    if (dyn < 0) dyn = getenv("LARECOMP_DYNRES") && atoi(getenv("LARECOMP_DYNRES"));
-    if (dyn || want == cur) return want;
+    bool full_dyn = false;
+    bool warm = dynres_thermal_warm(&full_dyn);
+    if (full_dyn || want == cur) return want;
     float now = dynres_tier_scale(ctl, cur), next = dynres_tier_scale(ctl, want);
-    // (only to a higher scale: between -1, no tier, and tier 0, both 100 %, it went back and forth every few seconds -
-    // each a change for the caller)
+    extern uint64_t renderer_present_count(void);
+    uint64_t pf = renderer_present_count();
+#ifdef __ANDROID__
+    bool take = eco_cpu_thermal_drs_allow_tier(now, next, full_dyn, warm, pf, &g_drs_last_step_frame);
+#else
+    (void)warm; (void)pf;
+    bool take = next > now;
+#endif
     static int n;
-    if (n++ < 20)
-        LOG("[totk] dynamic resolution tier %d (%.2f) -> %d (%.2f): %s\n", (int)cur, now, (int)want, next,
-            next > now ? "taken" : "kept");
-    return next > now ? want : cur;
+    if (n++ < 24)
+        LOG("[totk] dynamic resolution tier %d (%.2f) -> %d (%.2f): %s%s\n", (int)cur, now, (int)want, next,
+            take ? "taken" : "kept", warm ? " (thermal DRS warm)" : "");
+    return take ? want : cur;
 }
 
 #ifdef __ANDROID__
