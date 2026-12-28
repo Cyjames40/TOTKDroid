@@ -13524,8 +13524,7 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
                                 .format = f, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
-        uint64_t est = (uint64_t)src->width * src->height * 4ull * nl * (src->samples ? src->samples : 1u);
-        if (nm > 1) est += est / 3u;
+        uint64_t est = (uint64_t)w * h * 4ull;
         bool ded = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est);
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                       .flags = ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
@@ -13554,8 +13553,7 @@ static VkImageView smaa_lut(int i) {
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f,
                                 .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
-        uint64_t est = (uint64_t)src->width * src->height * 4ull * nl * (src->samples ? src->samples : 1u);
-        if (nm > 1) est += est / 3u;
+        uint64_t est = (uint64_t)w * h * bpp;
         bool ded = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est);
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                       .flags = ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
