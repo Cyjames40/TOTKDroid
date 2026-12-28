@@ -14,6 +14,7 @@ typedef struct { VkBuffer buf; VkDeviceMemory mem; atomic_bool ready; bool tried
 static AliasChunk chunks[ALIAS_CHUNKS];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t committed;
+static atomic_uint committed_chunks;
 static atomic_bool exhausted;  // (an allocation ran out of memory: place_chunk; read before the lock)
 static _Atomic uint64_t last_read_seq;
 uint64_t vk_vamm_last_read_seq(void) { return atomic_load(&last_read_seq); }
@@ -106,6 +107,7 @@ static bool place_chunk(unsigned i) {
     memset(ptr, 0, ALIAS_CHUNK);
     c->buf = buf; c->mem = mem;
     atomic_store_explicit(&c->ready, true, memory_order_release);
+    atomic_fetch_add_explicit(&committed_chunks, 1u, memory_order_release);
     committed += ALIAS_CHUNK;
     LOG("[vk-alias] placed %llx..%llx, total %llu MB\n", (unsigned long long)base,
         (unsigned long long)(base + ALIAS_CHUNK), (unsigned long long)(committed >> 20));
@@ -157,6 +159,20 @@ bool vk_vamm_buffer(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *o
     return true;
 }
 
+bool vk_vamm_range_placed(uint64_t addr, uint64_t size) {
+    if (!size || addr > UINT64_MAX - size) return false;
+    uint64_t end = addr + size;
+    if (end <= ALIAS_BASE || addr >= ALIAS_BASE + ALIAS_SIZE) return false;
+    if (atomic_load_explicit(&committed_chunks, memory_order_acquire) == 0u) return false;
+    uint64_t lo = addr < ALIAS_BASE ? ALIAS_BASE : addr;
+    uint64_t hi = end > ALIAS_BASE + ALIAS_SIZE ? ALIAS_BASE + ALIAS_SIZE : end;
+    unsigned first = (unsigned)((lo - ALIAS_BASE) / ALIAS_CHUNK);
+    unsigned last = (unsigned)((hi - 1 - ALIAS_BASE) / ALIAS_CHUNK);
+    for (unsigned i = first; i <= last && i < ALIAS_CHUNKS; i++)
+        if (atomic_load_explicit(&chunks[i].ready, memory_order_acquire)) return true;
+    return false;
+}
+
 // madvise(DONTNEED) must not discard a driver's placed mapping. Keep its backing,
 // wait for GPU readers, and zero just the released bytes. Anonymous pieces keep
 // the platform's normal discard behavior.
@@ -200,6 +216,7 @@ void vk_vamm_reset(void) { // all guest threads stopped and GPU idle
     }
     memset(chunks, 0, sizeof chunks);
     committed = 0;
+    atomic_store_explicit(&committed_chunks, 0u, memory_order_release);
     exhausted = false;
     atomic_store(&last_read_seq, 0);
 }

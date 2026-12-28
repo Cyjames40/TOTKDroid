@@ -33,6 +33,7 @@ bool vk_driver_custom(void);           // (the user's driver, not the system's, 
 void vk_wait_ready(void);   // device.c: until the device exists (the window's thread makes it)
 void vk_vamm_before_map(uint64_t addr, uint64_t size);
 bool vk_vamm_buffer(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off);
+bool vk_vamm_range_placed(uint64_t addr, uint64_t size);
 uint64_t vk_vamm_budget_bytes(void);
 void vk_vamm_reset(void);
 #endif
@@ -206,7 +207,8 @@ void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags as
 void vk_defer_image(VkImage img, VmaAllocation mem);
 void vk_defer_view(VkImageView v);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
-void vk_textures_evict(void);         // proactive LRU eviction of idle textures/menu RTs above budget (<10 GB placed heap)
+void vk_textures_evict(void);         // stale menu/map RT trimmer + opt-in LRU texture budget eviction
+bool vk_heap_is_placed(void);         // true when guest HEAP_BASE is currently GPU-placed (exec.c)
 bool vk_placed_tight_ram(void);       // true on <10 GB RAM with GPU-placed guest heap (exec.c)
 bool vk_tex_pinned(const NvnTexture *t);  // true if t is bound/aliased/feedback/writeback-active in exec.c
 uint64_t vk_frame_counter(void);

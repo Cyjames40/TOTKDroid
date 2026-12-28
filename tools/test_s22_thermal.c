@@ -204,27 +204,64 @@ int main(void) {
     assert(eco_cpu_env_on("0") == false);
 
     // Snapdragon 8 Gen 1: 4x 1785.6 MHz + 3x 2496 MHz + 1x 2995.2 MHz
-    // -> render (Big+Prime) = 0xF0 (2496..2995 MHz, 4 cores), non-prime bg = 0x7F (7 cores).
+    // -> render (Big+Prime) = 0xF0 (2496..2995 MHz, 4 cores), Big-only = 0x70 (2496 MHz, 3 cores), non-prime bg = 0x7F (7 cores).
     const long s22_freqs[8] = {1785600, 1785600, 1785600, 1785600, 2496000, 2496000, 2496000, 2995200};
-    uint64_t mask = 0;
-    long min_mhz = 0, max_mhz = 0;
-    int cnt = 0;
+    uint64_t mask = 0, big_mask = 0;
+    long min_mhz = 0, max_mhz = 0, bmin_mhz = 0, bmax_mhz = 0;
+    int cnt = 0, bcnt = 0;
     assert(eco_cpu_render_mask(s22_freqs, 8, &mask, &min_mhz, &max_mhz, &cnt) == true);
     assert(mask == 0xF0ull && min_mhz == 2496 && max_mhz == 2995 && cnt == 4);
+    assert(eco_cpu_big_only_mask(s22_freqs, 8, &big_mask, &bmin_mhz, &bmax_mhz, &bcnt) == true);
+    assert(big_mask == 0x70ull && bmin_mhz == 2496 && bmax_mhz == 2496 && bcnt == 3);
     assert(eco_cpu_bg_mask(s22_freqs, 8, &mask, &cnt) == true);
     assert(mask == 0x7Full && cnt == 7);
 
+    // Adaptive 0xF0 -> 0x70 thermal render-thread shedding (LARECOMP_ECO_SHED_PRIME):
+    assert(eco_cpu_shed_prime_env_on(NULL) == true);
+    assert(eco_cpu_shed_prime_env_on("") == true);
+    assert(eco_cpu_shed_prime_env_on("1") == true);
+    assert(eco_cpu_shed_prime_env_on("0") == false);
+    {
+        bool shed = false;
+        // Cool (< 37.5 C and thermal <= 1): holds Big+Prime (0xF0).
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 36000, 0, &shed) == 0xF0ull && !shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 37400, 1, &shed) == 0xF0ull && !shed);
+        // Battery hits 37.5 C -> sheds Prime to 3 Big cores only (0x70).
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 37500, 1, &shed) == 0x70ull && shed);
+        // 1 C cool-down hysteresis holds 0x70 at 37.0 C and 36.6 C.
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 37000, 1, &shed) == 0x70ull && shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 36600, 1, &shed) == 0x70ull && shed);
+        // Cooled to <= 36.5 C with thermal <= 1 -> restores Big+Prime (0xF0).
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 36500, 1, &shed) == 0xF0ull && !shed);
+        // PowerManager thermal >= 2 (MODERATE) sheds Prime even when battery is cool.
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 35500, 2, &shed) == 0x70ull && shed);
+        // Stays on 0x70 while thermal == 2 even at 36.5 C.
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 36500, 2, &shed) == 0x70ull && shed);
+        // Thermal drops to <= 1 while batt <= 36.5 C -> restores 0xF0.
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 36500, 1, &shed) == 0xF0ull && !shed);
+        // Unavailable battery (-1) + thermal 2 sheds, thermal 1 restores; unavailable thermal (-1) + 37.5 C sheds.
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, -1, 2, &shed) == 0x70ull && shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, -1, 1, &shed) == 0xF0ull && !shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 37500, -1, &shed) == 0x70ull && shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 36500, -1, &shed) == 0xF0ull && !shed);
+        // LARECOMP_ECO_SHED_PRIME=0 disables shedding and keeps 0xF0 even when hot.
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, false, 40000, 3, &shed) == 0xF0ull && !shed);
+    }
+
     // 4-cluster SoC (e.g. Snapdragon 8 Gen 3: 2x little + 2x mid-low + 3x mid-high + 1x prime):
-    // -> render selects all non-little clusters = 0xFC (6 cores), non-prime bg = 0x7F (7 cores).
+    // -> render selects all non-little clusters = 0xFC (6 cores), Big-only = 0x7C (5 cores), non-prime bg = 0x7F (7 cores).
     const long four_cluster[8] = {2265600, 2265600, 2956800, 2956800, 3148800, 3148800, 3148800, 3302400};
     assert(eco_cpu_render_mask(four_cluster, 8, &mask, &min_mhz, &max_mhz, &cnt) == true);
     assert(mask == 0xFCull && min_mhz == 2956 && max_mhz == 3302 && cnt == 6);
+    assert(eco_cpu_big_only_mask(four_cluster, 8, &big_mask, &bmin_mhz, &bmax_mhz, &bcnt) == true);
+    assert(big_mask == 0x7Cull && bmin_mhz == 2956 && bmax_mhz == 3148 && bcnt == 5);
     assert(eco_cpu_bg_mask(four_cluster, 8, &mask, &cnt) == true);
     assert(mask == 0x7Full && cnt == 7);
 
     // 2-cluster SoC (e.g. 6x little + 2x big): returns false (not a 3+ cluster SoC).
     const long two_cluster[8] = {1800000, 1800000, 1800000, 1800000, 1800000, 1800000, 2200000, 2200000};
     assert(eco_cpu_render_mask(two_cluster, 8, &mask, &min_mhz, &max_mhz, &cnt) == false);
+    assert(eco_cpu_big_only_mask(two_cluster, 8, &big_mask, &bmin_mhz, &bmax_mhz, &bcnt) == false);
     assert(eco_cpu_bg_mask(two_cluster, 8, &mask, &cnt) == false);
 
     // Compiler concurrency throttling: capped at 2, stays at 2 during thermal == 2 (MODERATE) while batt < 41.5 C
@@ -395,16 +432,81 @@ int main(void) {
         assert(n == 1 && sim[0].size == 16 * MB);
     }
 
-    // --- 4c. Placed-heap 8 GB texture/RT residency budget, dedicated slabs, and safe LRU eviction ---
-    // Budget: default 288 MB on <10 GB placed-heap; 0 (disabled) on 12 GB+ or non-placed; LARECOMP_TEX_BUDGET_MB overrides.
-    assert(heap_tex_budget_bytes(true, NULL) == (288ull << 20));
-    assert(heap_tex_budget_bytes(true, "") == (288ull << 20));
+    // --- 4c. Placed-heap 8 GB alias guest texture pageout (LARECOMP_ALIAS_TEX_PAGEOUT) ---
+    assert(heap_alias_tex_pageout_env_on(NULL) == true);
+    assert(heap_alias_tex_pageout_env_on("") == true);
+    assert(heap_alias_tex_pageout_env_on("1") == true);
+    assert(heap_alias_tex_pageout_env_on("0") == false);
+    {
+        const uint64_t ALIAS_LO = 0x200000000ull, ALIAS_SZ = 0x100000000ull;
+        const uint64_t HEAP_LO  = 0x340000000ull, HEAP_SZ  = 0x0D0000000ull;
+        // Placed-heap mode: ALIAS_BASE textures get MADV_PAGEOUT (KEEP), NEVER MADV_DONTNEED (ZERO).
+        assert(heap_tex_pageout_kind(ALIAS_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     true, false, true, 1, false) == HEAP_TEX_PAGEOUT_KEEP);
+        assert(heap_tex_pageout_kind(ALIAS_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     true, false, true, 0, false) == HEAP_TEX_PAGEOUT_KEEP);  // even with vk_low_ram off
+        assert(heap_tex_pageout_kind(ALIAS_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     true, false, true, 2, false) == HEAP_TEX_PAGEOUT_KEEP);  // NEVER DONTNEED for alias!
+        // LARECOMP_ALIAS_TEX_PAGEOUT=0 or LARECOMP_TEX_DISCARD=0 disables alias pageout.
+        assert(heap_tex_pageout_kind(ALIAS_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     true, false, false, 1, false) == HEAP_TEX_PAGEOUT_NONE);
+        assert(heap_tex_pageout_kind(ALIAS_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     true, false, true, 0, true) == HEAP_TEX_PAGEOUT_NONE);
+        // GPU-placed vk_vamm alias chunk (12 GB+ phones) MUST be skipped.
+        assert(heap_tex_pageout_kind(ALIAS_LO + (1536ull << 20), 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     true, true, true, 1, false) == HEAP_TEX_PAGEOUT_NONE);
+        // GPU-placed HEAP_BASE (0x340000000+) MUST ALWAYS be skipped in placed-heap mode.
+        assert(heap_tex_pageout_kind(HEAP_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     true, false, true, 1, false) == HEAP_TEX_PAGEOUT_NONE);
+        assert(heap_tex_pageout_kind(HEAP_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     true, false, true, 2, false) == HEAP_TEX_PAGEOUT_NONE);
+        // Copy mode (heap_placed == false): preserves legacy HEAP_BASE discard modes 0/1/2, and alias stays KEEP.
+        assert(heap_tex_pageout_kind(HEAP_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     false, false, true, 1, false) == HEAP_TEX_PAGEOUT_KEEP);
+        assert(heap_tex_pageout_kind(HEAP_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     false, false, true, 2, false) == HEAP_TEX_PAGEOUT_ZERO);
+        assert(heap_tex_pageout_kind(HEAP_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     false, false, true, 0, false) == HEAP_TEX_PAGEOUT_NONE);
+        assert(heap_tex_pageout_kind(ALIAS_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     false, false, true, 2, false) == HEAP_TEX_PAGEOUT_KEEP);
+        assert(heap_tex_pageout_kind(ALIAS_LO + 0x100000, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     false, false, true, 0, false) == HEAP_TEX_PAGEOUT_NONE);
+        // Boundary/out-of-range/overflow addresses MUST be skipped.
+        assert(heap_tex_pageout_kind(ALIAS_LO + ALIAS_SZ - 4096, 8192, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     true, false, true, 1, false) == HEAP_TEX_PAGEOUT_NONE);
+        assert(heap_tex_pageout_kind(0x100000000ull, 4 * MB, ALIAS_LO, ALIAS_SZ, HEAP_LO, HEAP_SZ,
+                                     true, false, true, 1, false) == HEAP_TEX_PAGEOUT_NONE);
+    }
+
+    // --- 4d. Quiet stale menu/RT-only eviction + opt-in general budget hysteresis/cooldown ---
+    // General budget: default 0 (OFF) on <10 GB placed-heap (prevents open-world thrashing); LARECOMP_TEX_BUDGET_MB opts in.
+    assert(heap_tex_budget_bytes(true, NULL) == 0);
+    assert(heap_tex_budget_bytes(true, "") == 0);
     assert(heap_tex_budget_bytes(false, NULL) == 0);
     assert(heap_tex_budget_bytes(true, "0") == 0);
     assert(heap_tex_budget_bytes(true, "-1") == 0);
     assert(heap_tex_budget_bytes(true, "32") == (64ull << 20));      // clamped >= 64 MB
     assert(heap_tex_budget_bytes(false, "320") == (320ull << 20));   // explicit opt-in on any device
     assert(heap_tex_budget_bytes(true, "9999") == (2048ull << 20));  // clamped <= 2048 MB
+
+    // Opt-in budget 85% low-water hysteresis & 90-frame cooldown.
+    assert(heap_tex_evict_low_water_bytes(400 * MB) == 340 * MB);
+    assert(heap_tex_budget_should_evict(350 * MB, 0, 500, 0) == false);          // disabled
+    assert(heap_tex_budget_should_evict(400 * MB, 400 * MB, 500, 0) == false);   // not above budget
+    assert(heap_tex_budget_should_evict(401 * MB, 400 * MB, 500, 0) == true);    // first trigger
+    assert(heap_tex_budget_should_evict(401 * MB, 400 * MB, 589, 500) == false); // within 90-frame cooldown
+    assert(heap_tex_budget_should_evict(401 * MB, 400 * MB, 590, 500) == true);  // cooldown elapsed (>= 90)
+    assert(heap_tex_budget_should_evict(401 * MB, 400 * MB, 10, 500) == true);   // reboot frame wrap
+
+    // Stale menu/map/scope RT trimmer (LARECOMP_STALE_RT_IDLE_FRAMES): default 60 on <10 GB placed-heap, 0 elsewhere.
+    assert(heap_stale_rt_idle_frames(true, NULL) == 60);
+    assert(heap_stale_rt_idle_frames(true, "") == 60);
+    assert(heap_stale_rt_idle_frames(false, NULL) == 0);
+    assert(heap_stale_rt_idle_frames(true, "0") == 0);
+    assert(heap_stale_rt_idle_frames(true, "-5") == 0);
+    assert(heap_stale_rt_idle_frames(true, "10") == 30);
+    assert(heap_stale_rt_idle_frames(false, "90") == 90);
+    assert(heap_stale_rt_idle_frames(true, "9999") == 3600);
 
     // Eviction idle window (LARECOMP_TEX_EVICT_IDLE_FRAMES): default 150 frames (~5 s), clamped 30..3600.
     assert(heap_tex_evict_idle_frames(NULL) == 150);
@@ -422,15 +524,18 @@ int main(void) {
     assert(heap_vc_dedicated_alloc(false, true, 1 * MB) == false);
     assert(heap_vc_dedicated_alloc(false, false, 16 * MB) == false);
 
-    // Safe LRU eviction eligibility (heap_tex_evict_eligible):
+    // Stale menu/map/scope RT-only trimmer & opt-in LRU eviction eligibility:
     {
-        // 1. Sampled Purah Pad map tile (4 MB, CPU-uploaded, idle 150 frames, GPU done) -> ELIGIBLE.
+        // 1. Sampled open-world / map texture (4 MB, CPU-uploaded):
+        //    - NEVER evicted by stale RT trimmer (zero open-world thrashing!).
+        //    - Eligible ONLY under opt-in general budget eviction (heap_tex_evict_eligible) once idle >= 150.
         HeapTexEvictInfo map_tile = {
             .alloc_bytes = 4 * MB, .last_seq = 50, .last_frame = 100,
             .width = 2048, .height = 2048, .levels = 11, .layers = 1, .target = 1, .rs_group = 0,
             .has_image = true, .gpu_owned = false, .uploaded = true, .discarded = false,
             .has_guest_addr = true, .is_depth = false, .presented = false, .pinned = false, .has_pending_cpu = false,
         };
+        assert(heap_stale_rt_evict_eligible(&map_tile, 50, 5000, 60) == false);
         assert(heap_tex_evict_eligible(&map_tile, 50, 250, 150) == true);
         // Still in-flight (last_seq 51 > done 50) -> BLOCKED.
         map_tile.last_seq = 51;
@@ -438,7 +543,7 @@ int main(void) {
         map_tile.last_seq = 50;
         // Too recent (idle 149 < 150) -> BLOCKED.
         assert(heap_tex_evict_eligible(&map_tile, 50, 249, 150) == false);
-        // Guest bytes discarded (MADV_DONTNEED) -> BLOCKED (cannot safely re-upload).
+        // Guest bytes zero-discarded (MADV_DONTNEED) -> BLOCKED (cannot safely re-upload).
         map_tile.discarded = true;
         assert(heap_tex_evict_eligible(&map_tile, 50, 250, 150) == false);
         map_tile.discarded = false;
@@ -450,26 +555,34 @@ int main(void) {
         assert(heap_tex_evict_eligible(&map_tile, 50, 250, 150) == false);
         map_tile.has_pending_cpu = false;
 
-        // 2. Stale pause-menu / map 16:9 scaled render target (1280x720 RS_SCENE, 8 MB, idle 150 frames) -> ELIGIBLE.
+        // 2. Stale Inventory/Map/Scope 16:9 scaled render target (1280x720 RS_SCENE, 8 MB):
+        //    - Trimmed once idle >= 60 frames and last_seq <= done_seq; blocked at 59 frames or in-flight.
         HeapTexEvictInfo menu_rt = {
             .alloc_bytes = 8 * MB, .last_seq = 40, .last_frame = 100,
             .width = 1280, .height = 720, .levels = 1, .layers = 1, .target = 1, .rs_group = 1,
             .has_image = true, .gpu_owned = true, .uploaded = false, .discarded = false,
             .has_guest_addr = true, .is_depth = false, .presented = false, .pinned = false, .has_pending_cpu = false,
         };
+        assert(heap_stale_rt_evict_eligible(&menu_rt, 50, 159, 60) == false);  // idle 59 < 60
+        assert(heap_stale_rt_evict_eligible(&menu_rt, 39, 160, 60) == false);  // last_seq 40 > done 39
+        assert(heap_stale_rt_evict_eligible(&menu_rt, 40, 160, 60) == true);   // idle 60, done -> TRIMMED!
+        assert(heap_stale_rt_evict_eligible(&menu_rt, 50, 160, 0) == false);   // trimmer disabled (0)
         assert(heap_tex_evict_eligible(&menu_rt, 50, 250, 150) == true);
         // Currently bound/pinned RT -> BLOCKED.
         menu_rt.pinned = true;
+        assert(heap_stale_rt_evict_eligible(&menu_rt, 50, 250, 60) == false);
         assert(heap_tex_evict_eligible(&menu_rt, 50, 250, 150) == false);
         menu_rt.pinned = false;
         // Presented swapchain target -> BLOCKED.
         menu_rt.presented = true;
+        assert(heap_stale_rt_evict_eligible(&menu_rt, 50, 250, 60) == false);
         assert(heap_tex_evict_eligible(&menu_rt, 50, 250, 150) == false);
         menu_rt.presented = false;
 
-        // 3. Stale large depth target (1600x900 D32S8, RS_NONE, idle 150 frames) -> ELIGIBLE.
+        // 3. Stale large depth target (1600x900 D32S8, RS_NONE, idle 60 frames) -> ELIGIBLE.
         HeapTexEvictInfo depth_rt = menu_rt;
         depth_rt.rs_group = 0; depth_rt.is_depth = true; depth_rt.width = 1600; depth_rt.height = 900;
+        assert(heap_stale_rt_evict_eligible(&depth_rt, 50, 160, 60) == true);
         assert(heap_tex_evict_eligible(&depth_rt, 50, 250, 150) == true);
 
         // 4. Fused weapon / shield offscreen 3D icon (256x256 or 512x512, gpu_owned, RS_NONE) -> STRICTLY PROTECTED!
@@ -479,23 +592,32 @@ int main(void) {
             .has_image = true, .gpu_owned = true, .uploaded = false, .discarded = false,
             .has_guest_addr = true, .is_depth = false, .presented = false, .pinned = false, .has_pending_cpu = false,
         };
+        assert(heap_stale_rt_evict_eligible(&fused_icon, 100, 5000, 60) == false);
         assert(heap_tex_evict_eligible(&fused_icon, 100, 5000, 150) == false);
         fused_icon.width = 512; fused_icon.height = 512;
+        assert(heap_stale_rt_evict_eligible(&fused_icon, 100, 5000, 60) == false);
         assert(heap_tex_evict_eligible(&fused_icon, 100, 5000, 150) == false);
         // Even a small 512x512 depth buffer (e.g. icon/shadow depth) is protected by <= 512 check.
         fused_icon.is_depth = true;
+        assert(heap_stale_rt_evict_eligible(&fused_icon, 100, 5000, 60) == false);
         assert(heap_tex_evict_eligible(&fused_icon, 100, 5000, 150) == false);
 
-        // 5. Persistent terrain height array (1024x1024x8, layers=8) & mipmapped / 3D / cubemap targets -> STRICTLY PROTECTED!
+        // 5. Persistent terrain height array (1024x1024x8, layers=8), mipmapped, 3D/cubemap, and unscaled non-depth -> STRICTLY PROTECTED!
         HeapTexEvictInfo terrain_arr = menu_rt;
         terrain_arr.layers = 8;
+        assert(heap_stale_rt_evict_eligible(&terrain_arr, 100, 5000, 60) == false);
         assert(heap_tex_evict_eligible(&terrain_arr, 100, 5000, 150) == false);
         HeapTexEvictInfo mip_rt = menu_rt;
         mip_rt.levels = 5;
+        assert(heap_stale_rt_evict_eligible(&mip_rt, 100, 5000, 60) == false);
         assert(heap_tex_evict_eligible(&mip_rt, 100, 5000, 150) == false);
         HeapTexEvictInfo lut3d = menu_rt;
         lut3d.target = 2;
+        assert(heap_stale_rt_evict_eligible(&lut3d, 100, 5000, 60) == false);
         assert(heap_tex_evict_eligible(&lut3d, 100, 5000, 150) == false);
+        HeapTexEvictInfo unscaled_persistent = menu_rt;
+        unscaled_persistent.rs_group = 0; unscaled_persistent.is_depth = false;
+        assert(heap_stale_rt_evict_eligible(&unscaled_persistent, 100, 5000, 60) == false);
     }
 
     // --- 5. snap_large.h (LARECOMP_INPLACE_HOLD hysteresis) ---

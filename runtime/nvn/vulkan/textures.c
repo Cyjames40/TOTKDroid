@@ -643,6 +643,7 @@ static void views_forget_at(TexBackend *b, uint64_t seq);
 static uint64_t g_tex_live_bytes;
 static int g_tex_resident;
 static uint64_t g_tex_evict_last_frame;
+static uint64_t g_stale_rt_last_frame;
 #ifdef __ANDROID__
 // (the render thread (vulkan/async.c) collects and defers too, the game thread meanwhile: the list grew under a
 // collection - a crash in free() after a level change)
@@ -1449,25 +1450,118 @@ static int tex_evict_cmp(const void *a, const void *b) {
     return 0;
 }
 
-// Proactive LRU eviction of idle sampled textures and stale menu/pause render targets above budget
-// (default 288 MB on < 10 GB RAM with GPU-placed guest heap; LARECOMP_TEX_BUDGET_MB overrides, 0 = off).
+static int tex_discard_mode(void);
+static uint64_t tex_discarded_bytes;
+
+static HeapTexEvictInfo tex_evict_info(const NvnTexture *t, const TexBackend *b) {
+    bool pending_cpu = b->pending_rgba != NULL || b->cw != 0;
+#ifdef __ANDROID__
+    if (b->bc_shadow) pending_cpu = true;
+#endif
+    return (HeapTexEvictInfo){
+        .alloc_bytes = __atomic_load_n(&b->alloc_bytes, __ATOMIC_RELAXED),
+        .last_seq = b->last_seq,
+        .last_frame = b->last_frame,
+        .width = t->width,
+        .height = t->height,
+        .levels = t->levels ? t->levels : 1u,
+        .layers = t->layout.layers ? t->layout.layers : 1u,
+        .target = t->target,
+        .rs_group = b->rs_group,
+        .has_image = b->image != VK_NULL_HANDLE,
+        .gpu_owned = b->gpu_owned,
+        .uploaded = b->uploaded,
+        .discarded = b->discarded && tex_discard_mode() == 2,
+        .has_guest_addr = t->addr != 0,
+        .is_depth = renderer_format_is_depth(t->format),
+        .presented = b->presented,
+        .pinned = vk_tex_pinned(t),
+        .has_pending_cpu = pending_cpu,
+    };
+}
+
+static uint64_t evict_texture_entry(TexBackend *b) {
+    uint64_t seq = b->last_seq;  // guaranteed <= done by caller
+    tex_check_forget(b);
+    texture_snapshot_forget(b);
+    views_forget_at(b, seq);  // deferred views queued before image so vk_collect_dead destroys views first
+    uint64_t ab = __atomic_exchange_n(&b->alloc_bytes, 0, __ATOMIC_RELAXED);
+    g_tex_live_bytes = g_tex_live_bytes >= ab ? g_tex_live_bytes - ab : 0;
+    __atomic_sub_fetch(&g_tex_resident, 1, __ATOMIC_RELAXED);
+    defer_at((Dead){.img = b->image, .mem = b->mem}, seq);
+    b->image = VK_NULL_HANDLE;
+    b->mem = VK_NULL_HANDLE;
+    b->uploaded = false;
+    b->gpu_owned = false;
+    b->dynamic = false;
+    b->discarded = false;
+    b->disc_hash = 0;
+    b->data_hash = 0;
+    b->sample_hash = 0;
+    b->same_run = 0;
+    b->rt_frame = 0;
+    b->rt_oneoff = false;
+    return ab;
+}
+
+// Stale menu/map/scope render-target trimmer + opt-in LRU texture budget eviction.
 // Runs on the render thread after submissions when no pass is open.
+//   1. Lightweight stale RT trimmer (LARECOMP_STALE_RT_IDLE_FRAMES, default 60 frames on <10 GB placed-heap):
+//      ONLY evicts non-pinned, non-persistent, >512x512 GPU-owned render targets once idle >= 60 frames and
+//      last_seq <= done_seq, calling vk_collect_dead() so menu/map/scope RT spikes drop cleanly with zero
+//      open-world texture thrashing.
+//   2. General texture budget eviction (LARECOMP_TEX_BUDGET_MB, default 0 / OFF):
+//      Only runs if the user explicitly opts in, with 85% low-water hysteresis and a 90-frame cooldown.
 void vk_textures_evict(void) {
-    static const char *bud_env, *idle_env;
+    static const char *bud_env, *idle_env, *stale_rt_env;
     static bool env_read;
     if (!env_read) {
         bud_env = getenv("LARECOMP_TEX_BUDGET_MB");
         idle_env = getenv("LARECOMP_TEX_EVICT_IDLE_FRAMES");
+        stale_rt_env = getenv("LARECOMP_STALE_RT_IDLE_FRAMES");
         env_read = true;
     }
-    uint64_t budget = heap_tex_budget_bytes(vk_placed_tight_ram(), bud_env);
-    if (!budget || g_tex_live_bytes <= budget || g_nlive <= 0) return;
-    uint64_t now = vk_frame_counter();
-    if (now >= g_tex_evict_last_frame && now - g_tex_evict_last_frame < 30) return;
-    g_tex_evict_last_frame = now;
+    if (g_nlive <= 0) return;
 
+    bool placed_tight = vk_placed_tight_ram();
+    uint64_t stale_rt_idle = heap_stale_rt_idle_frames(placed_tight, stale_rt_env);
+    uint64_t budget = heap_tex_budget_bytes(placed_tight, bud_env);
+    if (!stale_rt_idle && (!budget || g_tex_live_bytes <= budget)) return;
+
+    uint64_t now = vk_frame_counter();
     uint64_t done = vk_completed_seq();
+
+    // Pass 1: Quiet stale menu/map/scope render-target trimmer (never touches sampled textures).
+    if (stale_rt_idle && (!g_stale_rt_last_frame || now < g_stale_rt_last_frame || now - g_stale_rt_last_frame >= 30)) {
+        g_stale_rt_last_frame = now ? now : 1;
+        int evicted_rt = 0;
+        uint64_t freed_rt = 0;
+        for (int i = 0; i < g_nlive && evicted_rt < 64; i++) {
+            NvnTexture *t = g_live[i];
+            TexBackend *b = t ? t->backend : NULL;
+            if (!b || !b->image || !b->gpu_owned) continue;
+            HeapTexEvictInfo info = tex_evict_info(t, b);
+            if (!heap_stale_rt_evict_eligible(&info, done, now, stale_rt_idle)) continue;
+            freed_rt += evict_texture_entry(b);
+            evicted_rt++;
+        }
+        if (evicted_rt) {
+            vk_collect_dead();  // destroys views then images/VMA allocations immediately since seq <= done
+            static int nlog_rt;
+            if (nlog_rt++ < 24 || !(nlog_rt % 10))
+                LOG("[vk] stale RT trim: evicted %d stale RTs (%llu MB), live %llu MB (%d resident)\n",
+                    evicted_rt, (unsigned long long)(freed_rt >> 20),
+                    (unsigned long long)(g_tex_live_bytes >> 20),
+                    __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED));
+        }
+    }
+
+    // Pass 2: Opt-in general LRU texture/RT budget eviction (disabled by default; 85% low-water + 90-frame cooldown).
+    if (!heap_tex_budget_should_evict(g_tex_live_bytes, budget, now, g_tex_evict_last_frame)) return;
+    g_tex_evict_last_frame = now ? now : 1;
+
     uint64_t idle = heap_tex_evict_idle_frames(idle_env);
+    uint64_t target = heap_tex_evict_low_water_bytes(budget);
     TexEvictCand *cands = malloc((size_t)g_nlive * sizeof *cands);
     if (!cands) return;
     int nc = 0;
@@ -1475,30 +1569,7 @@ void vk_textures_evict(void) {
         NvnTexture *t = g_live[i];
         TexBackend *b = t ? t->backend : NULL;
         if (!b || !b->image) continue;
-        bool pending_cpu = b->pending_rgba != NULL || b->cw != 0;
-#ifdef __ANDROID__
-        if (b->bc_shadow) pending_cpu = true;
-#endif
-        HeapTexEvictInfo info = {
-            .alloc_bytes = __atomic_load_n(&b->alloc_bytes, __ATOMIC_RELAXED),
-            .last_seq = b->last_seq,
-            .last_frame = b->last_frame,
-            .width = t->width,
-            .height = t->height,
-            .levels = t->levels ? t->levels : 1u,
-            .layers = t->layout.layers ? t->layout.layers : 1u,
-            .target = t->target,
-            .rs_group = b->rs_group,
-            .has_image = b->image != VK_NULL_HANDLE,
-            .gpu_owned = b->gpu_owned,
-            .uploaded = b->uploaded,
-            .discarded = b->discarded,
-            .has_guest_addr = t->addr != 0,
-            .is_depth = renderer_format_is_depth(t->format),
-            .presented = b->presented,
-            .pinned = vk_tex_pinned(t),
-            .has_pending_cpu = pending_cpu,
-        };
+        HeapTexEvictInfo info = tex_evict_info(t, b);
         if (!heap_tex_evict_eligible(&info, done, now, idle)) continue;
         cands[nc++] = (TexEvictCand){i, b->last_frame, info.alloc_bytes};
     }
@@ -1507,30 +1578,12 @@ void vk_textures_evict(void) {
 
     int evicted = 0, evicted_rt = 0;
     uint64_t freed_bytes = 0;
-    for (int k = 0; k < nc && g_tex_live_bytes > budget && evicted < 512; k++) {
+    for (int k = 0; k < nc && g_tex_live_bytes > target && evicted < 512; k++) {
         NvnTexture *t = g_live[cands[k].idx];
         TexBackend *b = t ? t->backend : NULL;
         if (!b || !b->image) continue;
-        uint64_t seq = b->last_seq;  // guaranteed <= done by heap_tex_evict_eligible
         if (b->gpu_owned) evicted_rt++;
-        tex_check_forget(b);
-        texture_snapshot_forget(b);
-        views_forget_at(b, seq);  // deferred views queued before image so vk_collect_dead destroys views first
-        uint64_t ab = __atomic_exchange_n(&b->alloc_bytes, 0, __ATOMIC_RELAXED);
-        g_tex_live_bytes = g_tex_live_bytes >= ab ? g_tex_live_bytes - ab : 0;
-        __atomic_sub_fetch(&g_tex_resident, 1, __ATOMIC_RELAXED);
-        defer_at((Dead){.img = b->image, .mem = b->mem}, seq);
-        b->image = VK_NULL_HANDLE;
-        b->mem = VK_NULL_HANDLE;
-        b->uploaded = false;
-        b->gpu_owned = false;
-        b->dynamic = false;
-        b->data_hash = 0;
-        b->sample_hash = 0;
-        b->same_run = 0;
-        b->rt_frame = 0;
-        b->rt_oneoff = false;
-        freed_bytes += ab;
+        freed_bytes += evict_texture_entry(b);
         evicted++;
     }
     free(cands);
@@ -1538,10 +1591,10 @@ void vk_textures_evict(void) {
         vk_collect_dead();  // destroys views then images/VMA allocations immediately since seq <= done
         static int nlog;
         if (nlog++ < 24 || !(nlog % 10))
-            LOG("[vk] texture budget eviction: evicted %d (%llu MB, %d stale RTs), live %llu MB / %llu MB budget (%d resident)\n",
+            LOG("[vk] texture budget eviction: evicted %d (%llu MB, %d stale RTs), live %llu MB / %llu MB budget (target %llu MB, %d resident)\n",
                 evicted, (unsigned long long)(freed_bytes >> 20), evicted_rt,
                 (unsigned long long)(g_tex_live_bytes >> 20), (unsigned long long)(budget >> 20),
-                __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED));
+                (unsigned long long)(target >> 20), __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED));
     }
 }
 
@@ -1575,6 +1628,8 @@ void vk_textures_reset(void) {
     g_tex_live_bytes = 0;
     __atomic_store_n(&g_tex_resident, 0, __ATOMIC_RELAXED);
     g_tex_evict_last_frame = 0;
+    g_stale_rt_last_frame = 0;
+    tex_discarded_bytes = 0;
     vk_collect_dead();
     LOG("[vk] reboot: %d textures released\n", n);
 }
@@ -1618,8 +1673,6 @@ static int tex_discard_mode(void) {  // 0 off, 1 contents kept (pageout / cold),
     }
     return on;
 }
-static bool tex_discard(void) { return tex_discard_mode() != 0; }
-static uint64_t tex_discarded_bytes;
 static int tex_alias_logs;
 
 // The guest bytes of the textures uploaded from memory, and of those discarded (the memory log)
@@ -1661,6 +1714,65 @@ static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
     for (uint64_t i = 0; i < n; i += step) { h ^= p[i]; h *= 1099511628211ull; }
     return h ^ n;
 }
+
+#ifdef __ANDROID__
+static bool tex_alias_pageout_on(void) {
+    static int on = -1;
+    if (on < 0) on = heap_alias_tex_pageout_env_on(getenv("LARECOMP_ALIAS_TEX_PAGEOUT")) ? 1 : 0;
+    static bool logged;
+    if (!logged && vk_heap_is_placed()) {
+        logged = true;
+        LOG("[vk] textures: placed-heap alias guest pageout %s (LARECOMP_ALIAS_TEX_PAGEOUT=%d, ALIAS_BASE %#llx..%#llx)\n",
+            on ? "enabled (MADV_PAGEOUT, contents kept)" : "disabled", on,
+            (unsigned long long)ALIAS_BASE, (unsigned long long)(ALIAS_BASE + ALIAS_SIZE));
+    }
+    return on != 0;
+}
+
+static bool tex_discard_explicit_off(void) {
+    static int off = -1;
+    if (off < 0) {
+        const char *e = getenv("LARECOMP_TEX_DISCARD");
+        off = (e && *e && atoi(e) == 0) ? 1 : 0;
+    }
+    return off != 0;
+}
+
+// Reclaim duplicate CPU guest texture RAM after upload:
+//   - ALIAS_BASE ([ALIAS_BASE, ALIAS_BASE + ALIAS_SIZE), outside GPU-placed HEAP_BASE): MADV_PAGEOUT (never
+//     MADV_DONTNEED) gated by LARECOMP_ALIAS_TEX_PAGEOUT=1 (default 1) when write-tracked and not vk_vamm-placed.
+//   - HEAP_BASE: skipped completely when GPU-placed (KGSL device memory accessed by shader BDA pointers); preserves
+//     legacy tex_discard_mode() in copy mode.
+static void tex_try_pageout(const NvnTexture *t, TexBackend *b, uint64_t total, bool linear, bool tracked,
+                            uint64_t h, const uint8_t *mem) {
+    if (!tracked || b->dynamic || linear || b->rs_group != RS_NONE || b->gpu_owned || b->scalable ||
+        b->tp > 0 || total < (64u << 10))
+        return;
+    int kind = heap_tex_pageout_kind(t->addr, total, ALIAS_BASE, ALIAS_SIZE, HEAP_BASE, HEAP_MAX,
+                                     vk_heap_is_placed(), vk_vamm_range_placed(t->addr, total),
+                                     tex_alias_pageout_on(), tex_discard_mode(), tex_discard_explicit_off());
+    if (kind == HEAP_TEX_PAGEOUT_NONE) return;
+    uint64_t lo = (t->addr + 0xFFF) & ~0xFFFull, hi = (t->addr + total) & ~0xFFFull;
+    bool zero = kind == HEAP_TEX_PAGEOUT_ZERO;
+    static int pageout = 1;  // (MADV_PAGEOUT refused once - EINVAL, an older kernel: MADV_COLD from then on)
+    int adv = zero ? MADV_DONTNEED : pageout ? MADV_PAGEOUT : MADV_COLD;
+    int r = hi > lo ? madvise((void *)(uintptr_t)lo, hi - lo, adv) : -1;
+    if (r && !zero && pageout && hi > lo && errno == EINVAL) {
+        pageout = 0;
+        LOG("[vk] textures: MADV_PAGEOUT not supported, MADV_COLD instead\n");
+        r = madvise((void *)(uintptr_t)lo, hi - lo, MADV_COLD);
+    }
+    if (!r) {
+        if (!b->discarded) tex_discarded_bytes += hi - lo;
+        b->discarded = true;
+        if (zero) {
+            b->disc_hash = hash_full(mem, total);
+            b->sample_hash = fnv_sample(mem, total);
+        } else
+            b->disc_hash = h;  // (the contents stay: reading them now would only bring the pages straight back)
+    }
+}
+#endif
 
 static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -2050,9 +2162,9 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                         t->layout.layers, t->flags, t->target, (unsigned long long)t->addr, (unsigned long long)total);
             }
             if (!ch && b->uploaded && !restyle) {
-                // (low RAM: no periodic full hash of a texture the CPU hasn't written - it read every texture back
-                // in from swap, ~90 MB each 2 s on a 4 GB tablet; LARECOMP_TEX_PERIODIC=1 / 0)
-                if (!periodic || !tex_periodic()) { prof_tex_watch_skips++; return; }
+                // (low RAM or paged-out texture: no periodic full hash of a texture the CPU hasn't written - it read
+                // every texture back in from swap, ~90 MB each 2 s on a 4 GB tablet; LARECOMP_TEX_PERIODIC=1 / 0)
+                if (!periodic || !tex_periodic() || b->discarded) { prof_tex_watch_skips++; return; }
                 if (b->dynamic) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;  // (the others took theirs above)
             }
         }
@@ -2180,6 +2292,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     }
     b->data_hash = h;
     b->uploaded = true;
+    b->discarded = false;
 #ifdef __ANDROID__
     if (b->format != mf.vf && !b->astc_bw && !b->bc_vf) return;  // unsupported format: nothing sensible to copy
 #else
@@ -2324,30 +2437,8 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         }
     }
 #ifdef __ANDROID__
-    // (low RAM: tex_discard) its guest bytes back to the OS: the whole pages inside it, once its
-    // contents are in the image (the copies above took them). Not dynamic, linear, drawn-into or restyled ones.
-    if (tex_discard() && tracked && !b->dynamic && !linear && b->rs_group == RS_NONE && !b->gpu_owned && !b->scalable &&
-        b->tp <= 0 && total >= (64u << 10)) {
-        uint64_t lo = (t->addr + 0xFFF) & ~0xFFFull, hi = (t->addr + total) & ~0xFFFull;
-        bool zero = tex_discard_mode() == 2;
-        static int pageout = 1;  // (MADV_PAGEOUT refused once - EINVAL, an older kernel: MADV_COLD from then on)
-        int adv = zero ? MADV_DONTNEED : pageout ? MADV_PAGEOUT : MADV_COLD;
-        int r = hi > lo ? madvise((void *)(uintptr_t)lo, hi - lo, adv) : -1;
-        if (r && !zero && pageout && hi > lo && errno == EINVAL) {
-            pageout = 0;
-            LOG("[vk] textures: MADV_PAGEOUT not supported, MADV_COLD instead\n");
-            r = madvise((void *)(uintptr_t)lo, hi - lo, MADV_COLD);
-        }
-        if (!r) {
-            if (!b->discarded) tex_discarded_bytes += hi - lo;
-            b->discarded = true;
-            if (zero) {
-                b->disc_hash = hash_full(mem, total);
-                b->sample_hash = fnv_sample(mem, total);
-            } else
-                b->disc_hash = h;  // (the contents stay: reading them now would only bring the pages straight back)
-        }
-    }
+    // Give duplicate CPU guest texture pages back to the OS via MADV_PAGEOUT once uploaded to the GPU image.
+    tex_try_pageout(t, b, total, linear, tracked, h, mem);
 #endif
 }
 
@@ -2524,6 +2615,9 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
                         if (gen_ok) b->wgen = gen0;
                         t->backend = b;
                         live_add(t, b);
+#ifdef __ANDROID__
+                        tex_try_pageout(t, b, total, false, gen_ok, h, mem);
+#endif
                         if (prof_up_ns != ~0ull) {
                             extern uint64_t prof_up_cum;
                             uint64_t d = SDL_GetTicksNS() - t0;
@@ -2533,6 +2627,9 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
                     }
                     b = tex_live_clone(t, &key, tp, frame, gen_ok, gen0);
                     if (b) {
+#ifdef __ANDROID__
+                        tex_try_pageout(t, b, total, false, gen_ok, h, mem);
+#endif
                         if (prof_up_ns != ~0ull) {
                             extern uint64_t prof_up_cum;
                             uint64_t d = SDL_GetTicksNS() - t0;

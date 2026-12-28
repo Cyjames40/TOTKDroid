@@ -1717,6 +1717,13 @@ bool vk_low_ram(void) {
 static bool gmem_placed_(void);
 static _Atomic bool g_heap_place_done;
 #endif
+bool vk_heap_is_placed(void) {
+#ifdef __ANDROID__
+    return gmem_placed_();
+#else
+    return false;
+#endif
+}
 bool vk_placed_tight_ram(void) {
 #ifdef __ANDROID__
     long total_mb = 0;
@@ -2914,13 +2921,13 @@ const char *renderer_stats(void) {
         extern int vk_texture_count(void);
         size_t n = strlen(stats_text);
         snprintf(stats_text + n, sizeof stats_text - n, ", gpu mem %.0fMB, %d textures", (double)used / 1048576.0, vk_texture_count());
-        if (vk_low_ram()) {  // (their guest bytes: in RAM or swap next to the images, unless discarded - textures.c)
+        if (vk_low_ram() || vk_placed_tight_ram()) {  // (their guest bytes: in RAM or swap next to the images, unless discarded - textures.c)
             extern uint64_t vk_texture_guest_bytes(uint64_t *discarded);
             uint64_t disc = 0, g = vk_texture_guest_bytes(&disc);
             n = strlen(stats_text);
             snprintf(stats_text + n, sizeof stats_text - n, " (guest %.0fMB, discarded %.0fMB)", g / 1048576.0, disc / 1048576.0);
             static int calls;
-            if (calls++ % 10 == 5) {  // (what the GPU memory holds, every ~20 s)
+            if (vk_low_ram() && calls++ % 10 == 5) {  // (what the GPU memory holds, every ~20 s)
                 extern int vk_live_counts(char *out, int cap);
                 char vk[768] = "";
                 vk_live_counts(vk, sizeof vk);
@@ -10156,10 +10163,20 @@ static bool pt_init(void) {
 }
 
 // Texture upload checks (textures.c): may guest memory [addr, addr + size) have changed since generation `since`?
-// 0: no CPU write since, 1: written, -1: unknown (no tracking, outside the heap, or pages the GPU writes).
-// *now: the generation to pass next time.
+// 0: no CPU write since, 1: written, -1: unknown (no tracking, outside tracked heap/alias regions, GPU-placed, or
+// pages the GPU writes). *now: the generation to pass next time.
 int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
-    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return -1;
+    bool in_heap = size && addr >= HEAP_BASE && addr - HEAP_BASE <= HEAP_MAX && size <= HEAP_MAX - (addr - HEAP_BASE);
+#ifdef __ANDROID__
+    // Also track anonymous ALIAS_BASE ranges (outside GPU-placed HEAP_BASE and outside any placed vk_vamm chunk)
+    // so alias-resident textures skip redundant CPU re-hashing and can safely MADV_PAGEOUT under placed-heap mode.
+    bool in_alias = size && vc_alias_on() && ALIAS_BASE >= VC_BASE &&
+                    addr >= ALIAS_BASE && addr - ALIAS_BASE <= ALIAS_SIZE && size <= ALIAS_SIZE - (addr - ALIAS_BASE) &&
+                    !vk_vamm_range_placed(addr, size);
+#else
+    bool in_alias = false;
+#endif
+    if (!size || (!in_heap && !in_alias) || !pt_init()) return -1;
 #ifdef __ANDROID__
     if (plat_wt_hot_cooldown()) plat_wt_set_frame((uint32_t)renderer_present_count() + 1u);
 #endif

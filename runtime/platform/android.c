@@ -1303,10 +1303,10 @@ void plat_render_follow_clock(void) {
     static uint64_t next;
     static int applied = -1;  // (0: anywhere, 1: the faster / eco big+prime cluster cores)
     static cpu_set_t fast, any;
-    static uint64_t eco_render_mask;
-    static long eco_min_mhz, eco_max_mhz;
+    static uint64_t eco_render_mask, eco_big_only_mask;
+    static long eco_min_mhz, eco_max_mhz, eco_big_min_mhz, eco_big_max_mhz;
     static int eco_render_k;
-    static bool eco_checked;
+    static bool eco_checked, eco_shed_on, eco_shed_active;
     extern int vk_ab(const char *what);
     int ab = vk_ab("followclk");
     uint64_t now = plat_now_ns();
@@ -1319,8 +1319,11 @@ void plat_render_follow_clock(void) {
                 long info_max[64] = {0};
                 int nc = read_cpu_max_freqs(info_max);
                 if (eco_cpu_render_mask(info_max, nc, &eco_render_mask, &eco_min_mhz, &eco_max_mhz, &eco_render_k)) {
-                    LOG("[android] eco-cpu: follow-clock holding big+prime mask %#llx (%d cores, %ld..%ld MHz)\n",
-                        (unsigned long long)eco_render_mask, eco_render_k, eco_min_mhz, eco_max_mhz);
+                    eco_cpu_big_only_mask(info_max, nc, &eco_big_only_mask, &eco_big_min_mhz, &eco_big_max_mhz, NULL);
+                    eco_shed_on = eco_big_only_mask != 0 && eco_cpu_shed_prime_env_on(getenv("LARECOMP_ECO_SHED_PRIME"));
+                    LOG("[android] eco-cpu: follow-clock holding big+prime mask %#llx (%d cores, %ld..%ld MHz; thermal prime shed %s -> %#llx)\n",
+                        (unsigned long long)eco_render_mask, eco_render_k, eco_min_mhz, eco_max_mhz,
+                        eco_shed_on ? "on" : "off", (unsigned long long)eco_big_only_mask);
                 }
             }
         }
@@ -1349,21 +1352,41 @@ void plat_render_follow_clock(void) {
             if (big && (!low || (mx[c] && mx[c] < low))) low = mx[c];
             n = c + 1;
         }
+        bool prev_shed = eco_shed_active;
+        int batt_mc = -1, tstat = -1;
+        uint64_t want_eco_mask = eco_render_mask;
+        if (eco_render_mask) {
+            batt_mc = plat_batt_temp_mc();
+            tstat = plat_thermal_status();
+            want_eco_mask = eco_cpu_active_render_mask(eco_render_mask, eco_big_only_mask, eco_shed_on,
+                                                       batt_mc, tstat, &eco_shed_active);
+        }
         CPU_ZERO(&fast);
         CPU_ZERO(&any);
         int k = 0;
-        uint64_t online_render = 0;
+        uint64_t online_render = 0, online_fallback = 0;
         for (int c = 0; c < n; c++) {
             if (mx[c]) {
                 CPU_SET(c, &any);
-                if (eco_render_mask & (1ull << c)) online_render |= 1ull << c;
+                if (want_eco_mask & (1ull << c)) online_render |= 1ull << c;
+                if (eco_render_mask & (1ull << c)) online_fallback |= 1ull << c;
             }
             if ((cap[c] == 0 || cap[c] >= 512) && mx[c] && mx[c] >= best) { CPU_SET(c, &fast); k++; }
         }
+        if (!online_render) online_render = online_fallback;
         bool use_eco = online_render != 0;
         if (use_eco) {
             mask_to_cpuset(online_render, &fast);
             k = CPU_COUNT(&fast);
+            if (eco_shed_active != prev_shed) {
+                LOG("[android] eco-cpu: render thread thermal %s %#llx -> %#llx (%d cores, %ld..%ld MHz; batt %.1fC, thermal %d)\n",
+                    eco_shed_active ? "shed Prime" : "restore Prime",
+                    (unsigned long long)(prev_shed ? eco_big_only_mask : eco_render_mask),
+                    (unsigned long long)online_render, k,
+                    eco_shed_active ? eco_big_min_mhz : eco_min_mhz,
+                    eco_shed_active ? eco_big_max_mhz : eco_max_mhz,
+                    batt_mc >= 0 ? batt_mc / 1000.0 : -1.0, tstat);
+            }
         } else {
             // (the faster ones only when some cores are held at least 10% below them and they are more than two - not the
             // prime pair alone when cool)
@@ -1376,8 +1399,11 @@ void plat_render_follow_clock(void) {
             static int nlog;
             if (nlog++ < 40) {
                 if (use_eco)
-                    LOG("[android] cpu clock caps: %ld..%ld MHz; eco-cpu render mask %#llx (%d cores, %ld..%ld MHz big+prime)\n",
-                        low / 1000, best / 1000, (unsigned long long)online_render, k, eco_min_mhz, eco_max_mhz);
+                    LOG("[android] cpu clock caps: %ld..%ld MHz; eco-cpu render mask %#llx (%d cores, %ld..%ld MHz %s)\n",
+                        low / 1000, best / 1000, (unsigned long long)online_render, k,
+                        eco_shed_active ? eco_big_min_mhz : eco_min_mhz,
+                        eco_shed_active ? eco_big_max_mhz : eco_max_mhz,
+                        eco_shed_active ? "big-only" : "big+prime");
                 else
                     LOG("[android] cpu clock caps: %ld..%ld MHz; render thread on %d cores\n",
                         low / 1000, best / 1000, CPU_COUNT(&fast));

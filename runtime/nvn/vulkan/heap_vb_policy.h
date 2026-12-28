@@ -20,11 +20,17 @@ enum {
     HEAP_RING_IDLE_FRAMES_DEFAULT = 300,  // ~10 s at 30 fps
     HEAP_RING_IDLE_FRAMES_TIGHT = 150,    // ~5 s at 30 fps (~2.5 s at 60 fps menus) to reclaim menu bursts promptly
     HEAP_VMA_BLOCK_TIGHT_MB = 32,         // VMA preferredLargeHeapBlockSize on low-RAM or <10 GB GPU-placed heap (vs 256 MB default)
-    HEAP_TEX_BUDGET_PLACED_8GB_MB = 288,  // proactive LRU GPU texture/RT budget on <10 GB placed-heap (vs unbounded 452+ MB menu spikes)
-    HEAP_TEX_EVICT_IDLE_FRAMES_DEFAULT = 150,  // ~5 s at 30 fps (~2.5 s at 60 fps menus) before evicting unused textures/menu RTs
+    HEAP_TEX_BUDGET_PLACED_8GB_MB = 0,    // disabled by default: TotK's active open-world set is ~310-350 MB (stale RT trimmer handles menu spikes)
+    HEAP_TEX_EVICT_LOW_WATER_PCT = 85,    // opt-in budget eviction low-water target (85% of budget) to avoid cliff thrashing
+    HEAP_TEX_EVICT_COOLDOWN_FRAMES = 90,  // minimum frames between opt-in general texture budget eviction passes
+    HEAP_TEX_EVICT_IDLE_FRAMES_DEFAULT = 150,  // ~5 s at 30 fps (~2.5 s at 60 fps menus) before opt-in general texture eviction
+    HEAP_STALE_RT_IDLE_FRAMES_PLACED_8GB = 60, // ~2 s at 30 fps before trimming stale >512x512 menu/map/scope RTs on <10 GB placed-heap
     HEAP_TEX_DEDICATED_MIN_BYTES = (1 << 20),  // >= 1 MB images get dedicated VkDeviceMemory on tight RAM so eviction releases memory immediately
     HEAP_VC_DEDICATED_MIN_BYTES = (2 << 20),   // >= 2 MB vcache buffers get dedicated VkDeviceMemory on tight RAM to avoid pinning 32 MB image blocks
     HEAP_TEX_SMALL_ICON_MAX_DIM = 512,    // protect small offscreen 3D icon renders (e.g. fused weapon icons <= 512x512) from RT eviction
+    HEAP_TEX_PAGEOUT_NONE = 0,            // do not advise/reclaim guest texture pages
+    HEAP_TEX_PAGEOUT_KEEP = 1,            // MADV_PAGEOUT (fallback MADV_COLD): move to swap/zram, contents preserved
+    HEAP_TEX_PAGEOUT_ZERO = 2,            // MADV_DONTNEED: zero pages (never permitted for ALIAS_BASE or placed HEAP_BASE)
 };
 
 // True when a GPU-placed guest heap (~2.1 GB pinned up front) runs on < 10 GB RAM (e.g. 8 GB devices reporting ~7.4 GB).
@@ -184,11 +190,53 @@ static inline int heap_ring_pick_chunk(int nchunks, int active, int keep, uint64
     return -1;
 }
 
+// LARECOMP_ALIAS_TEX_PAGEOUT (default 1): enables MADV_PAGEOUT (contents kept in swap, never MADV_DONTNEED) for
+// write-tracked CPU-uploaded guest textures in ALIAS_BASE ([ALIAS_BASE, ALIAS_BASE + ALIAS_SIZE), outside the
+// GPU-placed heap at HEAP_BASE so shaders never access them by pointer).
+static inline bool heap_alias_tex_pageout_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+static inline bool heap_tex_addr_in_region(uint64_t addr, uint64_t size, uint64_t base, uint64_t region_size) {
+    return size > 0 && addr >= base && addr - base <= region_size && size <= region_size - (addr - base);
+}
+
+// Decides which guest-RAM reclamation advice (HEAP_TEX_PAGEOUT_*) is safe after uploading a static sampled texture:
+//   - ALIAS_BASE ([alias_base, alias_base + alias_size)): anonymous private CPU RAM outside HEAP_BASE (shaders never
+//     access it by BDA pointer). Eligible for MADV_PAGEOUT (HEAP_TEX_PAGEOUT_KEEP, NEVER MADV_DONTNEED) when
+//     LARECOMP_ALIAS_TEX_PAGEOUT=1, not inside a GPU-placed vk_vamm chunk, not explicitly disabled by
+//     LARECOMP_TEX_DISCARD=0, and either placed-heap mode or tex_discard_mode > 0 is active.
+//   - HEAP_BASE ([heap_base, heap_base + heap_max)):
+//       * When heap_placed == true (VK_EXT_map_memory_placed / shared-file / AHB GPU heap): ALWAYS skipped (NONE)
+//         because KGSL/Vulkan GPU pages are device-mapped, accessed by shader BDA pointers, and not write-tracked.
+//       * When heap_placed == false (copy mode): preserves legacy tex_discard_mode (0/1/2).
+//   - Any address outside both regions: NONE.
+static inline int heap_tex_pageout_kind(uint64_t addr, uint64_t size, uint64_t alias_base, uint64_t alias_size,
+                                        uint64_t heap_base, uint64_t heap_max, bool heap_placed, bool vamm_placed,
+                                        bool alias_pageout_on, int tex_discard_mode_val, bool tex_discard_explicit_off) {
+    if (!size || tex_discard_explicit_off) return HEAP_TEX_PAGEOUT_NONE;
+    if (heap_tex_addr_in_region(addr, size, alias_base, alias_size)) {
+        if (vamm_placed || !alias_pageout_on) return HEAP_TEX_PAGEOUT_NONE;
+        if (heap_placed || tex_discard_mode_val > 0) return HEAP_TEX_PAGEOUT_KEEP;
+        return HEAP_TEX_PAGEOUT_NONE;
+    }
+    if (heap_tex_addr_in_region(addr, size, heap_base, heap_max)) {
+        if (heap_placed) return HEAP_TEX_PAGEOUT_NONE;
+        if (tex_discard_mode_val == 2) return HEAP_TEX_PAGEOUT_ZERO;
+        if (tex_discard_mode_val == 1) return HEAP_TEX_PAGEOUT_KEEP;
+        return HEAP_TEX_PAGEOUT_NONE;
+    }
+    return HEAP_TEX_PAGEOUT_NONE;
+}
+
 // GPU texture/RT residency budget (LARECOMP_TEX_BUDGET_MB):
-//   - Explicit "0" (or <= 0) disables proactive texture/RT eviction on any device.
-//   - Explicit > 0 sets exact cap in MB (clamped to 64..2048 MB).
-//   - Unset/empty: 288 MB on < 10 GB RAM with GPU-placed guest heap; 0 (disabled) on 12 GB+ or non-placed mode.
+//   - Unset/empty: 0 (disabled) on all devices including < 10 GB placed-heap (TotK's active open-world set sits around
+//     310-350 MB, so general budget eviction thrashes open-world textures; stale menu/map RTs are trimmed separately).
+//   - Explicit "0" (or <= 0): disabled.
+//   - Explicit > 0: opt-in cap in MB (clamped to 64..2048 MB), with 85% low-water hysteresis and 90-frame cooldown.
 static inline uint64_t heap_tex_budget_bytes(bool placed_tight_ram, const char *env_val) {
+    (void)placed_tight_ram;
     if (env_val && *env_val) {
         long mb = atol(env_val);
         if (mb <= 0) return 0ull;
@@ -196,10 +244,25 @@ static inline uint64_t heap_tex_budget_bytes(bool placed_tight_ram, const char *
         if (mb > 2048) mb = 2048;
         return (uint64_t)mb << 20;
     }
-    return placed_tight_ram ? ((uint64_t)HEAP_TEX_BUDGET_PLACED_8GB_MB << 20) : 0ull;
+    return (uint64_t)HEAP_TEX_BUDGET_PLACED_8GB_MB << 20;
 }
 
-// Minimum idle frames before an unused texture or stale menu/pause render target can be evicted
+// 85% low-water target for opt-in general texture budget eviction so residency drops cleanly below the cap.
+static inline uint64_t heap_tex_evict_low_water_bytes(uint64_t budget_bytes) {
+    return (budget_bytes * (uint64_t)HEAP_TEX_EVICT_LOW_WATER_PCT) / 100ull;
+}
+
+// True when opt-in general texture budget eviction should run (above budget and past 90-frame cooldown).
+static inline bool heap_tex_budget_should_evict(uint64_t live_bytes, uint64_t budget_bytes,
+                                                uint64_t now_frame, uint64_t last_evict_frame) {
+    if (!budget_bytes || live_bytes <= budget_bytes) return false;
+    if (last_evict_frame && now_frame >= last_evict_frame &&
+        now_frame - last_evict_frame < (uint64_t)HEAP_TEX_EVICT_COOLDOWN_FRAMES)
+        return false;
+    return true;
+}
+
+// Minimum idle frames before an unused texture can be evicted under opt-in general budget eviction
 // (LARECOMP_TEX_EVICT_IDLE_FRAMES overrides, clamped to 30..3600; default 150 frames ~5 s at 30 fps).
 static inline uint64_t heap_tex_evict_idle_frames(const char *env_val) {
     if (env_val && *env_val) {
@@ -209,6 +272,21 @@ static inline uint64_t heap_tex_evict_idle_frames(const char *env_val) {
         return (uint64_t)f;
     }
     return (uint64_t)HEAP_TEX_EVICT_IDLE_FRAMES_DEFAULT;
+}
+
+// Idle frame threshold for the lightweight stale menu/map/scope render-target trimmer (LARECOMP_STALE_RT_IDLE_FRAMES):
+//   - Unset/empty: 60 frames (~2 s at 30 fps) on < 10 GB placed-heap; 0 (disabled) on 12 GB+ or non-placed mode.
+//   - Explicit "0" (or <= 0): disabled on any device.
+//   - Explicit > 0: enabled on any device, clamped to 30..3600 frames.
+static inline uint64_t heap_stale_rt_idle_frames(bool placed_tight_ram, const char *env_val) {
+    if (env_val && *env_val) {
+        long f = atol(env_val);
+        if (f <= 0) return 0ull;
+        if (f < 30) f = 30;
+        if (f > 3600) f = 3600;
+        return (uint64_t)f;
+    }
+    return placed_tight_ram ? (uint64_t)HEAP_STALE_RT_IDLE_FRAMES_PLACED_8GB : 0ull;
 }
 
 // Use dedicated VMA allocations for >= 1 MB textures/RTs on low-RAM or < 10 GB GPU-placed heap so destroying or
@@ -237,7 +315,7 @@ typedef struct {
     bool has_image;
     bool gpu_owned;
     bool uploaded;
-    bool discarded;        // guest bytes discarded (cannot safely re-upload)
+    bool discarded;        // guest bytes zero-discarded (MADV_DONTNEED; cannot safely re-upload)
     bool has_guest_addr;
     bool is_depth;
     bool presented;
@@ -245,26 +323,33 @@ typedef struct {
     bool has_pending_cpu;  // pending_rgba, WriteTexels rect, or bc_shadow
 } HeapTexEvictInfo;
 
-// Strictly safe eligibility check for proactive LRU texture/RT eviction:
-//   - Never evicts in-flight textures (last_seq > done_seq), pinned/bound targets, presented swapchain targets,
-//     or textures with pending CPU/shadow updates.
-//   - Requires idle age >= idle_frames (or reboot frame wrap).
-//   - Sampled CPU-uploaded textures (!gpu_owned): eligible when uploaded, backed by guest RAM, and not discarded
-//     (losslessly re-uploaded from guest memory if sampled again later).
-//   - GPU-owned render targets (gpu_owned): ONLY single-layer, non-mipmapped 2D scaled (RS_SCENE/RS_OUT) or depth
-//     targets larger than 512 px (stale menu/pause/map RTs that the game redraws on open). Strictly protects
-//     small offscreen 3D renders (fused weapon icons <= 512x512, RS_NONE) and persistent arrays/cubemaps/3D/mips.
-static inline bool heap_tex_evict_eligible(const HeapTexEvictInfo *t, uint64_t done_seq,
-                                           uint64_t now_frame, uint64_t idle_frames) {
-    if (!t || !t->has_image || !t->alloc_bytes) return false;
+// Lightweight stale menu/map/scope render-target eligibility (LARECOMP_STALE_RT_IDLE_FRAMES):
+//   - ONLY evicts GPU-owned render targets (never touches sampled CPU-uploaded textures -> zero open-world thrashing).
+//   - Strictly requires non-pinned, non-presented, no pending CPU work, last_seq <= done_seq, idle >= idle_frames.
+//   - Strictly protects persistent targets (arrays/layers>1, mipmapped/levels>1, 3D/cubemaps/target!=1, unscaled
+//     non-depth RS_NONE targets) and small offscreen 3D renders (fused weapon icons <= 512x512).
+static inline bool heap_stale_rt_evict_eligible(const HeapTexEvictInfo *t, uint64_t done_seq,
+                                                uint64_t now_frame, uint64_t idle_frames) {
+    if (!t || !idle_frames || !t->has_image || !t->alloc_bytes || !t->gpu_owned) return false;
     if (t->pinned || t->presented || t->has_pending_cpu) return false;
     if (t->last_seq > done_seq) return false;
     if (now_frame >= t->last_frame && now_frame - t->last_frame < idle_frames) return false;
-    if (!t->gpu_owned) {
-        return t->uploaded && t->has_guest_addr && !t->discarded;
-    }
     if (t->target != 1 || t->levels > 1 || t->layers > 1) return false;
     if (t->rs_group == 0 && !t->is_depth) return false;
     if (t->width <= HEAP_TEX_SMALL_ICON_MAX_DIM && t->height <= HEAP_TEX_SMALL_ICON_MAX_DIM) return false;
     return true;
+}
+
+// Strictly safe eligibility check for opt-in general LRU texture/RT budget eviction:
+//   - GPU-owned render targets delegate to heap_stale_rt_evict_eligible (same strict icon/persistent protections).
+//   - Sampled CPU-uploaded textures (!gpu_owned): eligible when uploaded, backed by guest RAM, not zero-discarded,
+//     non-pinned, fence-completed (last_seq <= done_seq), and idle >= idle_frames.
+static inline bool heap_tex_evict_eligible(const HeapTexEvictInfo *t, uint64_t done_seq,
+                                           uint64_t now_frame, uint64_t idle_frames) {
+    if (!t || !t->has_image || !t->alloc_bytes) return false;
+    if (t->gpu_owned) return heap_stale_rt_evict_eligible(t, done_seq, now_frame, idle_frames);
+    if (t->pinned || t->presented || t->has_pending_cpu) return false;
+    if (t->last_seq > done_seq) return false;
+    if (now_frame >= t->last_frame && now_frame - t->last_frame < idle_frames) return false;
+    return t->uploaded && t->has_guest_addr && !t->discarded;
 }

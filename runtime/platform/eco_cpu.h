@@ -15,9 +15,19 @@ enum {
     ECO_CPU_THERM_STATUS_DROP = 3,       // Android PowerManager THERMAL_STATUS_SEVERE (3); MODERATE (2) stays at 2 workers below 41.5 C
     ECO_CPU_HEADROOM_DROP_MILLI = 900,   // fallback headroom trip when PowerManager thermal status is unavailable
     ECO_CPU_HEADROOM_COOL_MILLI = 800,   // hysteresis cool-down for thermal headroom (<= 0.80)
+    ECO_CPU_SHED_PRIME_TEMP_MC = 37500,  // shed Prime core on render thread (0xF0 -> 0x70) at >= 37.5 C battery
+    ECO_CPU_SHED_PRIME_COOL_MC = 36500,  // 1 C cool-down hysteresis before restoring Prime core (<= 36.5 C)
+    ECO_CPU_SHED_PRIME_STATUS = 2,       // Android PowerManager THERMAL_STATUS_MODERATE (2) sheds Prime; <= 1 restores
 };
 
 static inline bool eco_cpu_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+// LARECOMP_ECO_SHED_PRIME (default 1): under LARECOMP_ECO_CPU=1, dynamically sheds the Prime core from the render
+// thread (0xF0 -> 0x70 on S22) once battery >= 37.5 C or thermal >= 2, restoring 0xF0 at <= 36.5 C and thermal <= 1.
+static inline bool eco_cpu_shed_prime_env_on(const char *env_val) {
     if (!env_val || !*env_val) return true;
     return atoi(env_val) != 0;
 }
@@ -78,6 +88,68 @@ static inline bool eco_cpu_render_mask(const long *max_freq_khz, int n, uint64_t
     if (max_mhz_out) *max_mhz_out = tiers[0] / 1000L;
     if (count_out) *count_out = cnt;
     return true;
+}
+
+// On 3+ cluster SoCs, selects the middle/Big clusters ONLY (strictly above the lowest little tier and strictly below
+// the top Prime tier; e.g. mask 0x70 on S22: 3x Cortex-A710 at 2496 MHz, dropping the 2995 MHz Cortex-X2 Prime core).
+// Used when adaptive thermal shedding drops Prime while warm to prevent Samsung thermal-3 CPU/GPU clamping.
+static inline bool eco_cpu_big_only_mask(const long *max_freq_khz, int n, uint64_t *mask_out, long *min_mhz_out,
+                                         long *max_mhz_out, int *count_out) {
+    if (mask_out) *mask_out = 0;
+    if (min_mhz_out) *min_mhz_out = 0;
+    if (max_mhz_out) *max_mhz_out = 0;
+    if (count_out) *count_out = 0;
+    long tiers[16] = {0};
+    int ntiers = eco_cpu_freq_tiers(max_freq_khz, n, tiers);
+    if (ntiers < 3) return false;
+    if (n > 64) n = 64;
+
+    long prime_khz = tiers[0];
+    long little_khz = tiers[ntiers - 1];
+    uint64_t mask = 0;
+    int cnt = 0;
+    for (int c = 0; c < n; c++) {
+        if (max_freq_khz[c] > little_khz && max_freq_khz[c] < prime_khz) {
+            mask |= 1ull << c;
+            cnt++;
+        }
+    }
+    if (!mask) return false;
+    if (mask_out) *mask_out = mask;
+    if (min_mhz_out) *min_mhz_out = tiers[ntiers - 2] / 1000L;
+    if (max_mhz_out) *max_mhz_out = tiers[1] / 1000L;
+    if (count_out) *count_out = cnt;
+    return true;
+}
+
+// Hysteresis state machine for thermal Prime-core shedding on the render thread:
+//   - Cool (< 37.5 C and thermal <= 1): returns false -> keep Big+Prime (0xF0).
+//   - Warm (batt >= 37.5 C or thermal >= 2): transitions to true -> shed Prime, use Big-only (0x70).
+//   - Recovery: returns to false (0xF0) once batt <= 36.5 C (or unavailable) AND thermal <= 1 (or unavailable).
+static inline bool eco_cpu_shed_prime_step(int batt_temp_mc, int therm_status, bool *shed_active) {
+    bool shed = shed_active ? *shed_active : false;
+    bool hit_temp = batt_temp_mc >= ECO_CPU_SHED_PRIME_TEMP_MC;
+    bool hit_pm = therm_status >= ECO_CPU_SHED_PRIME_STATUS;
+    if (!shed) {
+        if (hit_temp || hit_pm) shed = true;
+    } else {
+        bool cool_temp = batt_temp_mc < 0 || batt_temp_mc <= ECO_CPU_SHED_PRIME_COOL_MC;
+        bool cool_pm = therm_status < 0 || therm_status < ECO_CPU_SHED_PRIME_STATUS;
+        if (cool_temp && cool_pm) shed = false;
+    }
+    if (shed_active) *shed_active = shed;
+    return shed;
+}
+
+// Selects the active eco-cpu render-thread mask (Big+Prime while cool, Big-only when thermally shed).
+static inline uint64_t eco_cpu_active_render_mask(uint64_t big_prime_mask, uint64_t big_only_mask,
+                                                  bool shed_enabled, int batt_temp_mc, int therm_status,
+                                                  bool *shed_active) {
+    if (!shed_enabled || !big_only_mask) {
+        if (shed_active) *shed_active = false;
+        return big_prime_mask;
+    }
+    return eco_cpu_shed_prime_step(batt_temp_mc, therm_status, shed_active) ? big_only_mask : big_prime_mask;
 }
 
 // On 3+ cluster SoCs, returns the mask of all non-prime cores (little + middle/big, excluding the top Prime tier).
