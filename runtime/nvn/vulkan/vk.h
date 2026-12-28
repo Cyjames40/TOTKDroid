@@ -171,6 +171,7 @@ typedef struct TexBackend {
     uint8_t cw;
     uint32_t cw_lv, cw_l0, cw_l1, cw_x0, cw_y0, cw_x1, cw_y1;
     struct TexDirtyLevels *cw_extra;
+    struct TexHugeBands *huge_bands;  // per-band GOB hashes on >=8MB CPU-written textures for partial band uploads
     uint16_t view_slots[4];  // the view_tab slots this texture's views went into (textures.c views_forget)
     uint8_t view_count;      // 0..4 of them; 5: more than that - views_forget scans the table
     uint64_t alloc_bytes;    // VMA allocation size in bytes (0 when evicted; read atomically by vk_texture_bytes)

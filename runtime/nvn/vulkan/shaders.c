@@ -287,12 +287,34 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
     return l;
 }
 
-// (sgsr1.frag: all but its texture reads; pc.b.z > 0.5 enables reversible Karis/Reinhard HDR tonemapping + 2x2 anti-ringing)
+// (sgsr1.frag: all but its texture reads; pc.b.z > 0.5 enables shoulder-only invertible HDR knee at 0.85 + adaptive 2x2 anti-ringing)
 #define SGSR1_BODY \
-        "float sgsr1_tm_luma1(float l) { return l / (1.0 + max(l, 0.0)); }\n" \
-               "vec4 sgsr1_tm_luma(vec4 l) { return l / (vec4(1.0) + max(l, vec4(0.0))); }\n" \
-               "vec3 sgsr1_tm_rgb(vec3 c) { vec3 p = max(c, vec3(0.0)); return p / (1.0 + max(p.r, max(p.g, p.b))); }\n" \
-               "vec3 sgsr1_inv_tm_rgb(vec3 c) { return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-4); }\n" \
+        "float sgsr1_tm_luma1(float l) {\n" \
+               "  float p = max(l, 0.0);\n" \
+               "  if (p <= 0.85) return p;\n" \
+               "  float d = p - 0.85;\n" \
+               "  return 0.85 + d / (1.0 + d / 0.15);\n" \
+               "}\n" \
+               "vec4 sgsr1_tm_luma(vec4 l) {\n" \
+               "  vec4 p = max(l, vec4(0.0));\n" \
+               "  vec4 d = max(p - vec4(0.85), vec4(0.0));\n" \
+               "  return min(p, vec4(0.85)) + d / (vec4(1.0) + d / 0.15);\n" \
+               "}\n" \
+               "vec3 sgsr1_tm_rgb(vec3 c) {\n" \
+               "  vec3 p = max(c, vec3(0.0));\n" \
+               "  float m = max(p.r, max(p.g, p.b));\n" \
+               "  if (m <= 0.85) return p;\n" \
+               "  float d = m - 0.85;\n" \
+               "  return p * ((0.85 + d / (1.0 + d / 0.15)) / m);\n" \
+               "}\n" \
+               "vec3 sgsr1_inv_tm_rgb(vec3 c) {\n" \
+               "  vec3 p = max(c, vec3(0.0));\n" \
+               "  float m = max(p.r, max(p.g, p.b));\n" \
+               "  if (m <= 0.85) return p;\n" \
+               "  float mc = min(m, 0.9995);\n" \
+               "  float d = mc - 0.85;\n" \
+               "  return p * ((0.85 + d / max(1.0 - d / 0.15, 1e-4)) / m);\n" \
+               "}\n" \
                "float fastLanczos2(float x) { float wA = x - 4.0; float wB = x * wA - wA; wA *= wA; return wB * wA; }\n" \
                "vec2 weightY(float dx, float dy, float c, float std) {\n" \
                "  float x = (dx * dx + dy * dy) * 0.55 + clamp(abs(c) * std, 0.0, 1.0);\n" \
@@ -306,12 +328,17 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
                "  vec4 color;\n" \
                "  float alpha, centerG;\n" \
                "  vec3 mnRGB = vec3(0.0), mxRGB = vec3(1.0);\n" \
+               "  float hdrMax2x2 = 0.0;\n" \
                "  if (is_hdr) {\n" \
                "    vec2 x = uv * vi.zw - 0.5, f = fract(x);\n" \
                "    ivec2 i = ivec2(floor(x));\n" \
                "    vec4 c00 = tx(i), c10 = tx(i + ivec2(1, 0)), c01 = tx(i + ivec2(0, 1)), c11 = tx(i + ivec2(1, 1));\n" \
-               "    vec3 t00 = sgsr1_tm_rgb(c00.rgb), t10 = sgsr1_tm_rgb(c10.rgb);\n" \
-               "    vec3 t01 = sgsr1_tm_rgb(c01.rgb), t11 = sgsr1_tm_rgb(c11.rgb);\n" \
+               "    vec3 p00 = max(c00.rgb, vec3(0.0)), p10 = max(c10.rgb, vec3(0.0));\n" \
+               "    vec3 p01 = max(c01.rgb, vec3(0.0)), p11 = max(c11.rgb, vec3(0.0));\n" \
+               "    vec3 mxLin = max(max(p00, p10), max(p01, p11));\n" \
+               "    hdrMax2x2 = max(mxLin.r, max(mxLin.g, mxLin.b));\n" \
+               "    vec3 t00 = sgsr1_tm_rgb(p00), t10 = sgsr1_tm_rgb(p10);\n" \
+               "    vec3 t01 = sgsr1_tm_rgb(p01), t11 = sgsr1_tm_rgb(p11);\n" \
                "    mnRGB = min(min(t00, t10), min(t01, t11));\n" \
                "    mxRGB = max(max(t00, t10), max(t01, t11));\n" \
                "    color.rgb = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);\n" \
@@ -362,8 +389,12 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
                "    float deltaY = clamp(EdgeSharpness * finalY, minY, maxY) - color.w;\n" \
                "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);\n" /* (smooth high contrast input) */ \
                "    if (is_hdr) {\n" \
-               "      color.xyz = clamp(color.xyz + deltaY, mnRGB, mxRGB);\n" \
-               "      color.xyz = clamp(color.xyz, 0.0, 0.9995);\n" \
+               "      float hdrBlend = clamp((hdrMax2x2 - 0.85) / 0.15, 0.0, 1.0);\n" \
+               "      float relax = 0.15 * (1.0 - hdrBlend);\n" \
+               "      vec3 pad = (mxRGB - mnRGB) * relax;\n" \
+               "      vec3 lo = max(mnRGB - pad, vec3(0.0));\n" \
+               "      vec3 hi = min(mxRGB + pad, vec3(0.9995));\n" \
+               "      color.xyz = clamp(color.xyz + deltaY, lo, hi);\n" \
                "    } else {\n" \
                "      color.xyz = clamp(color.xyz + deltaY, 0.0, 1.0);\n" \
                "    }\n" \

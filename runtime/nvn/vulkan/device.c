@@ -1494,7 +1494,13 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     if (vk_framegen_status(NULL) > 0) {  // (1 generating, 2 waiting, 3 no refresh left)
         int base = mode == 1 ? 30 : mode == 3 ? 20 : mode == 4 ? vk_between_fps() : mode == 5 ? vk_unlocked_fps() : 60;
         int mult = vk_nfg_on() ? 2 : g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
-        want = (float)(base * mult), fg = true;
+        int nfg_cap = vk_nfg_on() ? vk_nfg_target_fps() : 0;
+        if (nfg_cap > 0) {
+            want = heap_s2nfg_window_want_fps(nfg_cap, base * mult);
+            fg = want > 0.0f;
+        } else {
+            want = (float)(base * mult), fg = true;
+        }
     }
     if (aw == asked_aw && want == asked) return;
     static int (*set_rate)(struct ANativeWindow *, float, int8_t);

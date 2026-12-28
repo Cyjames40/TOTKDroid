@@ -1255,6 +1255,170 @@ int main(void) {
     assert(heap_sgsr1_hdr_tm_active(37, "1") == false);
     assert(heap_sgsr1_hdr_tm_active(64, NULL) == false);
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 128/330/1700/800 + draw_rebound + far_plane + broadened_glyph_atlas + sgsr1_hdr_tm, snap_large)\n");
+    // --- 13. S22 visual-quality, shadow-map, SGSR 1 shoulder-knee, S2NFG 30fps cap, & huge band helpers ---
+    // 13a. LARECOMP_HALF_TEX_MIN_DIM threshold, normal/terrain protection, & sampler anisotropy preservation:
+    {
+        assert(heap_half_tex_min_dim(NULL) == 1024u);
+        assert(heap_half_tex_min_dim("") == 1024u);
+        assert(heap_half_tex_min_dim("abc") == 1024u);
+        assert(heap_half_tex_min_dim("0") == 0u);
+        assert(heap_half_tex_min_dim("-512") == 0u);
+        assert(heap_half_tex_min_dim("64") == 128u);
+        assert(heap_half_tex_min_dim("512") == 512u);
+        assert(heap_half_tex_min_dim("1024") == 1024u);
+        assert(heap_half_tex_min_dim("2048") == 2048u);
+        assert(heap_half_tex_min_dim("99999") == 16384u);
+
+        // Normal/terrain format detector:
+        assert(heap_tex_is_normal_or_terrain_fmt(0x4Cu) == true);  // BC5_SNORM
+        assert(heap_tex_is_normal_or_terrain_fmt(0x4Bu) == true);  // BC5_UNORM
+        assert(heap_tex_is_normal_or_terrain_fmt(0x49u) == true);  // BC4_UNORM
+        assert(heap_tex_is_normal_or_terrain_fmt(0x4Au) == true);  // BC4_SNORM
+        assert(heap_tex_is_normal_or_terrain_fmt(0x0Du) == true);  // RG8_UNORM
+        assert(heap_tex_is_normal_or_terrain_fmt(0x0Eu) == true);  // RG8_SNORM
+        assert(heap_tex_is_normal_or_terrain_fmt(0x02u) == true);  // R8_SNORM
+        assert(heap_tex_is_normal_or_terrain_fmt(0x26u) == true);  // RGBA8_SNORM
+        assert(heap_tex_is_normal_or_terrain_fmt(0x41u) == false); // BC1 color
+        assert(heap_tex_is_normal_or_terrain_fmt(0x44u) == false); // BC3 color
+        assert(heap_tex_is_normal_or_terrain_fmt(0x4Eu) == false); // BC7 sRGB color
+        assert(heap_tex_is_normal_or_terrain_fmt(0x79u) == false); // ASTC 4x4 color
+
+        // Small/medium terrain color textures (< 1024) stay full mip 0; huge >= 1024 color textures halve:
+        assert(heap_tex_should_half_skip(true, 1024u, 0x4Eu, true, false, 0, 0, true, 1, 8, 8, 512, 512) == false);
+        assert(heap_tex_should_half_skip(true, 1024u, 0x41u, true, false, 0, 0, true, 1, 7, 7, 256, 256) == false);
+        assert(heap_tex_should_half_skip(true, 1024u, 0x4Eu, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == true);
+        assert(heap_tex_should_half_skip(true, 1024u, 0x44u, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == true);
+        // Normal maps (BC5) & terrain height/splat (BC4) stay full mip 0 up to 1024 even if threshold is lowered:
+        assert(heap_tex_should_half_skip(true, 1024u, 0x4Cu, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == false);
+        assert(heap_tex_should_half_skip(true, 512u, 0x4Cu, true, false, 0, 0, true, 1, 9, 9, 512, 512) == false);
+        assert(heap_tex_should_half_skip(true, 512u, 0x4Bu, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == false);
+        assert(heap_tex_should_half_skip(true, 1024u, 0x49u, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == false);
+        // Huge > 1024 BC5/BC4 still halve to stay within 330 MB budget:
+        assert(heap_tex_should_half_skip(true, 1024u, 0x4Cu, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == true);
+        // min_dim == 0 disables mip-1 halving completely for A/B testing:
+        assert(heap_tex_should_half_skip(true, 0u, 0x4Eu, true, false, 0, 0, true, 1, 12, 12, 4096, 4096) == false);
+        // Sampler maxAnisotropy preserved (never degraded by low RAM):
+        assert(near_f(heap_sampler_max_anisotropy(1.0f, 16.0f), 1.0f));
+        assert(near_f(heap_sampler_max_anisotropy(4.0f, 16.0f), 4.0f));
+        assert(near_f(heap_sampler_max_anisotropy(8.0f, 16.0f), 8.0f));
+        assert(near_f(heap_sampler_max_anisotropy(16.0f, 16.0f), 16.0f));
+        assert(near_f(heap_sampler_max_anisotropy(16.0f, 8.0f), 8.0f));
+    }
+
+    // 13b. Optional LARECOMP_SHADOW_MAP_SIZE override (clamped 256..1024; 0/unset leaves Video setting intact):
+    assert(heap_shadow_map_size_override(NULL) == 0);
+    assert(heap_shadow_map_size_override("") == 0);
+    assert(heap_shadow_map_size_override("0") == 0);
+    assert(heap_shadow_map_size_override("-512") == 0);
+    assert(heap_shadow_map_size_override("abc") == 0);
+    assert(heap_shadow_map_size_override("128") == 256);
+    assert(heap_shadow_map_size_override("256") == 256);
+    assert(heap_shadow_map_size_override("512") == 512);
+    assert(heap_shadow_map_size_override("768") == 768);
+    assert(heap_shadow_map_size_override("1024") == 1024);
+    assert(heap_shadow_map_size_override("2048") == 1024);
+
+    // 13c. SGSR 1 shoulder-only smooth invertible HDR knee (0..0.85 exact identity, >0.85 monotonic & invertible):
+    {
+        const float midtones[] = {0.0f, 0.05f, 0.25f, 0.5f, 0.75f, 0.8499f, 0.85f};
+        for (size_t i = 0; i < sizeof(midtones) / sizeof(midtones[0]); i++) {
+            float v = midtones[i];
+            assert(heap_sgsr1_knee_tm(v) == v);
+            assert(heap_sgsr1_knee_inv(v) == v);
+        }
+        const float hdr_vals[] = {0.86f, 0.90f, 1.0f, 1.5f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f};
+        float prev_tm = 0.85f;
+        for (size_t i = 0; i < sizeof(hdr_vals) / sizeof(hdr_vals[0]); i++) {
+            float v = hdr_vals[i];
+            float tm = heap_sgsr1_knee_tm(v);
+            assert(tm > prev_tm && tm < 1.0f);
+            prev_tm = tm;
+            float rec = heap_sgsr1_knee_inv(tm);
+            float rel_err = (rec - v) / v;
+            assert(rel_err > -1e-4f && rel_err < 1e-4f);
+        }
+        // RGB vector round-trip preserves chromaticity on both midtones (exact) and bright HDR highlights:
+        float rgb_mid[3] = {0.20f, 0.65f, 0.80f}, tm_mid[3], inv_mid[3];
+        heap_sgsr1_knee_tm_rgb(rgb_mid, tm_mid);
+        assert(tm_mid[0] == rgb_mid[0] && tm_mid[1] == rgb_mid[1] && tm_mid[2] == rgb_mid[2]);
+        heap_sgsr1_knee_inv_rgb(tm_mid, inv_mid);
+        assert(inv_mid[0] == rgb_mid[0] && inv_mid[1] == rgb_mid[1] && inv_mid[2] == rgb_mid[2]);
+
+        float rgb_hdr[3] = {4.5f, 2.25f, 0.9f}, tm_hdr[3], inv_hdr[3];
+        heap_sgsr1_knee_tm_rgb(rgb_hdr, tm_hdr);
+        assert(tm_hdr[0] > 0.85f && tm_hdr[0] < 1.0f);
+        assert(near_f(tm_hdr[1] / tm_hdr[0], 0.5f));
+        assert(near_f(tm_hdr[2] / tm_hdr[0], 0.2f));
+        heap_sgsr1_knee_inv_rgb(tm_hdr, inv_hdr);
+        assert(near_f(inv_hdr[0], rgb_hdr[0]) && near_f(inv_hdr[1], rgb_hdr[1]) && near_f(inv_hdr[2], rgb_hdr[2]));
+
+        // Adaptive 2x2 clamp relaxation: 0.15 on midtones (<=0.85), smoothly tightens to 0.0 on bright HDR (>=1.0):
+        assert(near_f(heap_sgsr1_hdr_clamp_relax(0.50f), 0.15f));
+        assert(near_f(heap_sgsr1_hdr_clamp_relax(0.85f), 0.15f));
+        assert(near_f(heap_sgsr1_hdr_clamp_relax(0.925f), 0.075f));
+        assert(near_f(heap_sgsr1_hdr_clamp_relax(1.00f), 0.0f));
+        assert(near_f(heap_sgsr1_hdr_clamp_relax(8.00f), 0.0f));
+    }
+
+    // 13d. LARECOMP_S2NFG_TARGET_FPS=30 fill-mode gating, display refresh request, & alpha clamping:
+    {
+        assert(heap_s2nfg_target_fps(NULL) == 0);
+        assert(heap_s2nfg_target_fps("") == 0);
+        assert(heap_s2nfg_target_fps("0") == 0);
+        assert(heap_s2nfg_target_fps("-30") == 0);
+        assert(heap_s2nfg_target_fps("abc") == 0);
+        assert(heap_s2nfg_target_fps("10") == 20);
+        assert(heap_s2nfg_target_fps("20") == 20);
+        assert(heap_s2nfg_target_fps("30") == 30);
+        assert(heap_s2nfg_target_fps("60") == 60);
+        assert(heap_s2nfg_target_fps("240") == 120);
+
+        double iv30 = heap_s2nfg_target_interval_ns(30);
+        assert(iv30 > 33333000.0 && iv30 < 33334000.0);
+        assert(near_f(heap_s2nfg_window_want_fps(30, 60), 0.0f));   // don't force 60 fps content
+        assert(near_f(heap_s2nfg_window_want_fps(0, 60), 60.0f));   // existing behavior preserved
+        assert(near_f(heap_s2nfg_window_want_fps(45, 60), 45.0f));
+
+        const uint64_t vsync60 = 16666667ull;
+        double alpha = 0.0;
+        uint64_t hold = 0;
+        bool no_room = false;
+        // At target_fps=30, skip completely whenever real frame interval <= 36.0 ms:
+        assert(heap_s2nfg_should_generate(33333333.0, vsync60, 30, true, &alpha, &hold, &no_room) == false);
+        assert(no_room == true);
+        assert(heap_s2nfg_should_generate(36000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == false);
+        assert(no_room == true);
+        // During dips (> 36.0 ms), emit 1 fill frame with clamped extrapolation alpha <= 0.55:
+        assert(heap_s2nfg_should_generate(38000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
+        assert(alpha <= 0.550001 && alpha >= 0.25 && hold == (uint64_t)(38000000.0 * alpha));
+        assert(heap_s2nfg_should_generate(50000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
+        assert(alpha <= 0.550001 && alpha >= 0.549999);
+        assert(heap_s2nfg_should_generate(66666667.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
+        assert(alpha > 0.499 && alpha < 0.501);
+        assert(heap_s2nfg_should_generate(100000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
+        assert(alpha > 0.333 && alpha < 0.334);
+        assert(heap_s2nfg_should_generate(200000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
+        assert(alpha >= 0.249999 && alpha <= 0.250001);
+        // Uncapped (target_fps=0) preserves existing 30 -> 60 FPS behavior:
+        assert(heap_s2nfg_should_generate(33333333.0, vsync60, 0, true, &alpha, &hold, &no_room) == true);
+        assert(alpha == 0.5);
+        assert(heap_s2nfg_should_generate(22000000.0, vsync60, 0, true, &alpha, &hold, &no_room) == false);
+        assert(no_room == true);
+    }
+
+    // 13e. Huge >= 8 MB texture GOB-aligned band partitioning & coalescing (e.g. 5120x5120 fmt 0x49):
+    {
+        assert(heap_huge_band_count(10u) == 10u);
+        assert(heap_huge_band_count(64u) == (uint32_t)HEAP_HUGE_BANDS_MAX);
+        uint32_t y0[HEAP_HUGE_BANDS_MAX], rh[HEAP_HUGE_BANDS_MAX];
+        // Single dirty band (band 3 of 10, gob_rows=128, hb=1280): uploads 128 block rows (1280 KB vs 17386 KB):
+        int n = heap_huge_bands_coalesce_dirty(1u << 3, 10u, 10u, 128u, 1280u, y0, rh);
+        assert(n == 1 && y0[0] == 384u && rh[0] == 128u);
+        // Adjacent bands 2+3 coalesce, band 8 separate:
+        n = heap_huge_bands_coalesce_dirty((1u << 2) | (1u << 3) | (1u << 8), 10u, 10u, 128u, 1280u, y0, rh);
+        assert(n == 2 && y0[0] == 256u && rh[0] == 256u && y0[1] == 1024u && rh[1] == 128u);
+    }
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 128/330/1700/800 + draw_rebound + far_plane + shadow_map_size + half_tex_min_dim + sgsr1_shoulder_knee + s2nfg_target_fps + huge_bands, snap_large)\n");
     return 0;
 }

@@ -1030,3 +1030,263 @@ static inline bool heap_vk_format_is_hdr_float(int vk_fmt) {
 static inline bool heap_sgsr1_hdr_tm_active(int vk_fmt, const char *env_val) {
     return heap_sgsr1_hdr_tm_env_on(env_val) && heap_vk_format_is_hdr_float(vk_fmt);
 }
+
+// SGSR 1 shoulder-only smooth invertible HDR knee (knee = 0.85):
+//   - Values <= 0.85 pass through 100% linear untouched (full ground/foliage midtone contrast for edge detection).
+//   - Only highlights > 0.85 compress smoothly (C1 continuous, slope 1.0 at knee) into (0.85, 1.0).
+//   - Inverse restores > 0.85 back to linear HDR (clamped <= 0.9995 to prevent singularity).
+#define HEAP_SGSR1_HDR_KNEE      0.85f
+#define HEAP_SGSR1_HDR_SHOULDER  0.15f
+#define HEAP_SGSR1_HDR_MAX_TM    0.9995f
+#define HEAP_SGSR1_MIDTONE_RELAX 0.15f
+
+static inline float heap_sgsr1_knee_tm(float v) {
+    float p = v > 0.0f ? v : 0.0f;
+    if (p <= HEAP_SGSR1_HDR_KNEE) return p;
+    float d = p - HEAP_SGSR1_HDR_KNEE;
+    return HEAP_SGSR1_HDR_KNEE + d / (1.0f + d / HEAP_SGSR1_HDR_SHOULDER);
+}
+
+static inline float heap_sgsr1_knee_inv(float v) {
+    float p = v > 0.0f ? v : 0.0f;
+    if (p <= HEAP_SGSR1_HDR_KNEE) return p;
+    float mc = p < HEAP_SGSR1_HDR_MAX_TM ? p : HEAP_SGSR1_HDR_MAX_TM;
+    float d = mc - HEAP_SGSR1_HDR_KNEE;
+    float denom = 1.0f - d / HEAP_SGSR1_HDR_SHOULDER;
+    if (denom < 1e-4f) denom = 1e-4f;
+    return HEAP_SGSR1_HDR_KNEE + d / denom;
+}
+
+static inline void heap_sgsr1_knee_tm_rgb(const float in[3], float out[3]) {
+    float r = in[0] > 0.0f ? in[0] : 0.0f;
+    float g = in[1] > 0.0f ? in[1] : 0.0f;
+    float b = in[2] > 0.0f ? in[2] : 0.0f;
+    float m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    if (m <= HEAP_SGSR1_HDR_KNEE) {
+        out[0] = r; out[1] = g; out[2] = b;
+        return;
+    }
+    float mt = heap_sgsr1_knee_tm(m);
+    float s = mt / m;
+    out[0] = r * s; out[1] = g * s; out[2] = b * s;
+}
+
+static inline void heap_sgsr1_knee_inv_rgb(const float in[3], float out[3]) {
+    float r = in[0] > 0.0f ? in[0] : 0.0f;
+    float g = in[1] > 0.0f ? in[1] : 0.0f;
+    float b = in[2] > 0.0f ? in[2] : 0.0f;
+    float m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    if (m <= HEAP_SGSR1_HDR_KNEE) {
+        out[0] = r; out[1] = g; out[2] = b;
+        return;
+    }
+    float ml = heap_sgsr1_knee_inv(m);
+    float s = ml / m;
+    out[0] = r * s; out[1] = g * s; out[2] = b * s;
+}
+
+// Anti-ringing clamp relaxation factor for SGSR 1 HDR mode:
+//   - Returns 0.15 on pure midtones (max_2x2 <= 0.85) so normal sharpening overshoot is preserved.
+//   - Smoothly tightens to 0.0 (strict 2x2 min/max clamp) as max_2x2 reaches 1.0+ on bright sky/sun/cloud edges.
+static inline float heap_sgsr1_hdr_clamp_relax(float max_2x2) {
+    float t = (max_2x2 - HEAP_SGSR1_HDR_KNEE) / HEAP_SGSR1_HDR_SHOULDER;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return HEAP_SGSR1_MIDTONE_RELAX * (1.0f - t);
+}
+
+// Low-RAM half-size mip-0 skip threshold (LARECOMP_HALF_TEX_MIN_DIM):
+//   - Unset/empty/invalid: default 1024 px (keeps small/medium tiled world & terrain textures < 1024 at full mip 0).
+//   - "0" (or <= 0): disables mip-1 halving completely for A/B testing.
+//   - Positive integer: clamped to 128..16384 px.
+enum {
+    HEAP_HALF_TEX_MIN_DIM_DEFAULT = 1024,
+    HEAP_HALF_TEX_MIN_DIM_FLOOR = 128,
+    HEAP_HALF_TEX_MIN_DIM_CEIL = 16384,
+    HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM = 1024,
+};
+
+static inline uint32_t heap_half_tex_min_dim(const char *env_val) {
+    if (!env_val || !*env_val) return (uint32_t)HEAP_HALF_TEX_MIN_DIM_DEFAULT;
+    char *end = NULL;
+    long v = strtol(env_val, &end, 10);
+    if (end == env_val) return (uint32_t)HEAP_HALF_TEX_MIN_DIM_DEFAULT;
+    if (v <= 0) return 0u;
+    if (v < HEAP_HALF_TEX_MIN_DIM_FLOOR) v = HEAP_HALF_TEX_MIN_DIM_FLOOR;
+    if (v > HEAP_HALF_TEX_MIN_DIM_CEIL) v = HEAP_HALF_TEX_MIN_DIM_CEIL;
+    return (uint32_t)v;
+}
+
+// Normal-map / terrain height / splat formats kept at full mip 0 (up to 1024 px) under RAM saving so
+// tangent-space lighting and terrain blending do not smear into a muddy/paper-filtered look.
+static inline bool heap_tex_is_normal_or_terrain_fmt(uint32_t nvn_fmt) {
+    switch (nvn_fmt) {
+    case 0x02u: // R8_SNORM
+    case 0x06u: // R16_UNORM (terrain height)
+    case 0x07u: // R16_SNORM
+    case 0x0Du: // R8G8_UNORM
+    case 0x0Eu: // R8G8_SNORM
+    case 0x0Fu: // R8G8_UINT
+    case 0x10u: // R8G8_SINT
+    case 0x12u: // R16G16_UNORM
+    case 0x13u: // R16G16_SNORM
+    case 0x26u: // R8G8B8A8_SNORM
+    case 0x2Bu: // R16G16B16A16_SNORM
+    case 0x49u: // BC4_UNORM (terrain height/splat/mask)
+    case 0x4Au: // BC4_SNORM (signed height/normal mask)
+    case 0x4Bu: // BC5_UNORM (2-channel normal/splat)
+    case 0x4Cu: // BC5_SNORM (signed tangent-space normal map)
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline bool heap_tex_should_half_skip(bool half_enabled, uint32_t min_dim, uint32_t nvn_fmt,
+                                             bool compressed, bool is_depth, uint8_t rs_group, uint32_t flags,
+                                             bool is_2d, uint32_t samples, uint32_t levels, uint32_t layout_levels,
+                                             uint32_t tw, uint32_t th) {
+    if (!half_enabled || min_dim == 0u || !compressed || is_depth || rs_group != 0u) return false;
+    if ((flags & (8u | 0x50u)) != 0u || !is_2d || samples != 1u || levels < 2u || layout_levels < 2u) return false;
+    if (tw < 128u || th < 128u) return false;
+    uint32_t max_dim = tw > th ? tw : th;
+    if (max_dim < min_dim) return false;
+    if (heap_tex_is_normal_or_terrain_fmt(nvn_fmt) && max_dim <= (uint32_t)HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM)
+        return false;
+    return true;
+}
+
+// Preserves game maxAnisotropy (clamped only to device limit / 16.0; never degraded under low RAM).
+static inline float heap_sampler_max_anisotropy(float game_aniso, float dev_limit) {
+    if (game_aniso <= 1.0f) return 1.0f;
+    float cap = dev_limit >= 1.0f ? (dev_limit < 16.0f ? dev_limit : 16.0f) : 16.0f;
+    return game_aniso < cap ? game_aniso : cap;
+}
+
+// Optional LARECOMP_SHADOW_MAP_SIZE override (integer pixels, clamped 256..1024; 0 or unset leaves Video setting intact).
+enum {
+    HEAP_SHADOW_MAP_SIZE_MIN = 256,
+    HEAP_SHADOW_MAP_SIZE_MAX = 1024,
+};
+
+static inline int heap_shadow_map_size_override(const char *env_val) {
+    if (!env_val || !*env_val) return 0;
+    char *end = NULL;
+    long v = strtol(env_val, &end, 10);
+    if (end == env_val || v <= 0) return 0;
+    if (v < HEAP_SHADOW_MAP_SIZE_MIN) v = HEAP_SHADOW_MAP_SIZE_MIN;
+    if (v > HEAP_SHADOW_MAP_SIZE_MAX) v = HEAP_SHADOW_MAP_SIZE_MAX;
+    return (int)v;
+}
+
+// Optional S2NFG output frame-rate cap (LARECOMP_S2NFG_TARGET_FPS: 0/unset = existing behavior; >0 clamped 20..120).
+// When target_fps <= 30, enters 30 FPS fill-mode: skips generation completely whenever real frame interval <= 36.0 ms,
+// and during dips (> 36.0 ms) emits at most 1 extrapolated fill frame per real frame with clamped alpha <= 0.55.
+enum {
+    HEAP_S2NFG_TARGET_FPS_MIN = 20,
+    HEAP_S2NFG_TARGET_FPS_MAX = 120,
+    HEAP_S2NFG_FILL30_MAX_FPS = 30,
+};
+#define HEAP_S2NFG_FILL30_SKIP_DT_NS 36000000.0
+#define HEAP_S2NFG_FILL30_MAX_ALPHA  0.55
+#define HEAP_S2NFG_FILL30_MIN_ALPHA  0.25
+
+static inline int heap_s2nfg_target_fps(const char *env_val) {
+    if (!env_val || !*env_val) return 0;
+    char *end = NULL;
+    long v = strtol(env_val, &end, 10);
+    if (end == env_val || v <= 0) return 0;
+    if (v < HEAP_S2NFG_TARGET_FPS_MIN) v = HEAP_S2NFG_TARGET_FPS_MIN;
+    if (v > HEAP_S2NFG_TARGET_FPS_MAX) v = HEAP_S2NFG_TARGET_FPS_MAX;
+    return (int)v;
+}
+
+static inline double heap_s2nfg_target_interval_ns(int target_fps) {
+    return target_fps > 0 ? (1e9 / (double)target_fps) : 0.0;
+}
+
+static inline float heap_s2nfg_window_want_fps(int target_fps, int default_want_fps) {
+    if (target_fps <= 0) return (float)default_want_fps;
+    if (target_fps <= HEAP_S2NFG_FILL30_MAX_FPS) return 0.0f;  // let Android stay on default refresh instead of forcing 60 fps
+    return (float)target_fps;
+}
+
+static inline bool heap_s2nfg_should_generate(double dt_ns, uint64_t vsync_ns, int target_fps, bool after,
+                                              double *out_alpha, uint64_t *out_hold_ns, bool *out_no_room) {
+    if (out_no_room) *out_no_room = false;
+    if (dt_ns <= 0.0) return false;
+    double target_ns = heap_s2nfg_target_interval_ns(target_fps);
+    if (target_fps > 0 && target_fps <= HEAP_S2NFG_FILL30_MAX_FPS) {
+        if (dt_ns <= HEAP_S2NFG_FILL30_SKIP_DT_NS) {
+            if (out_no_room) *out_no_room = true;
+            return false;
+        }
+        if (vsync_ns && dt_ns / (double)vsync_ns < 1.9) {
+            if (out_no_room) *out_no_room = true;
+            return false;
+        }
+        double alpha = after ? (target_ns / dt_ns) : 0.5;
+        if (after) {
+            if (alpha > HEAP_S2NFG_FILL30_MAX_ALPHA) alpha = HEAP_S2NFG_FILL30_MAX_ALPHA;
+            if (alpha < HEAP_S2NFG_FILL30_MIN_ALPHA) alpha = HEAP_S2NFG_FILL30_MIN_ALPHA;
+        }
+        if (out_alpha) *out_alpha = alpha;
+        if (out_hold_ns) *out_hold_ns = (uint64_t)(dt_ns * alpha);
+        return true;
+    }
+    double pace_ns = (double)vsync_ns;
+    if (target_ns > pace_ns) pace_ns = target_ns;
+    if (pace_ns > 0.0 && dt_ns / pace_ns < 1.9) {
+        if (out_no_room) *out_no_room = true;
+        return false;
+    }
+    if (out_alpha) *out_alpha = 0.5;
+    if (out_hold_ns) *out_hold_ns = (uint64_t)(dt_ns * 0.5);
+    return true;
+}
+
+// GOB-aligned horizontal band partitioning for huge >= 8 MB block-linear CPU-written textures (e.g. 5120x5120 fmt 0x49).
+enum {
+    HEAP_HUGE_BANDS_MAX = 32,
+    HEAP_HUGE_MIPS_MAX = 16,
+};
+
+static inline uint32_t heap_huge_band_count(uint32_t num_block_rows) {
+    if (num_block_rows <= 1u) return num_block_rows;
+    return num_block_rows <= (uint32_t)HEAP_HUGE_BANDS_MAX ? num_block_rows : (uint32_t)HEAP_HUGE_BANDS_MAX;
+}
+
+static inline void heap_huge_band_block_rows(uint32_t band_idx, uint32_t nbands, uint32_t num_block_rows,
+                                             uint32_t *out_by0, uint32_t *out_by1) {
+    uint32_t by0 = (uint32_t)(((uint64_t)band_idx * num_block_rows) / nbands);
+    uint32_t by1 = (uint32_t)(((uint64_t)(band_idx + 1u) * num_block_rows) / nbands);
+    if (out_by0) *out_by0 = by0;
+    if (out_by1) *out_by1 = by1;
+}
+
+static inline int heap_huge_bands_coalesce_dirty(uint32_t dirty_mask, uint32_t nbands, uint32_t num_block_rows,
+                                                 uint32_t gob_rows, uint32_t hb,
+                                                 uint32_t out_y0[HEAP_HUGE_BANDS_MAX],
+                                                 uint32_t out_rh[HEAP_HUGE_BANDS_MAX]) {
+    if (!dirty_mask || !nbands || !num_block_rows || !gob_rows || !hb || !out_y0 || !out_rh) return 0;
+    if (nbands > (uint32_t)HEAP_HUGE_BANDS_MAX) nbands = (uint32_t)HEAP_HUGE_BANDS_MAX;
+    int n = 0;
+    for (uint32_t k = 0; k < nbands; k++) {
+        if (!(dirty_mask & (1u << k))) continue;
+        uint32_t by0 = 0, by1 = 0;
+        heap_huge_band_block_rows(k, nbands, num_block_rows, &by0, &by1);
+        uint32_t y0 = by0 * gob_rows;
+        uint32_t y1 = by1 * gob_rows;
+        if (y0 >= hb) continue;
+        if (y1 > hb) y1 = hb;
+        if (y0 >= y1) continue;
+        if (n > 0 && y0 <= out_y0[n - 1] + out_rh[n - 1]) {
+            if (y1 > out_y0[n - 1] + out_rh[n - 1]) out_rh[n - 1] = y1 - out_y0[n - 1];
+        } else {
+            out_y0[n] = y0;
+            out_rh[n] = y1 - y0;
+            n++;
+        }
+    }
+    return n;
+}

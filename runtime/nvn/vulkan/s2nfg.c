@@ -31,6 +31,7 @@
 // apart are then what the phone has at 30 fps, and the one between or after them is the generated frame's truth.
 #include "s2nfg.h"
 #include "s2nsr.h"
+#include "heap_vb_policy.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -200,6 +201,11 @@ bool vk_nfg_after(void) {
     if (mode < 0) mode = envf("LARECOMP_S2NFG_MODE", 0) != 0;
     return !mode;
 }
+int vk_nfg_target_fps(void) {
+    static int target = -1;
+    if (target < 0) target = heap_s2nfg_target_fps(getenv("LARECOMP_S2NFG_TARGET_FPS"));
+    return target;
+}
 
 static bool fail(const char *why) {
     S.state = -1;
@@ -301,6 +307,10 @@ static bool ready(void) {
     S.state = 1;
     LOG("[s2nfg] ready in %.1f ms: %s\n", (plat_now_ns() - t0) / 1e6,
         vk_nfg_after() ? "extrapolation (the generated frame after the game's)" : "interpolation (before it, a frame of latency)");
+    int tfps = vk_nfg_target_fps();
+    if (tfps > 0)
+        LOG("[s2nfg] target capped at %d fps (interval %.2f ms, LARECOMP_S2NFG_TARGET_FPS)\n",
+            tfps, 1000.0 / (double)tfps);
     return true;
 }
 
@@ -698,16 +708,24 @@ static int generate(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint6
     if (o->color.width != n->color.width || o->color.height != n->color.height || o->swz != n->swz || o->sep != n->sep || o->zo != n->zo || o->yup != n->yup)
         return none(NG_SIZE);
     if (!dt) return none(NG_PACE);
-    // (one image a refresh: 30 fps on 60 Hz leaves room for one more, 45 doesn't; device.c asks for a faster refresh)
-    if (vsync_ns && dt / (double)vsync_ns < 1.9) { S.no_room = 1; return none(NG_ROOM); }
+    bool after = vk_nfg_after();
+    int tfps = vk_nfg_target_fps();
+    double alpha = 0.5;
+    uint64_t calc_hold = 0;
+    bool no_room = false;
+    // (one image a refresh: 30 fps on 60 Hz leaves room for one more, 45 doesn't; device.c asks for a faster refresh.
+    // With LARECOMP_S2NFG_TARGET_FPS <= 30, skip whenever dt <= 36 ms and emit at most 1 fill frame with alpha <= 0.55.)
+    if (!heap_s2nfg_should_generate(dt, vsync_ns, tfps, after, &alpha, &calc_hold, &no_room)) {
+        if (no_room) S.no_room = 1;
+        return none(no_room ? NG_ROOM : NG_PACE);
+    }
     // The two frames of one camera that moved: 8 m or 35 degrees in a frame is another place or another camera
     if (cam_cut(&n->view, &o->view, 8, 0.6)) return none(NG_CUT);
-    bool after = vk_nfg_after();
     CamM4 g;
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) {
             double a = n->vp.m[i][j], b = o->vp.m[i][j];
-            g.m[i][j] = after ? a + 0.5 * (a - b) : 0.5 * (a + b);
+            g.m[i][j] = after ? a + alpha * (a - b) : 0.5 * (a + b);
         }
     static float strength, move, diff;
     static int guard = -1, dbg;
@@ -725,10 +743,11 @@ static int generate(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint6
     P.pc = pc, P.n = n, P.o = o, P.full = n->sep ? game : &n->color, P.on = true;
     if (!after) vk_nfg_record();
     *gen = &S.out;
-    *hold_ns = (uint64_t)(dt / 2);
+    *hold_ns = calc_hold;
     if (!S.generating) {
         static int nlog;
-        if (nlog++ < 20) LOG("[s2nfg] generating (game frame interval %.1f ms, screen %.1f ms)\n", dt / 1e6, vsync_ns / 1e6);
+        double screen_ms = tfps > 0 ? (1000.0 / (double)tfps) : (vsync_ns / 1e6);
+        if (nlog++ < 20) LOG("[s2nfg] generating (game frame interval %.1f ms, screen %.1f ms)\n", dt / 1e6, screen_ms);
     }
     S.generating = 1;
     S.gens++;

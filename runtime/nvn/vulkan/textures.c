@@ -733,25 +733,32 @@ VkFormat vk_view_format(NvnTexture *t, VkFormat vf) {
 
 static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t rs_group, uint32_t tw, uint32_t th,
                                 uint32_t levels, uint32_t samples) {
-    // Low RAM (exec.c vk_low_ram, or LARECOMP_HALF_TEXTURES=1 / 0): a mipmapped texture the game only samples starts
-    // at its second level - a quarter of the memory. A 4 GB tablet ran out of memory loading the world with 330 MB
-    // of textures on the GPU (Galaxy Tab A9+, 2026-11-08). Not render targets, linear or small ones.
+    // Low RAM (exec.c vk_low_ram, or LARECOMP_HALF_TEXTURES=1 / 0): skip mip 0 only on huge compressed color textures
+    // (>= LARECOMP_HALF_TEX_MIN_DIM, default 1024; 0 disables halving). Small/medium tiled terrain textures stay at
+    // full mip 0, and BC5 / BC4 / RG8 / SNORM normal & terrain height/splat maps stay at full mip 0 up to 1024 px.
     static int half = -1;
+    static uint32_t min_dim = HEAP_HALF_TEX_MIN_DIM_DEFAULT;
     if (half < 0) {
         extern bool vk_low_ram(void);
         const char *e = getenv("LARECOMP_HALF_TEXTURES");
         half = e ? atoi(e) != 0 : vk_low_ram();
-        if (half) LOG("[vk] textures from their second level (half size): low RAM\n");
+        min_dim = heap_half_tex_min_dim(getenv("LARECOMP_HALF_TEX_MIN_DIM"));
+        if (half) {
+            if (min_dim > 0) {
+                LOG("[vk] textures from their second level (half size): low RAM\n");
+                LOG("[vk] half-size mip skip threshold: >= %u px (normal maps kept full, LARECOMP_HALF_TEX_MIN_DIM)\n",
+                    min_dim);
+            } else {
+                LOG("[vk] half-size mip skip threshold: >= 0 px (disabled, normal maps kept full, LARECOMP_HALF_TEX_MIN_DIM)\n");
+            }
+        }
     }
     bool depthfmt = renderer_format_is_depth(t->format);
-    // Only block-compressed ones (BC / ASTC: colours, materials, most of the memory): an uncompressed one may be data
-    // a shader reads texel by texel - the terrain's heights (R16, 1024x1024x8) at half size left the ground around
-    // Link missing (Galaxy Tab A9+, 2026-11-13).
     bool compressed = t->layout.fmt && t->layout.fmt->bw > 1;
-    if (half && compressed && !depthfmt && rs_group == RS_NONE && !(t->flags & (8 | 0x50)) && type == VK_IMAGE_TYPE_2D &&
-        samples == 1 && levels >= 2 && t->layout.levels >= 2 && tw >= 128 && th >= 128)
-        return 1;
-    return 0;
+    return heap_tex_should_half_skip(half != 0, min_dim, t->format, compressed, depthfmt, rs_group, t->flags,
+                                     type == VK_IMAGE_TYPE_2D, samples, levels, t->layout.levels, tw, th)
+               ? 1
+               : 0;
 }
 
 static uint64_t tex_est_image_bytes(const NvnTexture *t, uint32_t tw, uint32_t th, uint32_t depth,
@@ -1534,6 +1541,17 @@ typedef struct TexDirtyLevels {
     struct { uint32_t l0, l1, x0, y0, x1, y1; } lv[CW_MAX_LEVELS];
 } TexDirtyLevels;
 
+typedef struct TexHugeBands {
+    bool valid;
+    uint8_t base_lv;
+    uint8_t nbands;
+    uint8_t levels;
+    uint32_t num_block_rows;
+    uint32_t gob_rows;
+    uint64_t band_hash[HEAP_HUGE_BANDS_MAX];
+    uint64_t mip_hash[HEAP_HUGE_MIPS_MAX];
+} TexHugeBands;
+
 static void tex_cw_clear(TexBackend *b) {
     pthread_mutex_lock(&cw_mu);
     b->cw = 0;
@@ -1596,6 +1614,7 @@ static uint64_t evict_texture_entry(TexBackend *b) {
     b->font_slice_valid = false;
     b->font_slice_cursor = 0;
     b->cw_partial_managed = false;
+    if (b->huge_bands) b->huge_bands->valid = false;
     tex_cw_clear(b);
     __atomic_store_n(&b->cpu_texels_dirty, 0, __ATOMIC_RELEASE);
     return ab;
@@ -1832,6 +1851,7 @@ void backend_texture_destroyed(NvnTexture *t) {
     tex_check_forget(b);
     tex_cw_clear(b);
     free(b->cw_extra);
+    free(b->huge_bands);
     free(b->pending_rgba);
     free(b);
     t->backend = NULL;
@@ -2155,6 +2175,7 @@ static void texture_trace_record(int kind, uint64_t source, uint64_t upload, uin
 // LARECOMP_TEX_HASH_THREADS=0: one piece always.
 #include <semaphore.h>
 enum { HASH_PARTS = 4, HASH_PAR_MIN = 2 << 20 };
+typedef struct { uint64_t off, len; } TexHashRange;
 static struct {
     pthread_t th;
     sem_t go;
@@ -2162,7 +2183,9 @@ static struct {
     uint64_t n, h;
     uint64_t total;
     uint64_t *slices;
-    uint8_t s0, s1;
+    const TexHashRange *ranges;
+    uint64_t *range_out;
+    uint8_t s0, s1, stride;
 } hash_job[HASH_PARTS - 1];
 static sem_t hash_done;
 static int hash_par = -1;
@@ -2172,7 +2195,16 @@ static void *hash_worker(void *arg) {
     vk_fp_thread("vk-hash");
     for (;;) {
         sem_wait(&hash_job[i].go);
-        if (hash_job[i].slices) {
+        if (hash_job[i].ranges) {
+            const TexHashRange *rg = hash_job[i].ranges;
+            uint64_t *out = hash_job[i].range_out;
+            const uint8_t *base = hash_job[i].p;
+            uint8_t step = hash_job[i].stride ? hash_job[i].stride : 1u;
+            for (uint8_t s = hash_job[i].s0; s < hash_job[i].s1; s = (uint8_t)(s + step))
+                out[s] = rg[s].len ? tex_hash_full(base + rg[s].off, rg[s].len) : 0ull;
+            hash_job[i].ranges = NULL;
+            hash_job[i].range_out = NULL;
+        } else if (hash_job[i].slices) {
             uint64_t *out = hash_job[i].slices;
             const uint8_t *base = hash_job[i].p;
             uint64_t total = hash_job[i].total;
@@ -2215,6 +2247,7 @@ static uint64_t tex_hash_big(const uint8_t *p, uint64_t n) {
     if (!hash_par || n < HASH_PAR_MIN || pthread_mutex_trylock(&hash_mu)) return hash_par && n >= HASH_PAR_MIN ? tex_hash_big_alone(p, n) : tex_hash_full(p, n);
     uint64_t part = (n / HASH_PARTS) & ~63ull;
     for (int i = 0; i < HASH_PARTS - 1; i++) {
+        hash_job[i].ranges = NULL;
         hash_job[i].slices = NULL;
         hash_job[i].p = p + part * (i + 1);
         hash_job[i].n = i == HASH_PARTS - 2 ? n - part * (HASH_PARTS - 1) : part;
@@ -2314,6 +2347,7 @@ static uint64_t font_atlas_hash_all_slices(const uint8_t *mem, uint64_t total,
     if (hash_par && total >= HASH_PAR_MIN && pthread_mutex_trylock(&hash_mu) == 0) {
         const uint8_t per = (uint8_t)(HEAP_FONT_ATLAS_SLICES / HASH_PARTS);
         for (int i = 0; i < HASH_PARTS - 1; i++) {
+            hash_job[i].ranges = NULL;
             hash_job[i].p = mem;
             hash_job[i].total = total;
             hash_job[i].slices = slices;
@@ -2336,6 +2370,272 @@ static uint64_t font_atlas_hash_all_slices(const uint8_t *mem, uint64_t total,
         }
     }
     return heap_font_atlas_fold_slices(total, slices);
+}
+
+static void tex_hash_ranges_par(const uint8_t *mem, const TexHashRange *ranges, uint32_t count, uint64_t *out) {
+    tex_hash_pool_init_once();
+    if (hash_par && count >= (uint32_t)HASH_PARTS && count <= 255u && pthread_mutex_trylock(&hash_mu) == 0) {
+        for (int i = 0; i < HASH_PARTS - 1; i++) {
+            hash_job[i].slices = NULL;
+            hash_job[i].p = mem;
+            hash_job[i].ranges = ranges;
+            hash_job[i].range_out = out;
+            hash_job[i].s0 = (uint8_t)(i + 1);
+            hash_job[i].s1 = (uint8_t)count;
+            hash_job[i].stride = (uint8_t)HASH_PARTS;
+            sem_post(&hash_job[i].go);
+        }
+        for (uint32_t s = 0; s < count; s += (uint32_t)HASH_PARTS)
+            out[s] = ranges[s].len ? tex_hash_full(mem + ranges[s].off, ranges[s].len) : 0ull;
+        for (int i = 0; i < HASH_PARTS - 1; i++) sem_wait(&hash_done);
+        pthread_mutex_unlock(&hash_mu);
+    } else {
+        for (uint32_t s = 0; s < count; s++)
+            out[s] = ranges[s].len ? tex_hash_full(mem + ranges[s].off, ranges[s].len) : 0ull;
+    }
+}
+
+static bool tex_huge_bands_eligible(const NvnTexture *t, const TexBackend *b, const FormatInfo *fi, VkFmt mf,
+                                    bool linear, uint64_t total) {
+    if (total < (uint64_t)HEAP_TEX_HUGE_PARTIAL_MIN_BYTES || linear || !fi || !fi->bpb || fi->bpb == 3) return false;
+    if (t->layout.layers > 1 || b->layers != 1 || b->depth != 1 || t->depth > 1) return false;
+    if (b->aspect != VK_IMAGE_ASPECT_COLOR_BIT || b->tp > 0) return false;
+    if (b->astc_bw || mf.expand_rgb || vk_depth16_wide(t->format, b->format) || b->format != mf.vf) return false;
+#ifdef __ANDROID__
+    if (b->bc_vf) return false;
+#endif
+    if (b->scalable && (b->width != t->width || b->height != t->height)) return false;
+    if (b->skip >= t->layout.levels || b->levels < 1) return false;
+    uint32_t levels = t->layout.levels < b->levels + b->skip ? t->layout.levels : b->levels + b->skip;
+    if (levels > (uint32_t)HEAP_HUGE_MIPS_MAX) return false;
+    LevelLayout l0 = tegra_level(&t->layout, b->skip);
+    if (l0.d != 1 || !l0.wb || !l0.hb || l0.block_height_log2 > 5u || l0.block_depth_log2 != 0) return false;
+    uint32_t width_gobs = (l0.wb * fi->bpb + 63u) / 64u;
+    uint32_t gob_rows = 8u << l0.block_height_log2;
+    uint32_t num_block_rows = (l0.hb + gob_rows - 1u) / gob_rows;
+    if (!width_gobs || num_block_rows < 2u) return false;
+    uint64_t base_bytes = (uint64_t)num_block_rows * (uint64_t)width_gobs * (512ull << l0.block_height_log2);
+    if (l0.offset > total || base_bytes > total - l0.offset) return false;
+    return true;
+}
+
+static bool tex_huge_bands_compute(const NvnTexture *t, const TexBackend *b, const FormatInfo *fi,
+                                   const uint8_t *mem, uint64_t total, TexHugeBands *out) {
+    uint32_t base_lv = b->skip;
+    uint32_t levels = t->layout.levels < b->levels + b->skip ? t->layout.levels : b->levels + b->skip;
+    if (base_lv >= levels || levels > (uint32_t)HEAP_HUGE_MIPS_MAX) return false;
+    LevelLayout l0 = tegra_level(&t->layout, base_lv);
+    uint32_t width_gobs = (l0.wb * fi->bpb + 63u) / 64u;
+    uint32_t gob_rows = 8u << l0.block_height_log2;
+    uint32_t num_block_rows = (l0.hb + gob_rows - 1u) / gob_rows;
+    uint32_t nbands = heap_huge_band_count(num_block_rows);
+    uint64_t block_row_bytes = (uint64_t)width_gobs * (512ull << l0.block_height_log2);
+    if (!nbands || !block_row_bytes || nbands > (uint32_t)HEAP_HUGE_BANDS_MAX) return false;
+    TexHashRange ranges[HEAP_HUGE_BANDS_MAX + HEAP_HUGE_MIPS_MAX];
+    uint64_t hashes[HEAP_HUGE_BANDS_MAX + HEAP_HUGE_MIPS_MAX];
+    uint32_t count = 0;
+    for (uint32_t k = 0; k < nbands; k++) {
+        uint32_t by0 = 0, by1 = 0;
+        heap_huge_band_block_rows(k, nbands, num_block_rows, &by0, &by1);
+        uint64_t off = l0.offset + (uint64_t)by0 * block_row_bytes;
+        uint64_t len = (uint64_t)(by1 - by0) * block_row_bytes;
+        if (off > total || len > total - off) return false;
+        ranges[count++] = (TexHashRange){off, len};
+    }
+    for (uint32_t lv = base_lv + 1u; lv < levels; lv++) {
+        LevelLayout l = tegra_level(&t->layout, lv);
+        if (l.d != 1 || l.block_height_log2 > 5u || l.block_depth_log2 != 0) return false;
+        uint32_t wg = (l.wb * fi->bpb + 63u) / 64u;
+        uint32_t gr = 8u << l.block_height_log2;
+        uint32_t nbr = (l.hb + gr - 1u) / gr;
+        uint64_t msz = (uint64_t)nbr * (uint64_t)wg * (512ull << l.block_height_log2);
+        if (l.offset > total || msz > total - l.offset) return false;
+        ranges[count++] = (TexHashRange){l.offset, msz};
+    }
+    tex_hash_ranges_par(mem, ranges, count, hashes);
+    memset(out, 0, sizeof *out);
+    out->valid = true;
+    out->base_lv = (uint8_t)base_lv;
+    out->nbands = (uint8_t)nbands;
+    out->levels = (uint8_t)levels;
+    out->num_block_rows = num_block_rows;
+    out->gob_rows = gob_rows;
+    for (uint32_t k = 0; k < nbands; k++) out->band_hash[k] = hashes[k];
+    for (uint32_t lv = base_lv + 1u, idx = nbands; lv < levels; lv++, idx++) out->mip_hash[lv] = hashes[idx];
+    return true;
+}
+
+static void tex_huge_bands_seed(const NvnTexture *t, TexBackend *b, const FormatInfo *fi, VkFmt mf,
+                                bool linear, const uint8_t *mem, uint64_t total) {
+    if (!tex_huge_bands_eligible(t, b, fi, mf, linear, total)) {
+        if (b->huge_bands) b->huge_bands->valid = false;
+        return;
+    }
+    if (!b->huge_bands) b->huge_bands = calloc(1, sizeof *b->huge_bands);
+    if (b->huge_bands && !tex_huge_bands_compute(t, b, fi, mem, total, b->huge_bands))
+        b->huge_bands->valid = false;
+}
+
+static void tex_huge_bands_sync_region(const NvnTexture *t, TexBackend *b, const FormatInfo *fi,
+                                       uint32_t lv, uint32_t y0, uint32_t y1) {
+    TexHugeBands *hb = b->huge_bands;
+    if (!hb || !hb->valid || !t->addr) return;
+    uint64_t total = tegra_total_size(&t->layout);
+    const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
+    if (lv == hb->base_lv) {
+        LevelLayout l0 = tegra_level(&t->layout, lv);
+        uint32_t wg = (l0.wb * fi->bpb + 63u) / 64u;
+        uint64_t brb = (uint64_t)wg * (512ull << l0.block_height_log2);
+        for (uint32_t k = 0; k < hb->nbands; k++) {
+            uint32_t by0 = 0, by1 = 0;
+            heap_huge_band_block_rows(k, hb->nbands, hb->num_block_rows, &by0, &by1);
+            uint32_t ry0 = by0 * hb->gob_rows, ry1 = by1 * hb->gob_rows;
+            if (ry1 <= y0 || ry0 >= y1) continue;
+            uint64_t off = l0.offset + (uint64_t)by0 * brb;
+            uint64_t len = (uint64_t)(by1 - by0) * brb;
+            if (off <= total && len <= total - off)
+                hb->band_hash[k] = len ? tex_hash_full(mem + off, len) : 0ull;
+            else
+                hb->valid = false;
+        }
+    } else if (lv > hb->base_lv && lv < hb->levels) {
+        LevelLayout l = tegra_level(&t->layout, lv);
+        uint32_t wg = (l.wb * fi->bpb + 63u) / 64u;
+        uint32_t gr = 8u << l.block_height_log2;
+        uint32_t nbr = (l.hb + gr - 1u) / gr;
+        uint64_t msz = (uint64_t)nbr * (uint64_t)wg * (512ull << l.block_height_log2);
+        if (l.offset <= total && msz <= total - l.offset)
+            hb->mip_hash[lv] = msz ? tex_hash_full(mem + l.offset, msz) : 0ull;
+        else
+            hb->valid = false;
+    }
+}
+
+static bool tex_huge_bands_partial_update(NvnTexture *t, TexBackend *b, const FormatInfo *fi,
+                                          const uint8_t *mem, uint64_t total, uint64_t frame, bool fast) {
+    TexHugeBands *old = b->huge_bands;
+    if (!old || !old->valid) return false;
+    TexHugeBands cur;
+    if (!tex_huge_bands_compute(t, b, fi, mem, total, &cur)) {
+        old->valid = false;
+        return false;
+    }
+    if (cur.base_lv != old->base_lv || cur.nbands != old->nbands || cur.levels != old->levels ||
+        cur.num_block_rows != old->num_block_rows || cur.gob_rows != old->gob_rows) {
+        old->valid = false;
+        return false;
+    }
+    uint32_t dirty_bands = 0;
+    for (uint32_t k = 0; k < cur.nbands; k++) {
+        if (cur.band_hash[k] != old->band_hash[k]) dirty_bands |= (1u << k);
+    }
+    uint16_t dirty_mips = 0;
+    uint16_t all_mips = 0;
+    for (uint32_t lv = (uint32_t)cur.base_lv + 1u; lv < cur.levels; lv++) {
+        all_mips |= (uint16_t)(1u << lv);
+        if (cur.mip_hash[lv] != old->mip_hash[lv]) dirty_mips |= (uint16_t)(1u << lv);
+    }
+    uint32_t all_bands = cur.nbands >= 32u ? ~0u : ((1u << cur.nbands) - 1u);
+    if (dirty_bands == 0 && dirty_mips == 0) {
+        prof_tex_full++; prof_tex_full_bytes += total; if (b->dynamic) prof_tex_dyn++;
+        {
+            extern uint64_t drvt_tex_full[3], drvt_tex_full_bytes;
+            drvt_tex_full[2]++, drvt_tex_full_bytes += total;
+        }
+        b->full_frame = frame;
+        if (!fast) b->sample_hash = fnv_sample(mem, total);
+        else if (!b->dynamic) b->sample_hash = tex_hash_sample(mem, total);
+        if (b->dynamic && fast) {
+            if (b->same_run < 0xFFFF) b->same_run++;
+            b->dyn_sample = tex_hash_sample(mem, total);
+        }
+        prof_tex_same_bytes += total;
+        return true;
+    }
+    if (dirty_bands == all_bands && dirty_mips == all_mips) {
+        return false;  // every band & mip changed -> let normal full upload run and re-seed
+    }
+    prof_tex_full++; prof_tex_full_bytes += total; if (b->dynamic) prof_tex_dyn++;
+    {
+        extern uint64_t drvt_tex_full[3], drvt_tex_full_bytes;
+        drvt_tex_full[2]++, drvt_tex_full_bytes += total;
+    }
+    VkCommandBuffer cb = vk_upload_cmd();
+    uint64_t uploaded_bytes = 0;
+    if (dirty_bands) {
+        LevelLayout l0 = tegra_level(&t->layout, cur.base_lv);
+        uint32_t il = cur.base_lv - b->skip;
+        uint32_t row = l0.wb * fi->bpb;
+        uint32_t max_w = l0.w < level_w(b, il) ? l0.w : level_w(b, il);
+        uint32_t max_h = level_h(b, il);
+        uint32_t span_y0[HEAP_HUGE_BANDS_MAX], span_rh[HEAP_HUGE_BANDS_MAX];
+        int nspans = heap_huge_bands_coalesce_dirty(dirty_bands, cur.nbands, cur.num_block_rows,
+                                                    cur.gob_rows, l0.hb, span_y0, span_rh);
+        const uint8_t *src = mem + l0.offset;
+        for (int k = 0; k < nspans; k++) {
+            uint32_t y0 = span_y0[k], rh = span_rh[k];
+            uint32_t py = y0 * fi->bh;
+            if (py >= max_h || !rh) continue;
+            uint32_t ph = rh * fi->bh;
+            if (py + ph > max_h) ph = max_h - py;
+            uint64_t copy_sz = (uint64_t)row * rh;
+            VkSpan s = vk_transient(copy_sz, 16);
+            tegra_deswizzle_rows(src, s.ptr, l0.wb, l0.hb, y0, rh, fi->bpb, l0.block_height_log2);
+            VkBufferImageCopy rg = {.bufferOffset = s.off,
+                                    .bufferRowLength = l0.wb * fi->bw,
+                                    .bufferImageHeight = rh * fi->bh,
+                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, il, 0, 1},
+                                    .imageOffset = {0, (int32_t)py, 0},
+                                    .imageExtent = {max_w, ph, 1}};
+            vk_dl_note_upload((void *)b->image, max_w, ph, il);
+            vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+            texture_trace_record(TEX_TRACE_NATIVE, copy_sz, copy_sz, 0);
+            uploaded_bytes += copy_sz;
+        }
+    }
+    if (dirty_mips) {
+        for (uint32_t lv = (uint32_t)cur.base_lv + 1u; lv < cur.levels; lv++) {
+            if (!(dirty_mips & (uint16_t)(1u << lv))) continue;
+            LevelLayout l = tegra_level(&t->layout, lv);
+            uint32_t il = lv - b->skip;
+            uint32_t row = l.wb * fi->bpb;
+            uint64_t copy_sz = (uint64_t)row * l.hb;
+            uint32_t w = l.w < level_w(b, il) ? l.w : level_w(b, il);
+            uint32_t hh = l.h < level_h(b, il) ? l.h : level_h(b, il);
+            VkSpan s = vk_transient(copy_sz, 16);
+            tegra_deswizzle(mem + l.offset, s.ptr, l.wb, l.hb, 1, fi->bpb, l.block_height_log2, l.block_depth_log2);
+            VkBufferImageCopy rg = {.bufferOffset = s.off,
+                                    .bufferRowLength = l.wb * fi->bw,
+                                    .bufferImageHeight = l.hb * fi->bh,
+                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, il, 0, 1},
+                                    .imageExtent = {w, hh, 1}};
+            vk_dl_note_upload((void *)b->image, w, hh, il);
+            vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+            texture_trace_record(TEX_TRACE_NATIVE, copy_sz, copy_sz, 0);
+            uploaded_bytes += copy_sz;
+        }
+    }
+    *old = cur;
+    b->data_hash = 0;  // invalidated vs full-buffer hash so any future full-upload fallback never skips
+    b->full_frame = frame;
+    b->dynamic = true;
+    b->same_run = 0;
+    b->uploaded = true;
+    b->discarded = false;
+    b->cw_partial_managed = false;
+    tex_cw_clear(b);
+    __atomic_store_n(&b->cpu_texels_dirty, 0, __ATOMIC_RELEASE);
+    if (!fast) b->sample_hash = fnv_sample(mem, total);
+    else b->dyn_sample = tex_hash_sample(mem, total);
+    static bool logged_partial_band;
+    if (!logged_partial_band) {
+        logged_partial_band = true;
+        LOG("[tex] partial band upload on %ux%u fmt %#x (%llu KB instead of %llu KB)\n",
+            t->width, t->height, t->format,
+            (unsigned long long)((uploaded_bytes + 1023ull) >> 10),
+            (unsigned long long)(total >> 10));
+    }
+    return true;
 }
 
 static bool upload_texels_written_try(NvnTexture *t, TexBackend *b);
@@ -2642,6 +2942,12 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         uint64_t sh = fast ? tex_hash_sample(mem, total) : fnv_sample(mem, total);
         if (sh == b->sample_hash) return;
     }
+    // Partial GOB-aligned band upload for huge >= 8 MB CPU-written textures (e.g. 5120x5120 fmt 0x49):
+    // hashes per-band slices in parallel and uploads only dirty band(s)/mip(s) instead of all 17.4 MB synchronously.
+    if (b->uploaded && !font_atlas && !always_full && !restyle && !b->discarded &&
+        b->huge_bands && b->huge_bands->valid && tex_huge_bands_eligible(t, b, fi, mf, linear, total) &&
+        tex_huge_bands_partial_update(t, b, fi, mem, total, frame, fast))
+        return;
     prof_tex_full++; prof_tex_full_bytes += total; if (b->dynamic) prof_tex_dyn++;
     {   // (LARECOMP_DRV_TIMES' line: whole hashes by size - under 256 KB, to 2 MB, more - and bytes)
         extern uint64_t drvt_tex_full[3], drvt_tex_full_bytes;
@@ -2883,6 +3189,8 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
             if (tt_t0) tt_note_upload(t, b, (uint64_t)l.wb * l.hb * l.d, sz, (uint64_t)out_row * l.hb * l.d, SDL_GetTicksNS() - tt_t0);
         }
     }
+    if (!font_atlas && total >= (uint64_t)HEAP_TEX_HUGE_PARTIAL_MIN_BYTES)
+        tex_huge_bands_seed(t, b, fi, mf, linear, mem, total);
 #ifdef __ANDROID__
     // Give duplicate CPU guest texture pages back to the OS via MADV_PAGEOUT once uploaded to the GPU image.
     tex_try_pageout(t, b, total, linear, tracked, h, mem);
@@ -3010,6 +3318,8 @@ static void upload_texels_written_region(NvnTexture *t, TexBackend *b, VkCommand
         vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
         texture_trace_record(TEX_TRACE_NATIVE, row * hb, row * hb, 0);
     }
+    if (!linear && b->huge_bands && b->huge_bands->valid)
+        tex_huge_bands_sync_region(t, b, fi, lv, y0, y1);
 }
 
 static bool upload_texels_written_try(NvnTexture *t, TexBackend *b) {
@@ -4009,8 +4319,12 @@ static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare) {
     si.maxLod = d->lod_max > 1000 ? VK_LOD_CLAMP_NONE : d->lod_max;
     if (mf <= 1) si.maxLod = si.minLod + 0.25f;  // not mipmapped: stay on the base level
     if (si.maxLod < si.minLod) si.maxLod = si.minLod;
+    // Preserve game mipLodBias and anisotropic filtering under low RAM (never add positive LOD bias or degrade aniso).
     si.mipLodBias = d->lod_bias;
-    if (d->max_aniso > 1) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = fminf(d->max_aniso, 16); }
+    if (d->max_aniso > 1.0f) {
+        si.anisotropyEnable = VK_TRUE;
+        si.maxAnisotropy = heap_sampler_max_anisotropy(d->max_aniso, g_vk.props.limits.maxSamplerAnisotropy);
+    }
     static float lodmin = -1;
     if (lodmin < 0) lodmin = getenv("LARECOMP_LOD_MIN") ? (float)atof(getenv("LARECOMP_LOD_MIN")) : 0;
     if (lodmin > 0 && mf > 1) si.minLod = fmaxf(si.minLod, lodmin);

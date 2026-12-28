@@ -21,6 +21,7 @@ VkImageView s2_scene_depth(uint32_t *w, uint32_t *h);  // the depth target's vie
 // Frame generation: at the scene's composite (outside any pass), then at the present
 bool vk_nfg_on(void);
 bool vk_nfg_after(void);     // the generated frame goes after the game's (extrapolation), not before
+int vk_nfg_target_fps(void); // LARECOMP_S2NFG_TARGET_FPS (0 = uncapped/existing behavior, else 20..120)
 bool vk_nfg_capture(void);          // true: this frame's depth was taken now, the composite's draw follows
 void vk_nfg_scene(TexBackend *b);   // the final image with the scene in it and no HUD yet
 int vk_nfg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t vsync_ns);
