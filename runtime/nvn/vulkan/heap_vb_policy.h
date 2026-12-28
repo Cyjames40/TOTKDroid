@@ -7,23 +7,23 @@
 #include <stdlib.h>
 
 enum {
-    HEAP_VC_BUDGET_PLACED_8GB_MB = 256,   // conservative vcache cap on <10 GB RAM when guest heap is already placed (~2.1 GB)
+    HEAP_VC_BUDGET_PLACED_8GB_MB = 128,   // conservative vcache cap on <10 GB RAM when guest heap is already placed (~2.1 GB)
     HEAP_VC_BUDGET_IMPORT_MB = 512,
     HEAP_VC_BUDGET_DEFAULT_MB = 768,
     HEAP_PLACED_LOW_RAM_THRESH_GB = 10,   // matches alias_memory.c (< 10 GB disables vk_vamm)
     HEAP_PROG_KEEP_DEFAULT = 1000,        // legacy Mali / low-RAM copy-mode program cap
-    HEAP_PROG_KEEP_PLACED = 1500,         // placed-heap default: matches pipe_keep (1500) to avoid minute-8 eviction stutters
+    HEAP_PROG_KEEP_PLACED = 1200,         // placed-heap default: keeps shader module/layout RSS bounded on <10 GB devices
     HEAP_RING_CHUNK_DEFAULT_MB = 64,      // normal transient ring chunk size
     HEAP_RING_CHUNK_TIGHT_MB = 16,        // transient ring chunk size on low-RAM or <10 GB GPU-placed heap (avoids +192 MB bursts)
     HEAP_RING_KEEP_DEFAULT = 4,           // normal transient ring kept chunk count
     HEAP_RING_KEEP_TIGHT = 2,             // kept chunk count on low-RAM or <10 GB GPU-placed heap (32 MB steady state vs 256 MB)
     HEAP_RING_IDLE_FRAMES_DEFAULT = 300,  // ~10 s at 30 fps
     HEAP_RING_IDLE_FRAMES_TIGHT = 150,    // ~5 s at 30 fps (~2.5 s at 60 fps menus) to reclaim menu bursts promptly
-    HEAP_VMA_BLOCK_TIGHT_MB = 16,         // VMA preferredLargeHeapBlockSize on low-RAM or <10 GB GPU-placed heap (vs 256 MB default)
-    HEAP_TEX_BUDGET_PLACED_8GB_MB = 360,  // default 360 MB GPU texture/RT cap on <10 GB placed-heap (matches true VmaAllocationInfo.size with UBWC padding)
-    HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~295 MB at 360 MB) to avoid cliff thrashing
-    HEAP_TEX_EMERGENCY_OVER_MB = 16,      // live_bytes > budget + 16 MB (376 MB) uses emergency 45-frame cooldown (or 90-frame low-yield backoff)
-    HEAP_TEX_PREALLOC_EVICT_MIN_BYTES = (4 << 20), // >= 4 MB texture/RT alloc while already over budget triggers pre-alloc eviction (cooldown-gated)
+    HEAP_VMA_BLOCK_TIGHT_MB = 4,          // 4 MB VMA blocks on low-RAM / <10 GB GPU-placed heap (prevents 150+ MB pinned slack)
+    HEAP_TEX_BUDGET_PLACED_8GB_MB = 320,  // default 320 MB GPU texture/RT cap on <10 GB placed-heap (matches true VmaAllocationInfo.size)
+    HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~262 MB at 320 MB) to avoid cliff thrashing
+    HEAP_TEX_EMERGENCY_OVER_MB = 16,      // live_bytes > budget + 16 MB uses emergency cooldown (or prealloc ceiling bypass when !low_yield)
+    HEAP_TEX_PREALLOC_EVICT_MIN_BYTES = (1 << 20), // >= 1 MB texture/RT alloc while over budget triggers pre-alloc eviction
     HEAP_TEX_EVICT_COOLDOWN_FRAMES = 90,  // minimum frames between non-emergency general texture budget eviction passes
     HEAP_TEX_EMERGENCY_COOLDOWN_FRAMES = 45, // minimum 45-frame (~1.5 s) cooldown between emergency evictions to prevent per-frame microdip storms
     HEAP_TEX_LOW_YIELD_BACKOFF_FRAMES = 90,  // 90-frame (~3 s) backoff whenever an eviction pass frees < 4 MB (prevents 0 MB loops)
@@ -33,9 +33,14 @@ enum {
     HEAP_STALE_RT_IDLE_FRAMES_PLACED_8GB = 60, // ~2 s at 30 fps before trimming stale >512x512 menu/map/scope RTs on <10 GB placed-heap
     HEAP_RELOAD_RT_IDLE_FRAMES = 12,      // prompt stale-RT trim idle floor on [synclag] off save-reload transitions
     HEAP_TEX_PRESENTED_HOLD_FRAMES = 120, // protect active swapchain/screen presentation targets presented within the last 120 frames
-    HEAP_TEX_DEDICATED_MIN_BYTES = (1 << 20),  // >= 1 MB images get dedicated VkDeviceMemory on tight RAM so eviction releases memory immediately
-    HEAP_RT_DEDICATED_MIN_BYTES = (512 << 10), // >= 512 KB RTs (covers all >= 2 MB / >= 4 MB UBWC-padded RTs too) get dedicated VkDeviceMemory on tight RAM
-    HEAP_VC_DEDICATED_MIN_BYTES = (2 << 20),   // >= 2 MB vcache buffers get dedicated VkDeviceMemory on tight RAM to avoid pinning 16 MB image blocks
+    HEAP_TEX_DEDICATED_MIN_BYTES = (256 << 10), // >= 256 KB images get dedicated VkDeviceMemory on tight RAM so eviction frees slabs immediately
+    HEAP_RT_DEDICATED_MIN_BYTES = (128 << 10),  // >= 128 KB RTs get dedicated VkDeviceMemory on tight RAM (zero VMA block slack)
+    HEAP_VC_DEDICATED_MIN_BYTES = (256 << 10),  // >= 256 KB vcache buffers get dedicated VkDeviceMemory on tight RAM
+    HEAP_WB_MED_SLOT_BYTES = (64 << 10),        // 64 KB medium write-back slots (covers 8..64 KB terrain normal/height mips)
+    HEAP_WB_MED_SLOTS_DEFAULT = 64,             // 64 x 64 KB = 4 MB medium write-back tier (4x slot count vs 16 big slots)
+    HEAP_WB_TIER_SMALL = 0,
+    HEAP_WB_TIER_MED = 1,
+    HEAP_WB_TIER_BIG = 2,
     HEAP_WB_BIG_SLOTS_DEFAULT = 32,       // default 32 x 1 MB write-back slots (~32.5 MB)
     HEAP_WB_BIG_SLOTS_TIGHT = 16,         // 16 x 1 MB write-back slots (~16.5 MB) on <10 GB placed-heap (-16 MB GPU RAM)
     HEAP_WB_BIG_SLOTS_MIN = 4,            // minimum tunable LARECOMP_WB_MB slots
@@ -43,11 +48,11 @@ enum {
     HEAP_TEX_SMALL_ICON_MAX_DIM = 512,    // protect small offscreen 3D icon renders (e.g. fused weapon icons <= 512x512) from RT eviction
     HEAP_FONT_ATLAS_WIDTH = 2048,         // TotK's dynamic CPU-written 2D R8 font glyph atlas exact width
     HEAP_FONT_ATLAS_HEIGHT = 4096,        // TotK's dynamic CPU-written 2D R8 font glyph atlas exact height
-    HEAP_FONT_ATLAS_SLICES = 16,          // incremental 1/16th slice check per bound frame (512 KB of 8 MB -> <0.3 ms, zero frame spikes)
-    HEAP_PIPE_KEEP_PLACED_8GB = 1800,     // default graphics pipeline cap on <10 GB placed-heap (avoids 1500-cap menu churn)
+    HEAP_FONT_ATLAS_SLICES = 16,          // 16 slices (512 KB / 256 rows each) hashed in parallel on every bound frame
+    HEAP_PIPE_KEEP_PLACED_8GB = 1500,     // default graphics pipeline cap on <10 GB placed-heap (bounds Turnip ir3 malloc RSS)
     HEAP_PIPE_KEEP_LOW_RAM = 1500,        // legacy non-placed low-RAM / non-Adreno graphics pipeline cap
     HEAP_PIPE_BURST_SLACK = 128,          // overshoot above pipe_keep that triggers immediate burst LRU pruning
-    HEAP_PIPE_EVICT_SLICE_MAX = 32,       // max unused VkPipelines destroyed per frame during time-sliced pruning (0 = uncapped on OOM)
+    HEAP_PIPE_EVICT_SLICE_MAX = 32,       // max unused VkPipelines destroyed per frame during normal time-sliced pruning (0 = uncapped on OOM)
     HEAP_SYNCLAG_MENU_HOLD_FRAMES = 180,  // ~6 s grace hold keeping synclag steady across brief weapon/shield quick-switch & menu pauses
     HEAP_POST_MENU_SETTLE_FRAMES = 45,    // ~1.5 s post-menu settle window deferring normal cooldown texture eviction (emergency >+16 MB still allowed)
     HEAP_TEX_EVICT_SLICE_MAX_COUNT = 48,  // max textures evicted per frame during normal time-sliced cooldown eviction
@@ -199,10 +204,20 @@ static inline bool heap_pipe_should_evict(int live_pipes, int keep, bool oom, ui
     return now_s >= next_s;
 }
 
-// Per-frame pipeline destruction cap for time-sliced pipe_evict(): 32 unused pipelines/frame during normal/burst
-// cleanup (eliminates 360-pipeline single-frame microdips), or 0 (uncapped) on OOM.
+// Adaptive per-frame pipeline destruction cap for time-sliced pipe_evict():
+//   - 0 (uncapped) on OOM
+//   - 256/frame when a large compile burst pushes live > keep + 512 (prevents 2600+ live VkPipeline malloc spikes)
+//   - 128/frame when live > keep + 256
+//   - 32/frame during normal pruning
+static inline int heap_pipe_evict_slice_cap_ex(bool oom, int live_pipes, int keep_limit) {
+    if (oom) return 0;
+    if (keep_limit > 0 && live_pipes > keep_limit + 512) return 256;
+    if (keep_limit > 0 && live_pipes > keep_limit + 256) return 128;
+    return HEAP_PIPE_EVICT_SLICE_MAX;
+}
+
 static inline int heap_pipe_evict_slice_cap(bool oom) {
-    return oom ? 0 : HEAP_PIPE_EVICT_SLICE_MAX;
+    return heap_pipe_evict_slice_cap_ex(oom, 0, 0);
 }
 
 // Time-sliced trigger for pipe_evict() (called on each submission, ~12x/frame):
@@ -334,12 +349,12 @@ static inline bool heap_ring_dedicated_alloc(bool low_ram, bool placed_tight_ram
     return low_ram || placed_tight_ram;
 }
 
-// VMA preferredLargeHeapBlockSize (LARECOMP_VMA_BLOCK_MB overrides when > 0, clamped to 8..256 MB; 0 = VMA default 256 MB).
-// On low-RAM or < 10 GB RAM with GPU-placed guest heap, cap VMA blocks at 32 MB so temporary Purah Pad map, inventory,
-// and pause menu allocations cannot grab and permanently pin a 256 MB VMA block.
+// VMA preferredLargeHeapBlockSize (LARECOMP_VMA_BLOCK_MB overrides when > 0, clamped to 2..256 MB; 0 = VMA default 256 MB).
+// On low-RAM or < 10 GB RAM with GPU-placed guest heap, cap VMA blocks at 4 MB so surviving small textures/buffers
+// cannot pin 150+ MB of VMA block slack after scene transitions.
 static inline uint64_t heap_vma_block_size_bytes(bool low_ram, bool placed_tight_ram, long env_block_mb) {
     if (env_block_mb > 0) {
-        long mb = env_block_mb < 8 ? 8 : (env_block_mb > 256 ? 256 : env_block_mb);
+        long mb = env_block_mb < 2 ? 2 : (env_block_mb > 256 ? 256 : env_block_mb);
         return (uint64_t)mb << 20;
     }
     return (low_ram || placed_tight_ram) ? ((uint64_t)HEAP_VMA_BLOCK_TIGHT_MB << 20) : 0ull;
@@ -547,13 +562,21 @@ static inline bool heap_tex_budget_should_evict_slice(uint64_t live_bytes, uint6
     return true;
 }
 
-// True before allocating a >= 4 MB texture/RT when live_bytes is already over budget, subject to the same
-// 45-frame emergency cooldown / 90-frame low-yield backoff so consecutive allocations cannot spin 0 MB scans.
+// True before allocating a >= 1 MB texture/RT when live_bytes + req_bytes exceeds budget:
+//   - Avoids redundant scans within the same frame (now_frame == last_evict_frame).
+//   - Always enforces the 90-frame backoff when prev_low_yield is true (prevents 0 MB spin loops).
+//   - When !prev_low_yield and live_bytes + req_bytes > emergency ceiling (budget + 16 MB), bypasses the 45-frame
+//     normal cooldown so burst scene loads evict stale textures before vmaCreateImage allocates new KGSL slabs.
 static inline bool heap_tex_prealloc_should_evict_ex(uint64_t live_bytes, uint64_t budget_bytes,
                                                      uint64_t req_bytes, uint64_t now_frame,
                                                      uint64_t last_evict_frame, bool prev_low_yield) {
-    if (!budget_bytes || req_bytes < (uint64_t)HEAP_TEX_PREALLOC_EVICT_MIN_BYTES || live_bytes <= budget_bytes)
+    if (!budget_bytes || req_bytes < (uint64_t)HEAP_TEX_PREALLOC_EVICT_MIN_BYTES)
         return false;
+    uint64_t projected = (UINT64_MAX - live_bytes < req_bytes) ? UINT64_MAX : (live_bytes + req_bytes);
+    if (projected <= budget_bytes) return false;
+    if (last_evict_frame && now_frame == last_evict_frame) return false;
+    if (!prev_low_yield && projected > heap_tex_emergency_ceiling_bytes(budget_bytes))
+        return true;
     uint64_t cooldown = heap_tex_evict_cooldown_frames(true, prev_low_yield);
     if (last_evict_frame && now_frame >= last_evict_frame && now_frame - last_evict_frame < cooldown)
         return false;
@@ -561,11 +584,13 @@ static inline bool heap_tex_prealloc_should_evict_ex(uint64_t live_bytes, uint64
 }
 
 static inline bool heap_tex_prealloc_should_evict(uint64_t live_bytes, uint64_t budget_bytes, uint64_t req_bytes) {
-    return budget_bytes > 0 && req_bytes >= (uint64_t)HEAP_TEX_PREALLOC_EVICT_MIN_BYTES && live_bytes > budget_bytes;
+    if (!budget_bytes || req_bytes < (uint64_t)HEAP_TEX_PREALLOC_EVICT_MIN_BYTES) return false;
+    uint64_t projected = (UINT64_MAX - live_bytes < req_bytes) ? UINT64_MAX : (live_bytes + req_bytes);
+    return projected > budget_bytes;
 }
 
-// LARECOMP_FONT_ATLAS_HASH (default 1): enables incremental 1/16th-slice hashing (512 KB/frame, <0.3 ms) and
-// GPU eviction protection strictly for TotK's dynamic CPU-written 2048x4096 R8 font glyph atlas.
+// LARECOMP_FONT_ATLAS_HASH (default 1): enables same-frame 16-slice parallel hashing + coalesced dirty-row partial
+// upload and GPU eviction protection strictly for TotK's dynamic CPU-written 2048x4096 R8 font glyph atlas.
 static inline bool heap_font_atlas_hash_env_on(const char *env_val) {
     if (!env_val || !*env_val) return true;
     return atoi(env_val) != 0;
@@ -579,7 +604,7 @@ static inline bool heap_tex_is_font_atlas(uint32_t nvn_fmt, uint8_t target, bool
            width == (uint32_t)HEAP_FONT_ATLAS_WIDTH && height == (uint32_t)HEAP_FONT_ATLAS_HEIGHT;
 }
 
-// Computes the byte range [off, off + len) of slice `slice_idx` (0..15) for incremental 1/16th font atlas hashing.
+// Computes the byte range [off, off + len) of slice `slice_idx` (0..15) for 16-slice font atlas hashing.
 static inline void heap_font_atlas_slice_range(uint64_t total_bytes, uint8_t slice_idx,
                                                uint64_t *out_off, uint64_t *out_len) {
     uint64_t n = (uint64_t)HEAP_FONT_ATLAS_SLICES;
@@ -589,6 +614,57 @@ static inline void heap_font_atlas_slice_range(uint64_t total_bytes, uint8_t sli
     uint64_t end = (idx + 1u == n) ? total_bytes : (off + chunk);
     if (out_off) *out_off = off;
     if (out_len) *out_len = end > off ? end - off : 0ull;
+}
+
+// Deterministically folds the 16 per-slice hashes into the combined 64-bit atlas hash (identical across parallel/serial).
+static inline uint64_t heap_font_atlas_fold_slices(uint64_t total_bytes,
+                                                   const uint64_t slices[HEAP_FONT_ATLAS_SLICES]) {
+    uint64_t acc = 0x9E3779B97F4A7C15ull ^ total_bytes;
+    for (uint8_t s = 0; s < (uint8_t)HEAP_FONT_ATLAS_SLICES; s++) {
+        uint64_t sh = slices ? slices[s] : 0ull;
+        acc = (acc ^ sh) * 0x100000001B3ull;
+        acc ^= acc >> 29;
+    }
+    return acc ^ (acc >> 31);
+}
+
+// Returns a 16-bit dirty mask with bit `s` set iff old_slices[s] != new_slices[s].
+static inline uint16_t heap_font_atlas_dirty_mask(const uint64_t old_slices[HEAP_FONT_ATLAS_SLICES],
+                                                  const uint64_t new_slices[HEAP_FONT_ATLAS_SLICES]) {
+    if (!old_slices || !new_slices) return 0xFFFFu;
+    uint16_t mask = 0;
+    for (uint8_t s = 0; s < (uint8_t)HEAP_FONT_ATLAS_SLICES; s++) {
+        if (old_slices[s] != new_slices[s]) mask |= (uint16_t)(1u << s);
+    }
+    return mask;
+}
+
+// Maps dirty font-atlas slice bits to coalesced contiguous Y-row bands [out_y0[k], out_y0[k] + out_h[k]).
+static inline int heap_font_atlas_dirty_rows(uint16_t dirty_mask, uint64_t total_bytes, uint64_t stride_bytes,
+                                             uint32_t height, uint32_t out_y0[HEAP_FONT_ATLAS_SLICES],
+                                             uint32_t out_h[HEAP_FONT_ATLAS_SLICES]) {
+    if (!dirty_mask || !total_bytes || !stride_bytes || !height || !out_y0 || !out_h) return 0;
+    int n = 0;
+    for (uint8_t s = 0; s < (uint8_t)HEAP_FONT_ATLAS_SLICES; s++) {
+        if (!(dirty_mask & (uint16_t)(1u << s))) continue;
+        uint64_t soff = 0, slen = 0;
+        heap_font_atlas_slice_range(total_bytes, s, &soff, &slen);
+        if (!slen) continue;
+        uint64_t r0 = soff / stride_bytes;
+        uint64_t r1 = (soff + slen + stride_bytes - 1ull) / stride_bytes;
+        if (r0 > height) r0 = height;
+        if (r1 > height) r1 = height;
+        if (r0 >= r1) continue;
+        if (n > 0 && (uint32_t)r0 <= out_y0[n - 1] + out_h[n - 1]) {
+            uint32_t end = (uint32_t)r1;
+            if (end > out_y0[n - 1] + out_h[n - 1]) out_h[n - 1] = end - out_y0[n - 1];
+        } else {
+            out_y0[n] = (uint32_t)r0;
+            out_h[n] = (uint32_t)(r1 - r0);
+            n++;
+        }
+    }
+    return n;
 }
 
 // Minimum idle frames before an unused texture can be evicted under opt-in general budget eviction
@@ -648,6 +724,67 @@ static inline int heap_wb_big_slots(bool placed_tight_ram, const char *env_val) 
         return (int)mb;
     }
     return placed_tight_ram ? HEAP_WB_BIG_SLOTS_TIGHT : HEAP_WB_BIG_SLOTS_DEFAULT;
+}
+
+// Selects write-back slot tier: small (<= small_max), medium (<= med_max when enabled), or big (> med_max).
+static inline int heap_wb_select_tier(uint64_t copy_bytes, uint64_t small_max, uint64_t med_max) {
+    if (copy_bytes <= small_max) return HEAP_WB_TIER_SMALL;
+    if (med_max > small_max && copy_bytes <= med_max) return HEAP_WB_TIER_MED;
+    return HEAP_WB_TIER_BIG;
+}
+
+// Per-submission VkDescriptorPool capacities (16 Sub slots x pool pre-allocation on Mesa Turnip).
+// Tight mode shrinks each pool 8x (~80-95 MB saved across 16 Sub slots) while still chaining up to 16 pools/Sub.
+typedef struct {
+    uint32_t max_sets;
+    uint32_t ubo;
+    uint32_t sbuf;
+    uint32_t cis;
+    uint32_t sampled;
+    uint32_t sampler;
+    uint32_t ubo_dyn;
+    uint32_t input_att;
+    uint32_t storage_img;
+} HeapDescPoolCaps;
+
+static inline HeapDescPoolCaps heap_desc_pool_caps(bool low_ram, bool placed_tight_ram) {
+    if (low_ram || placed_tight_ram) {
+        return (HeapDescPoolCaps){
+            .max_sets = 1024u, .ubo = 4096u, .sbuf = 1024u, .cis = 4096u,
+            .sampled = 256u, .sampler = 256u, .ubo_dyn = 4096u,
+            .input_att = 256u, .storage_img = 64u,
+        };
+    }
+    return (HeapDescPoolCaps){
+        .max_sets = 8192u, .ubo = 32768u, .sbuf = 4096u, .cis = 32768u,
+        .sampled = 1024u, .sampler = 1024u, .ubo_dyn = 32768u,
+        .input_att = 1024u, .storage_img = 256u,
+    };
+}
+
+// Maximum per-buffer size retained in async.c snap_pool[8] (2 MB tight -> 16 MB cap vs 64 MB default).
+static inline uint64_t heap_snap_keep_max_bytes(bool low_ram, bool placed_tight_ram) {
+    return (low_ram || placed_tight_ram) ? (2ull << 20) : (8ull << 20);
+}
+
+// Pipeline cache size (MB) above which background autosaves throttle small deltas (< 1 MB) to every 150 s.
+static inline unsigned heap_pcache_big_mb(bool low_ram, bool placed_tight_ram, const char *env_mb) {
+    if (env_mb && *env_mb) return (unsigned)strtoul(env_mb, NULL, 10);
+    return (low_ram || placed_tight_ram) ? 12u : 32u;
+}
+
+// Async submission cadence on tight RAM: 4.5 ms pass-boundary chunks / 7.5 ms mid-pass splits keep CPU+GPU
+// overlapped while cutting 15-flush frames down to ~4-6 flushes (preserving ds_cache, DEDUPE_*, subs[16], and GMEM).
+static inline long heap_vk_chunk_us(bool is_qualcomm, bool low_ram, bool placed_tight_ram, const char *env_us) {
+    if (env_us && *env_us) return atol(env_us);
+    if (is_qualcomm) return 0;
+    return (low_ram || placed_tight_ram) ? 4500L : 2000L;
+}
+
+static inline long heap_vk_split_us(bool is_qualcomm, bool low_ram, bool placed_tight_ram, const char *env_us) {
+    if (env_us && *env_us) return atol(env_us);
+    if (is_qualcomm) return 0;
+    return (low_ram || placed_tight_ram) ? 7500L : 3000L;
 }
 
 typedef struct {

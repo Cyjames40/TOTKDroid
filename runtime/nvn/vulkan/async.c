@@ -28,6 +28,7 @@
 #include "../../kernel.h"
 #include "vk_fpenv.h"
 #include "watchdog.h"
+#include "heap_vb_policy.h"
 
 enum { REQ_EXEC, REQ_PRESENT, REQ_FENCE, REQ_TEXREG };
 static void snap_buf_put(uint8_t *b);  // (below: a list copy's buffer back to the pool)
@@ -341,7 +342,9 @@ static uint8_t *snap_buf_get(size_t want, bool pool) {
 }
 static void snap_buf_put(uint8_t *b) {  // (the render thread, a list run)
     if (!b) return;
-    if (snap_pool_on() && snap_cap(b) <= SNAP_KEEP_MAX) {
+    extern bool vk_low_ram(void), vk_placed_tight_ram(void);
+    uint64_t keep_max = heap_snap_keep_max_bytes(vk_low_ram(), vk_placed_tight_ram());
+    if (snap_pool_on() && snap_cap(b) <= keep_max) {
         pthread_mutex_lock(&snap_pool_lock);
         if (snap_npool < (int)(sizeof snap_pool / sizeof *snap_pool)) {
             snap_pool[snap_npool++] = b;

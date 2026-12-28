@@ -175,8 +175,9 @@ typedef struct TexBackend {
     uint64_t alloc_bytes;    // VMA allocation size in bytes (0 when evicted; read atomically by vk_texture_bytes)
     uint64_t last_frame;     // last presented frame this texture was bound/sampled/rendered (textures.c LRU eviction)
     uint64_t last_seq;       // last pending submission sequence that referenced this texture (fence-safe eviction)
-    uint64_t font_slice_hash[16]; // incremental 1/16th-slice hashes for TotK's 2048x4096 R8 font glyph atlas
-    uint8_t font_slice_cursor;    // next slice [0..15] to hash on a bound frame
+    uint64_t font_slice_hash[16]; // 16-slice hashes for TotK's 2048x4096 R8 font glyph atlas (all hashed per bound frame)
+    uint8_t font_slice_cursor;    // reserved / reset to 0 after full 16-slice pass
+    uint8_t cpu_texels_dirty;     // atomic flag: nvnTextureWriteTexels wrote into an uploaded !gpu_owned texture
     bool font_slice_valid;        // true once font_slice_hash[0..15] have been seeded from guest memory
 } TexBackend;
 
@@ -212,7 +213,8 @@ void vk_defer_image(VkImage img, VmaAllocation mem);
 void vk_defer_view(VkImageView v);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
 void vk_textures_evict(void);         // stale menu/map RT trimmer + LRU texture budget eviction (with emergency ceiling bypass)
-void vk_textures_evict_prealloc(uint64_t req_bytes);  // pre-allocation emergency eviction for >= 4 MB textures/RTs when over budget
+void vk_textures_evict_prealloc(uint64_t req_bytes);  // pre-allocation emergency eviction for >= 1 MB textures/RTs when over budget
+void vk_malloc_purge_request(bool immediate);         // Android: async low-priority Scudo M_PURGE off the render thread
 void vk_textures_reload_trim(void);   // prompt stale-RT + dead-resource trim on [synclag] off save-reload transitions
 void vk_note_reload_trim(void);       // game/render signal for [synclag] off save-reload resource cleanup
 void vk_note_menu_exit(uint64_t frame); // starts 45-frame post-menu settle window deferring normal texture eviction

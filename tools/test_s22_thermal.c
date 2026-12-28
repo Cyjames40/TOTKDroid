@@ -311,11 +311,11 @@ int main(void) {
     assert(heap_alias_vcache_should_enable(true, true, false, true, true, 0) == false);
     assert(heap_alias_vcache_should_enable(true, true, false, false, false, 0) == false);
 
-    // Vertex cache budget: 8 GB placed heap caps at 256 MB (protects MemAvailable); 12 GB placed stays 768 MB; env overrides.
-    assert(heap_vc_budget_bytes(true, false, false, 7400ull << 20, 0) == (256ull << 20));
+    // Vertex cache budget: 8 GB placed heap caps at 128 MB (protects MemAvailable); 12 GB placed stays 768 MB; env overrides.
+    assert(heap_vc_budget_bytes(true, false, false, 7400ull << 20, 0) == (128ull << 20));
     assert(heap_vc_budget_bytes(true, false, false, 11500ull << 20, 0) == (768ull << 20));
     assert(heap_vc_budget_bytes(false, false, false, 7400ull << 20, 0) == (768ull << 20));
-    assert(heap_vc_budget_bytes(true, false, true, 2400ull << 20, 0) == (200ull << 20));
+    assert(heap_vc_budget_bytes(true, false, true, 1200ull << 20, 0) == (100ull << 20));
     assert(heap_vc_budget_bytes(true, false, false, 7400ull << 20, 384) == (384ull << 20));
 
     // Non-blocking async skip for blended no-depth VFX draws (LARECOMP_ASYNC_SKIP_BLENDED).
@@ -335,9 +335,9 @@ int main(void) {
     assert(async_skip_nodepth_allow(0, false, true, true) == false);
     assert(async_skip_nodepth_allow(2, false, true, false) == true);
 
-    // Program cache keep limit (LARECOMP_PROG_KEEP & placed-heap 1500 default).
-    assert(heap_prog_keep_limit(1500, true, NULL) == 1500);
-    assert(heap_prog_keep_limit(1500, true, "") == 1500);
+    // Program cache keep limit (LARECOMP_PROG_KEEP & placed-heap 1200 default).
+    assert(heap_prog_keep_limit(1500, true, NULL) == 1200);
+    assert(heap_prog_keep_limit(1500, true, "") == 1200);
     assert(heap_prog_keep_limit(1500, false, NULL) == 1000);
     assert(heap_prog_keep_limit(0, true, NULL) == 0);
     assert(heap_prog_keep_limit(1500, true, "0") == 0);
@@ -372,15 +372,16 @@ int main(void) {
     assert(heap_ring_idle_frames(false, true, 240) == 240);
     assert(heap_ring_idle_frames(false, true, 99999) == 3600);
 
-    // Dedicated VMA allocations & 16 MB VMA block cap on low_ram or <10 GB placed-heap (vs 0 = 256 MB default).
+    // Dedicated VMA allocations & 4 MB VMA block cap on low_ram or <10 GB placed-heap (vs 0 = 256 MB default).
     assert(heap_ring_dedicated_alloc(false, true) == true);
     assert(heap_ring_dedicated_alloc(true, false) == true);
     assert(heap_ring_dedicated_alloc(false, false) == false);
-    assert(heap_vma_block_size_bytes(false, true, 0) == (16ull << 20));
-    assert(heap_vma_block_size_bytes(true, false, 0) == (16ull << 20));
+    assert(heap_vma_block_size_bytes(false, true, 0) == (4ull << 20));
+    assert(heap_vma_block_size_bytes(true, false, 0) == (4ull << 20));
     assert(heap_vma_block_size_bytes(false, false, 0) == 0);
     assert(heap_vma_block_size_bytes(false, true, 64) == (64ull << 20));
-    assert(heap_vma_block_size_bytes(false, true, 2) == (8ull << 20));
+    assert(heap_vma_block_size_bytes(false, true, 1) == (2ull << 20));
+    assert(heap_vma_block_size_bytes(false, true, 2) == (2ull << 20));
     assert(heap_vma_block_size_bytes(false, true, 1024) == (256ull << 20));
 
     // Retirement predicate: active / in-flight never retired; >keep or oversized retired once idle; reboot wrap safe.
@@ -483,16 +484,16 @@ int main(void) {
                                      true, false, true, 1, false) == HEAP_TEX_PAGEOUT_NONE);
     }
 
-    // --- 4d. Placed-heap 360 MB texture budget, 82% low-water, 45f emergency / 90f low-yield backoff, & stale RT trimmer ---
-    // General budget: default 360 MB on <10 GB placed-heap (matches true VmaAllocationInfo.size with UBWC padding);
+    // --- 4d. Placed-heap 320 MB texture budget, 82% low-water, 45f emergency / 90f low-yield backoff, & stale RT trimmer ---
+    // General budget: default 320 MB on <10 GB placed-heap (matches true VmaAllocationInfo.size with UBWC padding);
     // 0 (OFF) on >=10 GB or non-placed unless LARECOMP_TEX_BUDGET_MB opts in.
-    assert(heap_tex_budget_bytes(true, NULL) == (360ull << 20));
-    assert(heap_tex_budget_bytes(true, "") == (360ull << 20));
+    assert(heap_tex_budget_bytes(true, NULL) == (320ull << 20));
+    assert(heap_tex_budget_bytes(true, "") == (320ull << 20));
     assert(heap_tex_budget_bytes(false, NULL) == 0);
     assert(heap_tex_budget_bytes(true, "0") == 0);
     assert(heap_tex_budget_bytes(true, "-1") == 0);
     assert(heap_tex_budget_bytes(true, "32") == (64ull << 20));      // clamped >= 64 MB
-    assert(heap_tex_budget_bytes(false, "320") == (320ull << 20));   // explicit opt-in on any device
+    assert(heap_tex_budget_bytes(false, "340") == (340ull << 20));   // explicit opt-in on any device
     assert(heap_tex_budget_bytes(true, "9999") == (2048ull << 20));  // clamped <= 2048 MB
 
     // Budget 82% low-water target (~295.2 MB at 360 MB), 90-frame normal cooldown, 45-frame emergency cooldown,
@@ -524,15 +525,22 @@ int main(void) {
         // Reboot frame wrap clears cooldown safely.
         assert(heap_tex_budget_should_evict_cooldown(390 * MB, 360 * MB, 5, 500, true, &emerg) == true && emerg);
     }
-    // Pre-allocation eviction before >= 4 MB texture/RT creation when already over budget (respects 45f/90f cooldown):
+    // Pre-allocation eviction before >= 1 MB texture/RT creation when live + req exceeds budget:
+    //   - Respects 45f cooldown when <= budget + 16 MB, and 90f backoff whenever prev_low_yield is true.
+    //   - Bypasses 45f cooldown when !prev_low_yield and live + req > budget + 16 MB (emergency ceiling),
+    //     while rejecting redundant same-frame scans (now_frame == last_evict_frame).
     assert(heap_tex_prealloc_should_evict_ex(361 * MB, 360 * MB, 4 * MB, 500, 0, false) == true);
-    assert(heap_tex_prealloc_should_evict_ex(361 * MB, 360 * MB, 4 * MB, 544, 500, false) == false); // 45f emergency cooldown
+    assert(heap_tex_prealloc_should_evict_ex(361 * MB, 360 * MB, 4 * MB, 544, 500, false) == false); // <= 376 MB: 45f cooldown
     assert(heap_tex_prealloc_should_evict_ex(361 * MB, 360 * MB, 4 * MB, 545, 500, false) == true);
+    assert(heap_tex_prealloc_should_evict_ex(375 * MB, 360 * MB, 2 * MB, 501, 500, false) == true);  // 377 MB > 376 MB bypasses 45f
+    assert(heap_tex_prealloc_should_evict_ex(375 * MB, 360 * MB, 2 * MB, 500, 500, false) == false); // same-frame dedup guard
+    assert(heap_tex_prealloc_should_evict_ex(375 * MB, 360 * MB, 2 * MB, 545, 500, true) == false);  // prev_low_yield enforces 90f even > 376 MB
     assert(heap_tex_prealloc_should_evict_ex(361 * MB, 360 * MB, 4 * MB, 589, 500, true) == false);  // 90f low-yield backoff
     assert(heap_tex_prealloc_should_evict_ex(361 * MB, 360 * MB, 4 * MB, 590, 500, true) == true);
-    assert(heap_tex_prealloc_should_evict(360 * MB, 360 * MB, 8 * MB) == false); // not over budget yet
-    assert(heap_tex_prealloc_should_evict(390 * MB, 360 * MB, 2 * MB) == false); // small < 4 MB allocation skips pre-alloc pass
-    assert(heap_tex_prealloc_should_evict(390 * MB, 0, 16 * MB) == false);       // budget disabled
+    assert(heap_tex_prealloc_should_evict(359 * MB, 360 * MB, 1 * MB) == false);  // 360 MB not over budget yet
+    assert(heap_tex_prealloc_should_evict(360 * MB, 360 * MB, 1 * MB) == true);   // 361 MB > 360 MB with >= 1 MB req
+    assert(heap_tex_prealloc_should_evict(390 * MB, 360 * MB, 512 * 1024) == false); // < 1 MB skips pre-alloc pass
+    assert(heap_tex_prealloc_should_evict(390 * MB, 0, 16 * MB) == false);           // budget disabled
 
     // Stale menu/map/scope RT trimmer (LARECOMP_STALE_RT_IDLE_FRAMES): default 60 on <10 GB placed-heap, 0 elsewhere.
     assert(heap_stale_rt_idle_frames(true, NULL) == 60);
@@ -551,18 +559,18 @@ int main(void) {
     assert(heap_tex_evict_idle_frames("180") == 180);
     assert(heap_tex_evict_idle_frames("9999") == 3600);
 
-    // Dedicated VMA slabs for >= 1 MB textures, >= 512 KB RTs (including >= 2 MB / 4 MB Scope/Map RTs), >= 2 MB vcache,
+    // Dedicated VMA slabs for >= 256 KB textures, >= 128 KB RTs, >= 256 KB vcache,
     // and 16 MB wb_buf (LARECOMP_WB_MB) on <10 GB placed-heap.
-    assert(heap_tex_dedicated_alloc(false, true, 1 * MB) == true);
-    assert(heap_tex_dedicated_alloc(false, true, 512 * 1024) == false);
-    assert(heap_tex_dedicated_alloc_ex(false, true, true, 512 * 1024) == true);    // RT >= 512 KB gets dedicated alloc
+    assert(heap_tex_dedicated_alloc(false, true, 256 * 1024) == true);
+    assert(heap_tex_dedicated_alloc(false, true, 128 * 1024) == false);
+    assert(heap_tex_dedicated_alloc_ex(false, true, true, 128 * 1024) == true);    // RT >= 128 KB gets dedicated alloc
     assert(heap_tex_dedicated_alloc_ex(false, true, true, 2 * MB) == true);        // RT >= 2 MB gets dedicated alloc
-    assert(heap_tex_dedicated_alloc_ex(false, true, true, 256 * 1024) == false);   // tiny RT < 512 KB stays suballocated
+    assert(heap_tex_dedicated_alloc_ex(false, true, true, 64 * 1024) == false);    // tiny RT < 128 KB stays suballocated
     assert(heap_tex_dedicated_alloc_ex(false, false, true, 8 * MB) == false);      // 12 GB+ non-tight RAM stays suballocated
     assert(heap_tex_dedicated_alloc(true, false, 4 * MB) == true);
     assert(heap_tex_dedicated_alloc(false, false, 8 * MB) == false);
-    assert(heap_vc_dedicated_alloc(false, true, 2 * MB) == true);
-    assert(heap_vc_dedicated_alloc(false, true, 1 * MB) == false);
+    assert(heap_vc_dedicated_alloc(false, true, 256 * 1024) == true);
+    assert(heap_vc_dedicated_alloc(false, true, 128 * 1024) == false);
     assert(heap_vc_dedicated_alloc(false, false, 16 * MB) == false);
     assert(heap_wb_big_slots(true, NULL) == 16);        // 16 MB default on <10 GB placed-heap
     assert(heap_wb_big_slots(true, "") == 16);
@@ -776,9 +784,9 @@ int main(void) {
     assert(heap_cbwin_placed_should_enable(1, false, true, false, false) == true);   // explicit LARECOMP_CB_WINDOW=1
     assert(heap_cbwin_placed_should_enable(1, true, false, false, false) == false);  // neither placed nor copy-mode
 
-    // --- 7. Prompt pipeline LRU burst pruning (<10 GB placed-heap Adreno cap = 1800, +128 burst slack, 32/frame slice) ---
-    assert(heap_pipe_keep_limit(false, true, false, true, 7400, NULL) == 1800);      // S22 8 GB placed-heap Adreno
-    assert(heap_pipe_keep_limit(false, true, true, true, 7220, NULL) == 1800);       // S22 8 GB placed-heap + RAM saving on
+    // --- 7. Prompt pipeline LRU burst pruning (<10 GB placed-heap Adreno cap = 1500, +128 burst slack, adaptive slice) ---
+    assert(heap_pipe_keep_limit(false, true, false, true, 7400, NULL) == 1500);      // S22 8 GB placed-heap Adreno
+    assert(heap_pipe_keep_limit(false, true, true, true, 7220, NULL) == 1500);       // S22 8 GB placed-heap + RAM saving on
     assert(heap_pipe_keep_limit(false, true, false, false, 11500, NULL) == 0);       // 12 GB+ Adreno unlimited
     assert(heap_pipe_keep_limit(true, false, false, false, 7400, NULL) == 3800);     // 8 GB Mali
     assert(heap_pipe_keep_limit(false, true, true, false, 3600, NULL) == 1500);      // <= 4 GB legacy non-placed low-RAM Adreno
@@ -1058,6 +1066,95 @@ int main(void) {
         assert(eco_cpu_guest_worker_should_pin(true, true, 0, 0x7Full, 52) == false);
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy + synclag_hold + sliced_evict + ubo_frame_dedup + font_atlas, snap_large)\n");
+    // --- 11. Cohesive S22 Fix Pass (Pillars A, B, C) ---
+    // 11a. Same-frame 16-slice font atlas folding, dirty-mask, & coalesced dirty-row band upload:
+    {
+        const uint64_t ATLAS_BYTES = 2048ull * 4096ull;
+        uint64_t base_s[HEAP_FONT_ATLAS_SLICES], cur_s[HEAP_FONT_ATLAS_SLICES];
+        for (uint8_t i = 0; i < HEAP_FONT_ATLAS_SLICES; i++) base_s[i] = cur_s[i] = 0x1000ull + i * 17ull;
+        uint64_t h0 = heap_font_atlas_fold_slices(ATLAS_BYTES, base_s);
+        assert(h0 == heap_font_atlas_fold_slices(ATLAS_BYTES, cur_s));
+        assert(heap_font_atlas_dirty_mask(base_s, cur_s) == 0u);
+        assert(heap_font_atlas_dirty_mask(NULL, cur_s) == 0xFFFFu);
+
+        // Single changed slice (#3 -> rows [768, 1024)):
+        cur_s[3] ^= 0xCAFEBABEull;
+        uint16_t m1 = heap_font_atlas_dirty_mask(base_s, cur_s);
+        assert(m1 == (1u << 3));
+        assert(heap_font_atlas_fold_slices(ATLAS_BYTES, cur_s) != h0);
+        uint32_t y0[HEAP_FONT_ATLAS_SLICES], rh[HEAP_FONT_ATLAS_SLICES];
+        assert(heap_font_atlas_dirty_rows(m1, ATLAS_BYTES, 2048, 4096, y0, rh) == 1);
+        assert(y0[0] == 768 && rh[0] == 256);
+
+        // Adjacent slices (#3, #4) coalesce into a single 512-row band, while non-adjacent (#15) stays separate:
+        cur_s[4] ^= 0x1234ull;
+        cur_s[15] ^= 0x5678ull;
+        uint16_t m3 = heap_font_atlas_dirty_mask(base_s, cur_s);
+        assert(m3 == ((1u << 3) | (1u << 4) | (1u << 15)));
+        assert(heap_font_atlas_dirty_rows(m3, ATLAS_BYTES, 2048, 4096, y0, rh) == 2);
+        assert(y0[0] == 768 && rh[0] == 512);
+        assert(y0[1] == 3840 && rh[1] == 256);
+
+        // All-dirty coalesces to one full [0, 4096) span; zero mask / zero stride returns 0.
+        assert(heap_font_atlas_dirty_rows(0xFFFFu, ATLAS_BYTES, 2048, 4096, y0, rh) == 1);
+        assert(y0[0] == 0 && rh[0] == 4096);
+        assert(heap_font_atlas_dirty_rows(0, ATLAS_BYTES, 2048, 4096, y0, rh) == 0);
+        assert(heap_font_atlas_dirty_rows(m1, ATLAS_BYTES, 0, 4096, y0, rh) == 0);
+    }
+
+    // 11b. CPU malloc & Turnip driver pool slimming:
+    {
+        HeapDescPoolCaps tight = heap_desc_pool_caps(false, true);
+        HeapDescPoolCaps low = heap_desc_pool_caps(true, false);
+        HeapDescPoolCaps norm = heap_desc_pool_caps(false, false);
+        assert(tight.max_sets == 1024 && tight.ubo == 4096 && tight.sbuf == 1024 && tight.cis == 4096);
+        assert(tight.sampled == 256 && tight.sampler == 256 && tight.ubo_dyn == 4096 && tight.input_att == 256 && tight.storage_img == 64);
+        assert(low.max_sets == 1024 && low.ubo == 4096);
+        assert(norm.max_sets == 8192 && norm.ubo == 32768 && norm.sbuf == 4096 && norm.cis == 32768);
+        assert(norm.sampled == 1024 && norm.sampler == 1024 && norm.ubo_dyn == 32768 && norm.input_att == 1024 && norm.storage_img == 256);
+
+        // Adaptive burst pipe_evict slice caps: 32 normal, 128 (>keep+256), 256 (>keep+512), 0 on OOM.
+        assert(heap_pipe_evict_slice_cap_ex(false, 1600, 1500) == 32);
+        assert(heap_pipe_evict_slice_cap_ex(false, 1756, 1500) == 32);
+        assert(heap_pipe_evict_slice_cap_ex(false, 1757, 1500) == 128);
+        assert(heap_pipe_evict_slice_cap_ex(false, 2012, 1500) == 128);
+        assert(heap_pipe_evict_slice_cap_ex(false, 2013, 1500) == 256);
+        assert(heap_pipe_evict_slice_cap_ex(true, 1600, 1500) == 0);
+
+        // async.c snap_pool max retained buffer & pipeline cache big-save threshold:
+        assert(heap_snap_keep_max_bytes(false, true) == (2ull << 20));
+        assert(heap_snap_keep_max_bytes(true, false) == (2ull << 20));
+        assert(heap_snap_keep_max_bytes(false, false) == (8ull << 20));
+        assert(heap_pcache_big_mb(false, true, NULL) == 12u);
+        assert(heap_pcache_big_mb(true, false, "") == 12u);
+        assert(heap_pcache_big_mb(false, false, NULL) == 32u);
+        assert(heap_pcache_big_mb(false, true, "24") == 24u);
+    }
+
+    // 11c. 3-tier write-back slot selection & dense-scene async chunk/split cadence:
+    {
+        assert(heap_wb_select_tier(256, 4096, 65536) == HEAP_WB_TIER_SMALL);
+        assert(heap_wb_select_tier(4096, 4096, 65536) == HEAP_WB_TIER_SMALL);
+        assert(heap_wb_select_tier(4097, 4096, 65536) == HEAP_WB_TIER_MED);
+        assert(heap_wb_select_tier(65536, 4096, 65536) == HEAP_WB_TIER_MED);
+        assert(heap_wb_select_tier(65537, 4096, 65536) == HEAP_WB_TIER_BIG);
+        // When med_max == 0 (or <= small_max), > small_max falls straight through to BIG:
+        assert(heap_wb_select_tier(8192, 4096, 0) == HEAP_WB_TIER_BIG);
+        assert(heap_wb_select_tier(8192, 65536, 65536) == HEAP_WB_TIER_SMALL);
+
+        // Async submission chunk/split cadence: 4500/7500 us on tight Turnip, 0 on Qualcomm, 2000/3000 default, env wins:
+        assert(heap_vk_chunk_us(false, false, true, NULL) == 4500L);
+        assert(heap_vk_chunk_us(false, true, false, "") == 4500L);
+        assert(heap_vk_chunk_us(false, false, false, NULL) == 2000L);
+        assert(heap_vk_chunk_us(true, true, true, NULL) == 0L);
+        assert(heap_vk_chunk_us(false, true, true, "3000") == 3000L);
+        assert(heap_vk_split_us(false, false, true, NULL) == 7500L);
+        assert(heap_vk_split_us(false, true, false, "") == 7500L);
+        assert(heap_vk_split_us(false, false, false, NULL) == 3000L);
+        assert(heap_vk_split_us(true, true, true, NULL) == 0L);
+        assert(heap_vk_split_us(false, true, true, "0") == 0L);
+    }
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy + synclag_hold + sliced_evict + ubo_frame_dedup + font_atlas + vma_slack + wb_tiers, snap_large)\n");
     return 0;
 }

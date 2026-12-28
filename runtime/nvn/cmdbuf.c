@@ -12,6 +12,7 @@
 // the shadow of that piece is reused too. A list never crosses a shadow page in one piece: a jump continues it.
 // A command handle is the (host) address of a list's first record.
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -209,20 +210,34 @@ NVN(nvnCommandBufferBeginRecording) {
 // memory), to tell who recorded over a list that is called later
 typedef struct { uint64_t start, end, cb, gmem, gused, lr, seq; } ListRec;
 enum { HIST = 1 << 16 };
-static ListRec g_hist[HIST];
+static _Atomic(ListRec *) g_hist;
 static _Atomic uint64_t g_hist_n;
+static ListRec *hist_ensure(void) {
+    ListRec *h = atomic_load_explicit(&g_hist, memory_order_acquire);
+    if (h) return h;
+    ListRec *fresh = calloc(HIST, sizeof *fresh);
+    if (!fresh) return NULL;
+    ListRec *expected = NULL;
+    if (!atomic_compare_exchange_strong_explicit(&g_hist, &expected, fresh, memory_order_acq_rel, memory_order_acquire)) {
+        free(fresh);
+        return expected;
+    }
+    return fresh;
+}
 static void hist_report(uint64_t h) {
+    ListRec *hist = atomic_load_explicit(&g_hist, memory_order_acquire);
+    if (!hist) { LOG("[nvn]   %llx: handle history not enabled\n", (unsigned long long)h); return; }
     uint64_t n = g_hist_n, found = ~0ull;
     for (uint64_t k = n; k-- > (n > HIST ? n - HIST : 0);)
-        if (g_hist[k % HIST].start == h) { found = k; break; }
+        if (hist[k % HIST].start == h) { found = k; break; }
     if (found == ~0ull) { LOG("[nvn]   %llx: not among the last lists recorded\n", (unsigned long long)h); return; }
-    const ListRec *l = &g_hist[found % HIST];
+    const ListRec *l = &hist[found % HIST];
     LOG("[nvn]   %llx: list #%llu by %llx (lr %llx), game memory %llx+%llx, %llu lists ago; recorded over by:\n",
         (unsigned long long)h, (unsigned long long)found, (unsigned long long)l->cb, (unsigned long long)l->lr,
         (unsigned long long)l->gmem, (unsigned long long)l->gused, (unsigned long long)(n - found));
     int shown = 0;
     for (uint64_t k = found + 1; k < n && shown < 6; k++) {
-        const ListRec *o = &g_hist[k % HIST];
+        const ListRec *o = &hist[k % HIST];
         if (o->start < l->end && o->end > l->start) {
             LOG("[nvn]     #%llu by %llx (lr %llx): %llx-%llx, game memory %llx+%llx\n", (unsigned long long)k,
                 (unsigned long long)o->cb, (unsigned long long)o->lr, (unsigned long long)o->start, (unsigned long long)o->end,
@@ -237,10 +252,13 @@ NVN(nvnCommandBufferEndRecording) {
     rec(c, cb, CMD_END, 0);
     cb->recording = false;
     if (ENV("LARECOMP_CHECK_HANDLES")) {
-        uint64_t k = g_hist_n++;
-        ListRec *l = &g_hist[k % HIST];
-        l->start = cb->start, l->end = write_at(cb), l->cb = cb->guest, l->gmem = cb->gmem, l->gused = cb->used;
-        l->lr = c->x[30], l->seq = k;
+        ListRec *hist = hist_ensure();
+        if (hist) {
+            uint64_t k = g_hist_n++;
+            ListRec *l = &hist[k % HIST];
+            l->start = cb->start, l->end = write_at(cb), l->cb = cb->guest, l->gmem = cb->gmem, l->gused = cb->used;
+            l->lr = c->x[30], l->seq = k;
+        }
     }
     if (ENV("LARECOMP_CHECK_HANDLES")) {
         static int n;

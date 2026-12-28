@@ -174,6 +174,8 @@ static inline void warm_inline_budget_refresh(uint64_t frame) {
 #endif  // (.smeta: programs taken from it / translated with it on; renderer_stats; BOTWRecomp b4e80e7)
 static _Atomic uint64_t stat_meta_hits_all, stat_meta_misses_all;
 static _Atomic int live_programs, live_gpipes, live_cpipes;  // (made so far: the memory mappings log, vk_live_counts)
+static _Atomic int pipe_oom;  // (out of memory building a pipeline: pipe_evict runs immediately)
+static uint64_t hk_last_frame;  // (vk_submit_extra: run non-emergency post-submit housekeeping once per frame)
 static void pipe_evict(void);  // (graphics pipelines: below)
 static void prog_evict(void);  // (their programs: below)
 static uint32_t g_exec_s;  // seconds, updated at each submission (Prog.used_s, Pipe.used_s: no clock read per draw; from BOTWRecomp fd7ec98)
@@ -1561,13 +1563,20 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         vk_textures_reload_trim();
         vk_snaps_trim_idle(vk_completed_seq(), true);
     }
-    ring_retire();
     vk_collect_dead();
-    vk_textures_evict();
-    if (!reload_trim && vk_placed_tight_ram()) vk_snaps_trim_idle(vk_completed_seq(), false);
-    g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s, Pipe.used_s)
-    pipe_evict();
-    prog_evict();
+    uint64_t hk_frame = vk_frame_counter() + 1ull;
+    bool hk_due = reload_trim || hk_frame != hk_last_frame ||
+                  wait != VK_NULL_HANDLE || signal != VK_NULL_HANDLE ||
+                  atomic_load_explicit(&pipe_oom, memory_order_relaxed) != 0;
+    if (hk_due) {
+        hk_last_frame = hk_frame;
+        ring_retire();
+        vk_textures_evict();
+        if (!reload_trim && vk_placed_tight_ram()) vk_snaps_trim_idle(vk_completed_seq(), false);
+        g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s, Pipe.used_s)
+        pipe_evict();
+        prog_evict();
+    }
     drvt_add(DT_AFTER, ta);
     if (drvt_on > 0) {
         static uint64_t at;
@@ -1665,14 +1674,18 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
     for (;;) {
         if (s->cur_pool == s->npools) {
             if (s->npools == 16) FATAL("descriptor pools exhausted\n");
-            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
-                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
-                                            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
-                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768},
-                                            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1024},  // (LARECOMP_FEEDBACK_INPUT_ATT)
-                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256}};  // (S2NFG, S2NSR: their passes)
-            VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192,
-                                             .poolSizeCount = 8, .pPoolSizes = sizes};
+            bool vk_low_ram(void);
+            HeapDescPoolCaps caps = heap_desc_pool_caps(vk_low_ram(), vk_placed_tight_ram());
+            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, caps.ubo},
+                                            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, caps.sbuf},
+                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, caps.cis},
+                                            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, caps.sampled},
+                                            {VK_DESCRIPTOR_TYPE_SAMPLER, caps.sampler},
+                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, caps.ubo_dyn},
+                                            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, caps.input_att},  // (LARECOMP_FEEDBACK_INPUT_ATT)
+                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, caps.storage_img}};  // (S2NFG, S2NSR: their passes)
+            VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                             .maxSets = caps.max_sets, .poolSizeCount = 8, .pPoolSizes = sizes};
             VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &s->pools[s->npools++]));
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -1984,7 +1997,11 @@ VkSpan vk_readback(uint64_t size) {
         cap = (size + (16 << 20) - 1) & ~((16ull << 20) - 1);
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = cap, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                                               VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                                               ((vk_low_ram() || vk_placed_tight_ram())
+                                                    ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT
+                                                    : 0)};
         VmaAllocationInfo info;
         VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &buf, &rb_mem, &info));
         ptr = info.pMappedData;
@@ -3434,17 +3451,20 @@ static uint64_t wb_max(void) {  // (LARECOMP_WRITEBACK_MAX=<bytes>: a larger lim
 // on the GPU: the CPU waited for the GPU ~12 times a second, and the game stuttered (2026-10-27, 8,700 waits in 20
 // minutes). Now four frames of small ones fit, in about as much memory as before.
 #define WB_SMALL 128
+#define WB_MED_MAX HEAP_WB_MED_SLOTS_DEFAULT
 #define WB_BIG_MAX HEAP_WB_BIG_SLOTS_MAX
-#define WB_SLOTS_MAX (WB_SMALL + WB_BIG_MAX)
+#define WB_SLOTS_MAX (WB_SMALL + WB_MED_MAX + WB_BIG_MAX)
 typedef struct { uint64_t seq, addr, pitch, off, order; uint32_t wb, hb, bpb, bh, fmt, size; bool busy; } WbEntry;  // (pitch: linear rows, 0: block-linear; off, size: its slot in wb_buf; order: when queued)
 static WbEntry wb_ent[WB_SLOTS_MAX];
-static int wb_big_slots;
-static int wb_next_small, wb_next_big;
+static int wb_med_slots, wb_big_slots;
+static uint64_t wb_med_bytes, wb_med_base_off, wb_big_base_off;
+static int wb_next_small, wb_next_med, wb_next_big;
 static uint64_t wb_order;
 static VkBuffer wb_buf;
 static VmaAllocation wb_mem;
 static uint8_t *wb_ptr;
 static pthread_mutex_t wb_lock = PTHREAD_MUTEX_INITIALIZER;
+static void wb_apply_locked(uint64_t done);
 static NvnTexture *wb_pass[8];
 static uint32_t wb_pass_lv[8];  // (the level each pass target draws: wb_level_eligible)
 static int wb_npass;
@@ -3503,13 +3523,28 @@ static bool wb_level_eligible(NvnTexture *t, TexBackend *b, uint32_t lv) {
     return (uint64_t)l.wb * l.hb * fi->bpb <= WB_SLOT;
 }
 
+static int wb_find_free_slot(int base, int count, int start) {
+    if (count <= 0) return -1;
+    for (int k = 0; k < count; k++) {
+        int idx = (start + k) % count;
+        if (!wb_ent[base + idx].busy) return idx;
+    }
+    return -1;
+}
+
 static void wb_queue(NvnTexture *t, uint32_t lv) {
     TexBackend *b = t->backend;
     pthread_mutex_lock(&wb_lock);
     if (!wb_buf) {
         const char *wb_env = getenv("LARECOMP_WB_MB");
         wb_big_slots = heap_wb_big_slots(vk_placed_tight_ram(), wb_env);
-        VkDeviceSize wb_bytes = (VkDeviceSize)WB_MAX * WB_SMALL + (VkDeviceSize)WB_SLOT * (VkDeviceSize)wb_big_slots;
+        wb_med_bytes = (WB_MAX < (uint64_t)HEAP_WB_MED_SLOT_BYTES && (uint64_t)HEAP_WB_MED_SLOT_BYTES < WB_SLOT)
+                           ? (uint64_t)HEAP_WB_MED_SLOT_BYTES
+                           : 0ull;
+        wb_med_slots = wb_med_bytes ? HEAP_WB_MED_SLOTS_DEFAULT : 0;
+        wb_med_base_off = (uint64_t)WB_MAX * (uint64_t)WB_SMALL;
+        wb_big_base_off = wb_med_base_off + wb_med_bytes * (uint64_t)wb_med_slots;
+        VkDeviceSize wb_bytes = (VkDeviceSize)(wb_big_base_off + (uint64_t)WB_SLOT * (uint64_t)wb_big_slots);
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                  .size = wb_bytes,
                                  .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
@@ -3521,52 +3556,80 @@ static void wb_queue(NvnTexture *t, uint32_t lv) {
         VmaAllocationInfo info;
         VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &wb_buf, &wb_mem, &info));
         wb_ptr = info.pMappedData;
-        LOG("[vk] write-back buffer: %d big slots (%llu MB%s)\n", wb_big_slots,
+        LOG("[vk] write-back buffer: %d small + %d med (%llu KB) + %d big slots (%llu MB%s)\n",
+            WB_SMALL, wb_med_slots, (unsigned long long)(wb_med_bytes >> 10), wb_big_slots,
             (unsigned long long)(wb_bytes >> 20),
             wb_env && *wb_env ? ", LARECOMP_WB_MB" : vk_placed_tight_ram() ? ", placed-heap tight RAM" : "");
     }
-    // (the slot by the copy's size: a small one when it fits WB_MAX, a big one else)
+    // 3-tier slot selection: small (<= WB_MAX), medium (<= 64 KB), big (<= 1 MB).
     const FormatInfo *qfi = t->layout.fmt;
     LevelLayout ql = tegra_level(&t->layout, lv);  // (wb_apply reads the level's padded blocks: the larger of the two)
     uint32_t lvw = t->width >> lv ? t->width >> lv : 1, lvh = t->height >> lv ? t->height >> lv : 1;
     uint64_t qbpb = qfi ? qfi->bpb : 16, need = (uint64_t)lvw * lvh * qbpb, padded = (uint64_t)ql.wb * ql.hb * qbpb;
-    bool small = (need > padded ? need : padded) <= WB_MAX;
-    int *next = small ? &wb_next_small : &wb_next_big;
-    int base = small ? 0 : WB_SMALL, count = small ? WB_SMALL : wb_big_slots;
-    WbEntry *e = &wb_ent[base + *next];
-    if (e->busy) {
-        // Every slot still waits for the GPU. Dropped, the target's texels never reached memory: a tower's cutscene
-        // draws the region's terrain height tiles (8 levels of 256x256 a tile) in a burst, the heights stayed stale and
-        // the terrain sampled from that memory stood up in "curtains" until the area loaded again (2026-10-26). Now the
-        // GPU is waited for up to the slot's submission and the slot's write-back lands first. LARECOMP_WB_DROP=1: dropped,
-        // as before.
+    uint64_t copy_bytes = need > padded ? need : padded;
+    int tier = heap_wb_select_tier(copy_bytes, WB_MAX, wb_med_bytes);
+    if (tier == HEAP_WB_TIER_MED && !wb_med_slots) tier = HEAP_WB_TIER_BIG;
+    int base = tier == HEAP_WB_TIER_SMALL ? 0 : tier == HEAP_WB_TIER_MED ? WB_SMALL : (WB_SMALL + wb_med_slots);
+    int count = tier == HEAP_WB_TIER_SMALL ? WB_SMALL : tier == HEAP_WB_TIER_MED ? wb_med_slots : wb_big_slots;
+    int *next = tier == HEAP_WB_TIER_SMALL ? &wb_next_small : tier == HEAP_WB_TIER_MED ? &wb_next_med : &wb_next_big;
+    uint64_t base_off = tier == HEAP_WB_TIER_SMALL ? 0ull : tier == HEAP_WB_TIER_MED ? wb_med_base_off : wb_big_base_off;
+    uint64_t slot_bytes = tier == HEAP_WB_TIER_SMALL ? WB_MAX : tier == HEAP_WB_TIER_MED ? wb_med_bytes : WB_SLOT;
+
+    int slot = wb_find_free_slot(base, count, *next);
+    if (slot < 0) {
+        // Reclaim already-completed GPU write-backs immediately before ever stalling or splitting a submission.
+        wb_apply_locked(vk_completed_seq());
+        slot = wb_find_free_slot(base, count, *next);
+    }
+    if (slot < 0 && tier == HEAP_WB_TIER_MED && wb_big_slots > 0) {
+        // Medium tier genuinely saturated in-flight: borrow a free big slot rather than blocking the render thread.
+        int bslot = wb_find_free_slot(WB_SMALL + wb_med_slots, wb_big_slots, wb_next_big);
+        if (bslot >= 0) {
+            tier = HEAP_WB_TIER_BIG;
+            base = WB_SMALL + wb_med_slots;
+            count = wb_big_slots;
+            next = &wb_next_big;
+            base_off = wb_big_base_off;
+            slot_bytes = WB_SLOT;
+            slot = bslot;
+        }
+    }
+    if (slot < 0) {
+        // Every eligible slot is genuinely still in-flight on the GPU: wait for the earliest submission in this tier.
+        int oldest = 0;
+        uint64_t min_seq = wb_ent[base].seq;
+        for (int k = 1; k < count; k++) {
+            if (wb_ent[base + k].seq < min_seq) {
+                min_seq = wb_ent[base + k].seq;
+                oldest = k;
+            }
+        }
         static int drop = -1;
         if (drop < 0) drop = getenv("LARECOMP_WB_DROP") != NULL;
         stat_wb_dropped++;
         static int nlog;
         if (nlog++ < 40 || !(stat_wb_dropped & 255))
             LOG("[vk] write-back slots full (%llu so far): %s the GPU (submission %llu)\n", (unsigned long long)stat_wb_dropped,
-                drop ? "dropped, not waiting for" : "waiting for", (unsigned long long)e->seq);
+                drop ? "dropped, not waiting for" : "waiting for", (unsigned long long)min_seq);
         if (drop) { pthread_mutex_unlock(&wb_lock); return; }
-        uint64_t seq = e->seq;
         pthread_mutex_unlock(&wb_lock);
-        if (seq >= vk_pending_seq()) renderer_submit();  // (its copy is in the work being recorded: send it)
+        if (min_seq >= vk_pending_seq()) renderer_submit();  // (its copy is in the work being recorded: send it)
         wait_why = "write-back slots full";
-        vk_wait_seq(seq);  // (lands the finished write-backs: cq_resolve_done -> wb_apply)
-        wb_apply(seq);
+        vk_wait_seq(min_seq);  // (lands the finished write-backs: cq_resolve_done -> wb_apply)
+        wb_apply(min_seq);
         pthread_mutex_lock(&wb_lock);
-        e = &wb_ent[base + *next];
-        if (e->busy) { pthread_mutex_unlock(&wb_lock); return; }  // (should not happen: still busy after the wait)
+        slot = wb_find_free_slot(base, count, oldest);
+        if (slot < 0) { pthread_mutex_unlock(&wb_lock); return; }
     }
-    int slot = *next;
-    *next = (*next + 1) % count;
-    uint64_t off = small ? (uint64_t)slot * WB_MAX : (uint64_t)WB_MAX * WB_SMALL + (uint64_t)slot * WB_SLOT;
+    WbEntry *e = &wb_ent[base + slot];
+    *next = (slot + 1) % count;
+    uint64_t off = base_off + (uint64_t)slot * slot_bytes;
     const FormatInfo *fi = t->layout.fmt;
     LevelLayout l = tegra_level(&t->layout, lv);
     extern uint64_t nvn_linear_rt_pitch(uint64_t row_bytes);
     *e = (WbEntry){.seq = submit_seq + 1, .addr = t->addr + l.offset, .wb = l.wb, .hb = l.hb, .bpb = fi->bpb,
                    .pitch = (t->flags & 0x10) ? t->stride : (t->flags & 0x40) ? nvn_linear_rt_pitch((uint64_t)l.wb * fi->bpb) : 0,
-                   .bh = l.block_height_log2, .fmt = t->format, .off = off, .size = small ? WB_MAX : WB_SLOT,
+                   .bh = l.block_height_log2, .fmt = t->format, .off = off, .size = (uint32_t)slot_bytes,
                    .order = ++wb_order, .busy = true};
     atomic_store(&g_wb_seq, e->seq);
     if (wb_cpu_small_on() && t->pool && (t->pool->flags & 0x6u) && tegra_total_size(&t->layout) <= WB_CPU_SMALL_MAX)
@@ -3613,7 +3676,7 @@ void vk_wb_forget(uint64_t lo, uint64_t hi) {
     static uint64_t forgot;
     int n = 0;
     pthread_mutex_lock(&wb_lock);
-    int nslots = WB_SMALL + wb_big_slots;
+    int nslots = WB_SMALL + wb_med_slots + wb_big_slots;
     for (int i = 0; i < nslots; i++) {
         WbEntry *e = &wb_ent[i];
         uint64_t end = e->addr + (e->pitch ? e->pitch * e->hb : (uint64_t)e->wb * e->hb * e->bpb);
@@ -3628,15 +3691,14 @@ void vk_wb_forget(uint64_t lo, uint64_t hi) {
             (unsigned long long)hi, n, (unsigned long long)k);
 }
 
-static void wb_apply(uint64_t done) {
+static void wb_apply_locked(uint64_t done) {
     if (!wb_ptr) return;
-    pthread_mutex_lock(&wb_lock);
     // In the order they were queued, not the slots': once the 128 small slots wrapped, a target written back twice
     // (a frame's and the next one's, both landed) took the older texels last - the water turned white and Link's feet
     // sank, with the sync lag off too (2026-10-27, 0.2.1 / issue #43: the 32-slot ring was full every frame, and its
     // wait kept them in order)
     int ready[WB_SLOTS_MAX], nready = 0;
-    int nslots = WB_SMALL + wb_big_slots;
+    int nslots = WB_SMALL + wb_med_slots + wb_big_slots;
     for (int i = 0; i < nslots; i++) {
         if (!wb_ent[i].busy || wb_ent[i].seq > done) continue;
         int k = nready++;
@@ -3704,6 +3766,12 @@ static void wb_apply(uint64_t done) {
 #ifdef __ANDROID__
     if (cbwin_armed) cbwin_write_end();
 #endif
+}
+
+static void wb_apply(uint64_t done) {
+    if (!wb_ptr) return;
+    pthread_mutex_lock(&wb_lock);
+    wb_apply_locked(done);
     pthread_mutex_unlock(&wb_lock);
 }
 
@@ -4068,12 +4136,9 @@ static void begin_pass(void) {
         extern bool vk_async_on(void);
         static long chunk = -1;
         if (chunk < 0) {
-            // (not on Qualcomm's driver: its render thread is slow - ~12 ms a frame in the copy mode - so the GPU sat
-            // idle between the chunks, and the game, timing its frames on the GPU from start to end, saw the gaps as
-            // GPU time and stayed at 30 even indoors; a whole frame at once, it chose 60 there)
             extern bool vk_driver_is_qualcomm(void);
-            const char *e = getenv("LARECOMP_VK_CHUNK_US");
-            chunk = e ? atol(e) : vk_driver_is_qualcomm() ? 0 : 2000;
+            chunk = heap_vk_chunk_us(vk_driver_is_qualcomm(), vk_low_ram(), vk_placed_tight_ram(),
+                                     getenv("LARECOMP_VK_CHUNK_US"));
         }
         extern int vk_ab(const char *what);
         long ch = chunk > 0 && AB("chunk") == 1 ? 500 : chunk;
@@ -4896,13 +4961,22 @@ static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_
     signal_build_done(&p->state, p->vs && p->fs ? 1 : 2);
 }
 
+static void prog_release_glsl(Prog *p) {
+    if (!p) return;
+    if (p->vi && p->vi->msl) { free(p->vi->msl); p->vi->msl = NULL; }
+    if (p->fi && p->fi->msl) { free(p->fi->msl); p->fi->msl = NULL; }
+}
+
 static void compile_program(void *arg) {
     Prog *p = arg;
-    if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&p->state, 2); return; }  // (jobs_drain)
+    if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { prog_release_glsl(p); signal_build_done(&p->state, 2); return; }  // (jobs_drain)
     size_t nv = 0, nf = 0;
     uint64_t vs_h = 0, fs_h = 0;
     uint32_t *sv = vk_glsl_to_spirv_ex(p->vi->msl, STAGE_VERTEX, "vs", &nv, &vs_h);
     uint32_t *sf = sv ? vk_glsl_to_spirv_ex(p->fi->msl, STAGE_FRAGMENT, "fs", &nf, &fs_h) : NULL;
+    // Translated GLSL strings (10-250 KB each) are never read after SPIR-V compilation (fs_gather & vs_uses_vid
+    // were extracted during translate_program, and .smeta-loaded ShaderInfo already keeps msl == NULL).
+    prog_release_glsl(p);
     if (sv && sf && vs_h && fs_h && !atomic_load_explicit(&jobs_abort, memory_order_acquire) && meta_cache_on()) {
         // (BOTWRecomp b4e80e7) the stages' metadata beside their SPIR-V: the next run skips the translation (keys: translate_program)
         vk_shader_cache_ensure_dirs();
@@ -5705,7 +5779,7 @@ static Pipe *pw_pending;  // (the prewarmed pipeline being built now; cleared wh
 // A pipeline that failed for lack of memory (build_pipeline): pipe_evict frees the unused ones at once, whatever
 // pipe_keep says, and the failed one is built again at its first use 5 s later (BOTWRecomp 2d825023, #520: before, the
 // failure was for good - its draws dropped for the rest of the session, until the game crashed a few seconds later).
-static _Atomic int pipe_oom;
+// (pipe_oom declared near top of file for vk_submit_extra)
 static VkObjectCache pipe_cache;  // (growable, BOTWRecomp 848e08c: the fixed 8192-entry table's probe never ended once full)
 static Pipe *last_pipeline;  // (draw_'s: the previous draw's, reused when nothing changed)
 
@@ -5780,7 +5854,7 @@ static void pipe_evict(void) {
         return;
     }
     uint64_t done = vk_completed_seq(), pend = vk_pending_seq();
-    int slice_cap = heap_pipe_evict_slice_cap(oom);
+    int slice_cap = heap_pipe_evict_slice_cap_ex(oom, live, keep);
     int gone = 0;
     // Oldest first: 120 s -> 30 s, then 10 s -> 2 s -> completed prior submissions when a burst exceeds pipe_keep.
     static const uint32_t ages[5] = {120, 30, 10, 2, 0};
@@ -5807,6 +5881,7 @@ static void pipe_evict(void) {
         if (slice_cap && gone >= slice_cap && live > target) return;  // continue next frame
         pipe_evict_draining = false;
         pipe_evict_next_s = g_exec_s + 10;
+        if (pipe_evict_drain_gone >= 128) vk_malloc_purge_request(false);
         static int nlog;
         if (pipe_evict_drain_gone && nlog++ < 24)
             LOG("[vk] pipelines: %d %s ones destroyed (sliced), %d kept (cap %d)\n",
@@ -5814,6 +5889,7 @@ static void pipe_evict(void) {
         pipe_evict_drain_gone = 0;
         return;
     }
+    if (gone > 0) vk_malloc_purge_request(false);
     static int nlog_oom;
     if (gone && nlog_oom++ < 24)
         LOG("[vk] pipelines: %d oom ones destroyed, %d kept (cap %d)\n", gone, live, keep);
@@ -5894,16 +5970,27 @@ static void prog_evict(void) {
     next = g_exec_s + 10;  // (every 10 s)
     uint64_t done = vk_completed_seq();
     int target = keep * 4 / 5, freed = 0, fpipes = 0;
-    static uint32_t ages[2];  // (s: oldest first, the unused for 10 minutes, then for 3 - LARECOMP_PROG_AGE=<s>: the
-                              // second, a test of freeing and building again)
-    if (!ages[0]) {
+    static uint32_t ages[4];
+    static int npasses;
+    if (!npasses) {
         const char *e = getenv("LARECOMP_PROG_AGE");
-        ages[1] = e && atoi(e) > 0 ? (uint32_t)atoi(e) : 180;
-        ages[0] = ages[1] > 600 ? ages[1] : 600;
-        if (e) ages[0] = ages[1];
+        if (e && atoi(e) > 0) {
+            ages[0] = ages[1] = (uint32_t)atoi(e);
+            npasses = 2;
+        } else {
+            // 10 min -> 3 min down to 80% of keep; then 45 s down to keep, and 15 s only during >+128 bursts.
+            ages[0] = 600;
+            ages[1] = 180;
+            ages[2] = 45;
+            ages[3] = 15;
+            npasses = 4;
+        }
     }
-    for (int pass = 0; pass < 2 && live > target; pass++) {
-        int want = live - target, marked = 0;
+    for (int pass = 0; pass < npasses && live > target; pass++) {
+        int pass_target = pass < 2 ? target : keep;
+        if (pass == 3 && live <= keep + 128) break;
+        if (live <= pass_target) break;
+        int want = live - pass_target, marked = 0;
         for (size_t i = 0; i < prog_cache.capacity; i++) {
             Prog *p = prog_cache.entries[i].object;
             if (!p) continue;
@@ -5926,6 +6013,7 @@ static void prog_evict(void) {
         cache_drop(&prog_cache, prog_gone);
         freed += marked, live -= marked;
     }
+    if (freed > 0) vk_malloc_purge_request(false);
     static int nlog;
     if (freed && nlog++ < 20) LOG("[vk] programs: %d unused ones freed with %d pipeline keys, %d kept\n", freed, fpipes, live);
 }
@@ -10454,6 +10542,8 @@ static uint64_t vc_bytes;
 #define VC_DEAD 1024
 static struct { VkBuffer b; VmaAllocation m; uint64_t seq; } vc_dead[VC_DEAD];
 static int vc_ndead;
+static VmaPool vc_vma_pool;
+static bool vc_vma_pool_tried;
 static int vc_on = -1;
 // (profiler: draws served / read in place, bytes refreshed, write tracking queries, written pages seen, query time)
 uint64_t prof_vc_hits, prof_vc_bypass, prof_vc_copied, prof_vc_queries, prof_vc_scan_pages, prof_vc_scan_ns;
@@ -10711,7 +10801,30 @@ static bool vcache_lookup_ex(uint64_t addr, uint64_t size, uint64_t probe_addr, 
         bool vc_ded = heap_vc_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), hi - lo);
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                       .flags = vc_ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
-        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->buf, &e->mem, NULL) != VK_SUCCESS) { memset(e, 0, sizeof *e); prof_vc_why[5] += size; return false; }
+        if (!vc_ded && (vk_low_ram() || vk_placed_tight_ram())) {
+            // Isolate small (< 256 KB) vcache buffers into their own 4 MB VMA pool so long-lived vertex/index
+            // buffers never share VkDeviceMemory slabs with evictable VkImage textures.
+            if (!vc_vma_pool_tried) {
+                vc_vma_pool_tried = true;
+                uint32_t mem_type = 0;
+                if (vmaFindMemoryTypeIndexForBufferInfo(g_vk.vma, &bi, &ai, &mem_type) == VK_SUCCESS) {
+                    const char *blk_env = getenv("LARECOMP_VMA_BLOCK_MB");
+                    VmaPoolCreateInfo pci = {
+                        .memoryTypeIndex = mem_type,
+                        .blockSize = heap_vma_block_size_bytes(vk_low_ram(), vk_placed_tight_ram(),
+                                                               blk_env ? atol(blk_env) : 0L),
+                    };
+                    if (vmaCreatePool(g_vk.vma, &pci, &vc_vma_pool) != VK_SUCCESS) vc_vma_pool = NULL;
+                }
+            }
+            if (vc_vma_pool != NULL) ai.pool = vc_vma_pool;
+        }
+        VkResult vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->buf, &e->mem, NULL);
+        if (vr != VK_SUCCESS && ai.pool != NULL) {
+            ai.pool = NULL;
+            vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->buf, &e->mem, NULL);
+        }
+        if (vr != VK_SUCCESS) { memset(e, 0, sizeof *e); prof_vc_why[5] += size; return false; }
         e->lo = lo; e->hi = hi;
 #ifdef __ANDROID__
         e->hot_epoch = init_hot_epoch;
@@ -11062,6 +11175,12 @@ void vk_exec_reset(void) {
     memset(vc_tab, 0, sizeof vc_tab);
     vc_npend = 0;
     vc_free_dead(true);
+    if (vc_vma_pool != NULL) {
+        vmaDestroyPool(g_vk.vma, vc_vma_pool);
+        vc_vma_pool = NULL;
+    }
+    vc_vma_pool_tried = false;
+    hk_last_frame = 0;
     vc_bytes = 0;
     if (vc_page_gpu) memset(vc_page_gpu, 0, VC_SPAN / VC_PAGE);
     vc_epoch++;
@@ -11596,9 +11715,14 @@ typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; uin
 
 static void build_compute(void *arg) {
     CsProg *cp = arg;
-    if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&cp->p.state, 2); return; }  // (jobs_drain)
+    if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
+        if (cp->si && cp->si->msl) { free(cp->si->msl); cp->si->msl = NULL; }
+        signal_build_done(&cp->p.state, 2);
+        return;
+    }  // (jobs_drain)
     size_t n = 0;
     uint32_t *spv = vk_glsl_to_spirv(cp->si->msl, STAGE_COMPUTE, "cs", &n);
+    if (cp->si && cp->si->msl) { free(cp->si->msl); cp->si->msl = NULL; }
     if (!spv) { signal_build_done(&cp->p.state, 2); return; }
     cp->p.nbinds = vk_reflect(spv, n, cp->p.binds, MAX_BIND);
     VkShaderModule m = vk_module(spv, n);
@@ -14422,10 +14546,10 @@ int vk_ab(const char *what) {
 static void split_long_pass(void) {
 #ifdef __ANDROID__
     static long split = -1;
-    if (split < 0) {  // (3 ms by default; not on Qualcomm's driver, as LARECOMP_VK_CHUNK_US)
+    if (split < 0) {
         extern bool vk_driver_is_qualcomm(void);
-        const char *e = getenv("LARECOMP_VK_SPLIT_US");
-        split = e ? atol(e) : vk_driver_is_qualcomm() ? 0 : 3000;
+        split = heap_vk_split_us(vk_driver_is_qualcomm(), vk_low_ram(), vk_placed_tight_ram(),
+                                 getenv("LARECOMP_VK_SPLIT_US"));
     }
     extern bool vk_async_on(void);
     static unsigned n;  // (the clock every 32 draws: a clock read per draw showed up in the profile)
