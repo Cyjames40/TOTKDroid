@@ -165,20 +165,23 @@ typedef struct TexBackend {
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
     VkFormat fmt_twin;  // (Android) a format-listed render target (textures.c, UBWC): the one other view format allowed
     bool fmt_listed;
-    // CPU writes (WriteTexels) into it while the GPU owns it: the rectangle to send up on its next use (textures.c
-    // renderer_texels_written; under its lock). cw: 0 none, 1 the rectangle (level cw_lv, layers cw_l0..cw_l1, blocks
-    // cw_x0..cw_x1 x cw_y0..cw_y1), 2 more than one level - the whole texture from memory
+    // CPU writes (WriteTexels) into it while the GPU owns it (or huge >=8MB CPU-backed textures): the rectangle(s)
+    // to send up on its next use (textures.c renderer_texels_written; under its lock). cw: 0 none, 1 one level
+    // (cw_lv, cw_l0..cw_l1, blocks cw_x0..cw_x1 x cw_y0..cw_y1), 2 whole texture fallback, 3 multi-level via cw_extra.
     uint8_t cw;
     uint32_t cw_lv, cw_l0, cw_l1, cw_x0, cw_y0, cw_x1, cw_y1;
+    struct TexDirtyLevels *cw_extra;
     uint16_t view_slots[4];  // the view_tab slots this texture's views went into (textures.c views_forget)
     uint8_t view_count;      // 0..4 of them; 5: more than that - views_forget scans the table
     uint64_t alloc_bytes;    // VMA allocation size in bytes (0 when evicted; read atomically by vk_texture_bytes)
     uint64_t last_frame;     // last presented frame this texture was bound/sampled/rendered (textures.c LRU eviction)
     uint64_t last_seq;       // last pending submission sequence that referenced this texture (fence-safe eviction)
-    uint64_t font_slice_hash[16]; // 16-slice hashes for TotK's 2048x4096 R8 font glyph atlas (all hashed per bound frame)
+    uint64_t font_slice_hash[16]; // 16-slice hashes for dynamic CPU-written font glyph atlases (all hashed per bound frame)
     uint8_t font_slice_cursor;    // reserved / reset to 0 after full 16-slice pass
     uint8_t cpu_texels_dirty;     // atomic flag: nvnTextureWriteTexels wrote into an uploaded !gpu_owned texture
     bool font_slice_valid;        // true once font_slice_hash[0..15] have been seeded from guest memory
+    bool font_atlas_logged;       // true once "[vk] glyph atlas guarded: ..." has been logged for this atlas
+    bool cw_partial_managed;      // true on >=8MB textures synced via partial WriteTexels uploads (skips full 17MB re-hash)
 } TexBackend;
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)

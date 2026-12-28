@@ -1079,6 +1079,7 @@ static void destroy_image(TexBackend *b) {
     }
     b->image = VK_NULL_HANDLE;
     b->mem = VK_NULL_HANDLE;
+    b->cw_partial_managed = false;
     __atomic_store_n(&b->cpu_texels_dirty, 0, __ATOMIC_RELEASE);
 }
 
@@ -1452,10 +1453,25 @@ static bool tex_font_atlas_hash_on(void) {
     static int on = -1;
     if (on < 0) {
         on = heap_font_atlas_hash_env_on(getenv("LARECOMP_FONT_ATLAS_HASH")) ? 1 : 0;
-        LOG("[vk] textures: 2048x4096 R8 font atlas incremental 1/%d-slice hash & eviction guard %s (LARECOMP_FONT_ATLAS_HASH=%d)\n",
+        LOG("[vk] textures: glyph atlas parallel %d-slice hash & eviction/pageout guard %s (LARECOMP_FONT_ATLAS_HASH=%d)\n",
             HEAP_FONT_ATLAS_SLICES, on ? "enabled" : "disabled", on);
     }
     return on != 0;
+}
+
+static bool tex_is_font_atlas(const NvnTexture *t, const TexBackend *b) {
+    if (!t || !b || !tex_font_atlas_hash_on()) return false;
+    uint32_t levels = t->layout.levels ? t->layout.levels : (t->levels ? t->levels : 1u);
+    uint32_t layers = t->layout.layers ? t->layout.layers : 1u;
+    bool matched = heap_tex_is_font_atlas_ex(t->format, t->target, t->flags, levels, layers,
+                                             b->gpu_owned, renderer_format_is_depth(t->format),
+                                             b->rs_group, t->width, t->height);
+    if (matched && !b->font_atlas_logged) {
+        ((TexBackend *)b)->font_atlas_logged = true;
+        LOG("[vk] glyph atlas guarded: %ux%u fmt=0x%x flags=0x%x\n",
+            t->width, t->height, t->format, t->flags);
+    }
+    return matched;
 }
 
 static void clear_recreated_rt(TexBackend *b) {
@@ -1511,13 +1527,26 @@ static int tex_evict_cmp(const void *a, const void *b) {
 static int tex_discard_mode(void);
 static uint64_t tex_discarded_bytes;
 
+static pthread_mutex_t cw_mu = PTHREAD_MUTEX_INITIALIZER;
+enum { CW_MAX_LEVELS = 16 };
+typedef struct TexDirtyLevels {
+    uint16_t mask;
+    struct { uint32_t l0, l1, x0, y0, x1, y1; } lv[CW_MAX_LEVELS];
+} TexDirtyLevels;
+
+static void tex_cw_clear(TexBackend *b) {
+    pthread_mutex_lock(&cw_mu);
+    b->cw = 0;
+    if (b->cw_extra) b->cw_extra->mask = 0;
+    pthread_mutex_unlock(&cw_mu);
+}
+
 static HeapTexEvictInfo tex_evict_info(const NvnTexture *t, const TexBackend *b) {
     bool pending_cpu = b->pending_rgba != NULL || b->cw != 0;
 #ifdef __ANDROID__
     if (b->bc_shadow) pending_cpu = true;
 #endif
-    bool font_guard = tex_font_atlas_hash_on() &&
-                      heap_tex_is_font_atlas(t->format, t->target, b->gpu_owned, t->width, t->height);
+    bool font_guard = tex_is_font_atlas(t, b);
     return (HeapTexEvictInfo){
         .alloc_bytes = __atomic_load_n(&b->alloc_bytes, __ATOMIC_RELAXED),
         .last_seq = b->last_seq,
@@ -1566,6 +1595,8 @@ static uint64_t evict_texture_entry(TexBackend *b) {
     b->rt_oneoff = false;
     b->font_slice_valid = false;
     b->font_slice_cursor = 0;
+    b->cw_partial_managed = false;
+    tex_cw_clear(b);
     __atomic_store_n(&b->cpu_texels_dirty, 0, __ATOMIC_RELEASE);
     return ab;
 }
@@ -1689,7 +1720,7 @@ void vk_textures_evict_prealloc(uint64_t req_bytes) {
                                            g_tex_evict_last_frame, g_tex_evict_low_yield))
         return;
     tex_evict_to_target(budget, heap_tex_evict_low_water_bytes(budget),
-                        heap_tex_evict_idle_frames(g_tex_idle_env), true, false, "prealloc >=1MB emergency");
+                        heap_tex_evict_idle_frames(g_tex_idle_env), true, false, "prealloc >=4MB emergency");
 }
 
 void vk_textures_reload_trim(void) {
@@ -1799,6 +1830,8 @@ void backend_texture_destroyed(NvnTexture *t) {
     if (!tex_cache_put(t, b)) destroy_image(b);
     texture_snapshot_forget(b);
     tex_check_forget(b);
+    tex_cw_clear(b);
+    free(b->cw_extra);
     free(b->pending_rgba);
     free(b);
     t->backend = NULL;
@@ -1944,7 +1977,7 @@ static void tex_try_pageout(const NvnTexture *t, TexBackend *b, uint64_t total, 
     if (!tracked || b->dynamic || linear || b->rs_group != RS_NONE || b->gpu_owned || b->scalable ||
         b->tp > 0 || total < (64u << 10))
         return;
-    if (tex_font_atlas_hash_on() && heap_tex_is_font_atlas(t->format, t->target, b->gpu_owned, t->width, t->height))
+    if (tex_is_font_atlas(t, b))
         return;
     int kind = heap_tex_pageout_kind(t->addr, total, ALIAS_BASE, ALIAS_SIZE, HEAP_BASE, HEAP_MAX,
                                      vk_heap_is_placed(), vk_vamm_range_placed(t->addr, total),
@@ -2305,6 +2338,8 @@ static uint64_t font_atlas_hash_all_slices(const uint8_t *mem, uint64_t total,
     return heap_font_atlas_fold_slices(total, slices);
 }
 
+static bool upload_texels_written_try(NvnTexture *t, TexBackend *b);
+
 static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, uint64_t pre_h, uint64_t pre_sh, int pre_tp) {
     if (!t->addr || t->target == 10) return;
     uint64_t frame = vk_frame_counter();
@@ -2317,8 +2352,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     // old contents and kept them: stretched "curtains" and scenery that came and went (TOTK too, POCO F7 Ultra, the
     // user's video, 2026-11-27). Few textures are linear, and page tracking makes most checks free.
     // LARECOMP_LIN_STAGGER=1: every 8th frame, as before.
-    bool font_atlas = tex_font_atlas_hash_on() &&
-                      heap_tex_is_font_atlas(t->format, t->target, b->gpu_owned, t->width, t->height);
+    bool font_atlas = tex_is_font_atlas(t, b);
     static int lin_every = -1;
     if (lin_every < 0) lin_every = !getenv("LARECOMP_LIN_STAGGER");
     if (b->uploaded && !b->dynamic && !texels_dirty && !(lin_every && (t->flags & 0x50)) &&
@@ -2445,10 +2479,41 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
             }
         }
     }
-    // Same-frame parallel 16-slice verification for TotK's 2048x4096 R8 CPU-written font glyph atlas:
+    // Partial sub-region / per-mip WriteTexels fast path for huge >= 8 MB CPU-backed textures (e.g. 5120x5120 fmt 0x49):
+    // uploads only the dirty block rectangle(s) recorded by renderer_texels_written so walking never stalls the render
+    // thread with a full 17.4 MB synchronous hash + deswizzle + upload.
+    if (texels_dirty && b->uploaded && !font_atlas && !always_full && !restyle &&
+        total >= (uint64_t)HEAP_TEX_HUGE_PARTIAL_MIN_BYTES && upload_texels_written_try(t, b)) {
+        bool fast_h = tex_fast_hash();
+        b->full_frame = frame;
+        b->sample_hash = fast_h ? tex_hash_sample(mem, total) : fnv_sample(mem, total);
+        b->dyn_sample = tex_hash_sample(mem, total);
+        b->cw_partial_managed = true;
+        if (watch) {
+            extern int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
+            uint32_t now_g = 0;
+            if (vk_pages_changed(t->addr, total, b->wgen, &now_g) >= 0) b->wgen = now_g;
+        }
+        static int nlog_partial;
+        if (nlog_partial++ < 8)
+            LOG("[tex] partial WriteTexels upload on %ux%u fmt %#x (%llu KB total): avoided full re-upload\n",
+                t->width, t->height, t->format, (unsigned long long)(total >> 10));
+        return;
+    }
+    if (b->cw_partial_managed && b->uploaded && !texels_dirty && !always_full && !restyle && !font_atlas) {
+        bool fast_h = tex_fast_hash();
+        uint64_t sh = fast_h ? tex_hash_sample(mem, total) : fnv_sample(mem, total);
+        if (sh == b->sample_hash && !written) {
+            prof_tex_watch_skips++;
+            return;
+        }
+        b->cw_partial_managed = false;
+    }
+    // Same-frame parallel 16-slice verification for matched CPU-written glyph caches:
     // TotK draws newly added pop-up / Game Over strings ONCE into an offscreen UI layout RT on the exact frame the
     // CPU writes new glyphs into the atlas. Hashing all 16 slices in parallel across the 4 vk-hash threads (~0.2 ms)
-    // catches 100% of new glyphs on the exact same frame, and uploads ONLY the dirty 256-row Y-bands.
+    // catches 100% of new glyphs on the exact same frame, and uploads ONLY the dirty Y-bands (handling both
+    // pitch-linear row copies and Tegra block-linear deswizzling via tegra_deswizzle_rows).
     bool font_slice_changed = false;
     bool font_prehashed = false;
     uint64_t font_pre_h = 0;
@@ -2462,7 +2527,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         }
         memcpy(b->font_slice_hash, new_slices, sizeof new_slices);
         b->font_slice_cursor = 0;
-        bool plain_partial = dirty_mask != 0 && dirty_mask != 0xFFFFu && !texels_dirty && linear &&
+        bool plain_partial = dirty_mask != 0 && dirty_mask != 0xFFFFu &&
                              t->layout.levels == 1 && b->levels == 1 && b->skip == 0 &&
                              t->layout.layers <= 1 && b->layers == 1 && b->depth == 1 &&
                              fi->bw == 1 && fi->bh == 1 && !mf.expand_rgb && !vk_depth16_wide(t->format, b->format) &&
@@ -2475,33 +2540,46 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         if (plain_partial) {
             LevelLayout l0 = tegra_level(&t->layout, 0);
             uint32_t row = l0.wb * fi->bpb;
-            uint64_t stride = LIN_STRIDE(row);
-            if (row > 0 && stride >= row && total == stride * (uint64_t)l0.hb) {
-                uint32_t span_y0[HEAP_FONT_ATLAS_SLICES], span_h[HEAP_FONT_ATLAS_SLICES];
-                int nspans = heap_font_atlas_dirty_rows(dirty_mask, total, stride, l0.hb, span_y0, span_h);
-                if (nspans > 0) {
-                    prof_tex_full++;
-                    prof_tex_full_bytes += total;
-                    if (b->dynamic) prof_tex_dyn++;
-                    {
-                        extern uint64_t drvt_tex_full[3], drvt_tex_full_bytes;
-                        drvt_tex_full[total < (256u << 10) ? 0 : total < (2u << 20) ? 1 : 2]++, drvt_tex_full_bytes += total;
-                    }
-                    b->full_frame = frame;
-                    b->data_hash = fh;
-                    b->uploaded = true;
-                    b->dynamic = true;
-                    b->discarded = false;
-                    VkCommandBuffer cb = vk_upload_cmd();
-                    uint32_t bw = level_w(b, 0), bh = level_h(b, 0);
-                    uint32_t w = l0.w < bw ? l0.w : bw;
-                    const uint8_t *src = mem + l0.offset;
-                    for (int k = 0; k < nspans; k++) {
-                        uint32_t y0 = span_y0[k], rh = span_h[k];
-                        if (y0 >= bh || !rh) continue;
-                        uint32_t rh_c = y0 + rh <= bh ? rh : bh - y0;
-                        uint64_t copy_sz = (uint64_t)row * rh_c;
-                        VkSpan s = vk_transient(copy_sz, 16);
+            uint32_t span_y0[HEAP_FONT_ATLAS_SLICES], span_h[HEAP_FONT_ATLAS_SLICES];
+            int nspans = 0;
+            uint64_t stride = linear ? LIN_STRIDE(row) : (uint64_t)row;
+            if (linear) {
+                if (row > 0 && stride >= row && total == stride * (uint64_t)l0.hb)
+                    nspans = heap_font_atlas_dirty_rows(dirty_mask, total, stride, l0.hb, span_y0, span_h);
+            } else if (row > 0 && l0.block_height_log2 <= 5u) {
+                uint32_t width_gobs = (row + 63u) / 64u;
+                uint32_t gob_rows = 8u << l0.block_height_log2;
+                uint64_t bl_total = (uint64_t)((l0.hb + gob_rows - 1u) / gob_rows) *
+                                    (uint64_t)width_gobs * (512ull << l0.block_height_log2);
+                if (width_gobs > 0 && total == bl_total)
+                    nspans = heap_font_atlas_dirty_rows_bl(dirty_mask, total, width_gobs,
+                                                           l0.block_height_log2, l0.hb, span_y0, span_h);
+            }
+            if (nspans > 0) {
+                prof_tex_full++;
+                prof_tex_full_bytes += total;
+                if (b->dynamic) prof_tex_dyn++;
+                {
+                    extern uint64_t drvt_tex_full[3], drvt_tex_full_bytes;
+                    drvt_tex_full[total < (256u << 10) ? 0 : total < (2u << 20) ? 1 : 2]++, drvt_tex_full_bytes += total;
+                }
+                b->full_frame = frame;
+                b->data_hash = fh;
+                b->uploaded = true;
+                b->dynamic = true;
+                b->discarded = false;
+                if (texels_dirty) tex_cw_clear(b);
+                VkCommandBuffer cb = vk_upload_cmd();
+                uint32_t bw = level_w(b, 0), bh = level_h(b, 0);
+                uint32_t w = l0.w < bw ? l0.w : bw;
+                const uint8_t *src = mem + l0.offset;
+                for (int k = 0; k < nspans; k++) {
+                    uint32_t y0 = span_y0[k], rh = span_h[k];
+                    if (y0 >= bh || !rh) continue;
+                    uint32_t rh_c = y0 + rh <= bh ? rh : bh - y0;
+                    uint64_t copy_sz = (uint64_t)row * rh_c;
+                    VkSpan s = vk_transient(copy_sz, 16);
+                    if (linear) {
                         if (stride == row) {
                             memcpy(s.ptr, src + (uint64_t)y0 * stride, copy_sz);
                         } else {
@@ -2509,16 +2587,18 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                             for (uint32_t y = 0; y < rh_c; y++)
                                 memcpy(dst + (uint64_t)y * row, src + (uint64_t)(y0 + y) * stride, row);
                         }
-                        VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = l0.wb, .bufferImageHeight = rh_c,
-                                                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                                .imageOffset = {0, (int32_t)y0, 0},
-                                                .imageExtent = {w, rh_c, 1}};
-                        vk_dl_note_upload((void *)b->image, w, rh_c, 0);
-                        vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
-                        texture_trace_record(TEX_TRACE_NATIVE, copy_sz, copy_sz, 0);
+                    } else {
+                        tegra_deswizzle_rows(src, s.ptr, l0.wb, l0.hb, y0, rh_c, fi->bpb, l0.block_height_log2);
                     }
-                    return;
+                    VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = l0.wb, .bufferImageHeight = rh_c,
+                                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                            .imageOffset = {0, (int32_t)y0, 0},
+                                            .imageExtent = {w, rh_c, 1}};
+                    vk_dl_note_upload((void *)b->image, w, rh_c, 0);
+                    vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+                    texture_trace_record(TEX_TRACE_NATIVE, copy_sz, copy_sz, 0);
                 }
+                return;
             }
         }
         font_slice_changed = true;
@@ -2657,6 +2737,8 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     b->data_hash = h;
     b->uploaded = true;
     b->discarded = false;
+    b->cw_partial_managed = false;
+    tex_cw_clear(b);
     __atomic_store_n(&b->cpu_texels_dirty, 0, __ATOMIC_RELEASE);
 #ifdef __ANDROID__
     if (b->format != mf.vf && !b->astc_bw && !b->bc_vf) return;  // unsupported format: nothing sensible to copy
@@ -2818,69 +2900,104 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
 // rectangle it wrote (game thread); its next use on the render thread (vk_tex) sends that rectangle up from memory -
 // only it, so what the GPU drew elsewhere stays. Texels that need a decode (ASTC, BC on Mali, RGB8) or several levels
 // written: the whole texture from memory. LARECOMP_NO_TEXEL_WRITES=1: off, as before.
-static pthread_mutex_t cw_mu = PTHREAD_MUTEX_INITIALIZER;
+static void cw_merge_level(TexDirtyLevels *dl, uint32_t level, uint32_t l0, uint32_t l1,
+                           uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    if (level >= CW_MAX_LEVELS) return;
+    if (!(dl->mask & (uint16_t)(1u << level))) {
+        dl->mask |= (uint16_t)(1u << level);
+        dl->lv[level].l0 = l0;
+        dl->lv[level].l1 = l1;
+        dl->lv[level].x0 = x0;
+        dl->lv[level].y0 = y0;
+        dl->lv[level].x1 = x1;
+        dl->lv[level].y1 = y1;
+    } else {
+        if (l0 < dl->lv[level].l0) dl->lv[level].l0 = l0;
+        if (l1 > dl->lv[level].l1) dl->lv[level].l1 = l1;
+        if (x0 < dl->lv[level].x0) dl->lv[level].x0 = x0;
+        if (y0 < dl->lv[level].y0) dl->lv[level].y0 = y0;
+        if (x1 > dl->lv[level].x1) dl->lv[level].x1 = x1;
+        if (y1 > dl->lv[level].y1) dl->lv[level].y1 = y1;
+    }
+}
+
 void renderer_texels_written(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_t nlayers, uint32_t xb, uint32_t yb,
                              uint32_t wb, uint32_t hb) {
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_NO_TEXEL_WRITES") != NULL;
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
     if (off || !b || !wb || !hb || !nlayers) return;
-    if (!b->gpu_owned || !b->image) {
-        // CPU-backed texture already uploaded: mark dirty so upload_texture_ex bypasses 8-frame stagger / sampling
-        // and re-uploads on the very next bind even when placed-heap / low-RAM disables write tracking & periodic hashes.
+    if (!b->image) {
         if (b->uploaded) __atomic_store_n(&b->cpu_texels_dirty, 1, __ATOMIC_RELEASE);
         return;
     }
+    if (!b->gpu_owned && !b->uploaded) return;
+    uint32_t l1 = layer0 + nlayers - 1;
+    uint32_t x1 = xb + wb, y1 = yb + hb;
     pthread_mutex_lock(&cw_mu);
     if (!b->cw) {
-        b->cw = 1, b->cw_lv = level, b->cw_l0 = layer0, b->cw_l1 = layer0 + nlayers - 1;
-        b->cw_x0 = xb, b->cw_y0 = yb, b->cw_x1 = xb + wb, b->cw_y1 = yb + hb;
+        b->cw = 1, b->cw_lv = level, b->cw_l0 = layer0, b->cw_l1 = l1;
+        b->cw_x0 = xb, b->cw_y0 = yb, b->cw_x1 = x1, b->cw_y1 = y1;
     } else if (b->cw == 1 && b->cw_lv == level) {
         if (layer0 < b->cw_l0) b->cw_l0 = layer0;
-        if (layer0 + nlayers - 1 > b->cw_l1) b->cw_l1 = layer0 + nlayers - 1;
+        if (l1 > b->cw_l1) b->cw_l1 = l1;
         if (xb < b->cw_x0) b->cw_x0 = xb;
         if (yb < b->cw_y0) b->cw_y0 = yb;
-        if (xb + wb > b->cw_x1) b->cw_x1 = xb + wb;
-        if (yb + hb > b->cw_y1) b->cw_y1 = yb + hb;
-    } else b->cw = 2;
+        if (x1 > b->cw_x1) b->cw_x1 = x1;
+        if (y1 > b->cw_y1) b->cw_y1 = y1;
+    } else if ((b->cw == 1 || b->cw == 3) && level < CW_MAX_LEVELS &&
+               (b->cw == 3 || b->cw_lv < CW_MAX_LEVELS)) {
+        if (!b->cw_extra) b->cw_extra = calloc(1, sizeof *b->cw_extra);
+        if (b->cw_extra) {
+            if (b->cw == 1) {
+                b->cw_extra->mask = 0;
+                cw_merge_level(b->cw_extra, b->cw_lv, b->cw_l0, b->cw_l1, b->cw_x0, b->cw_y0, b->cw_x1, b->cw_y1);
+                b->cw = 3;
+            }
+            cw_merge_level(b->cw_extra, level, layer0, l1, xb, yb, x1, y1);
+        } else {
+            b->cw = 2;
+        }
+    } else {
+        b->cw = 2;
+    }
     pthread_mutex_unlock(&cw_mu);
+    if (!b->gpu_owned) {
+        // CPU-backed texture already uploaded: mark dirty so upload_texture_ex bypasses 8-frame stagger / sampling
+        // and uploads only the dirty sub-region(s) on >=8MB textures (or refreshes immediately on smaller textures).
+        __atomic_store_n(&b->cpu_texels_dirty, 1, __ATOMIC_RELEASE);
+        return;
+    }
     static int nlog;
     if (nlog++ < 12)
         LOG("[tex] texels written into a GPU-drawn %ux%u fmt %#x: level %u, %ux%u blocks at %u,%u - sent up on its next use\n",
             t->width, t->height, t->format, level, wb, hb, xb, yb);
 }
-static void upload_texels_written(NvnTexture *t, TexBackend *b) {
-    pthread_mutex_lock(&cw_mu);
-    uint8_t cw = b->cw;
-    uint32_t lv = b->cw_lv, l0 = b->cw_l0, l1 = b->cw_l1, x0 = b->cw_x0, y0 = b->cw_y0, x1 = b->cw_x1, y1 = b->cw_y1;
-    b->cw = 0;
-    pthread_mutex_unlock(&cw_mu);
-    const FormatInfo *fi = t->layout.fmt;
-    VkFmt mf = fmt_of(t->format);
-    bool plain = cw == 1 && fi && fi->bpb && fi->bpb != 3 && !b->astc_bw && b->format == mf.vf &&
-#ifdef __ANDROID__
-                 !b->bc_vf &&
-#endif
-                 !(t->flags & 0x50) && b->depth == 1 && lv >= b->skip && lv < t->layout.levels &&
-                 b->aspect != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
-                 !(b->scalable && (b->width != t->width || b->height != t->height));
-    if (!plain) {  // (the whole texture from memory, as a first upload)
-        b->uploaded = false;
-        upload_texture(t, b);
-        return;
-    }
+
+static void upload_texels_written_region(NvnTexture *t, TexBackend *b, VkCommandBuffer cb, const FormatInfo *fi,
+                                         bool linear, uint32_t lv, uint32_t l0, uint32_t l1,
+                                         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    extern uint64_t nvn_linear_rt_pitch(uint64_t row_bytes);
     LevelLayout l = tegra_level(&t->layout, lv);
     if (x1 > l.wb) x1 = l.wb;
     if (y1 > l.hb) y1 = l.hb;
     if (x0 >= x1 || y0 >= y1) return;
     uint32_t wb = x1 - x0, hb = y1 - y0, il = lv - b->skip;
     uint64_t row = (uint64_t)wb * fi->bpb, layer_size = tegra_layer_size(&t->layout);
+    uint64_t full_row = (uint64_t)l.wb * fi->bpb;
+    uint64_t lin_stride = (t->flags & 0x10) ? t->stride : nvn_linear_rt_pitch(full_row);
+    if (lin_stride < full_row) lin_stride = full_row;
     uint32_t layers = b->layers ? b->layers : 1;
-    VkCommandBuffer cb = vk_upload_cmd();
     for (uint32_t layer = l0; layer <= l1 && layer < layers; layer++) {
         VkSpan s = vk_transient(row * hb, 16);
         uint8_t *surface = (uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
-        tegra_copy_region(surface, s.ptr, row, row * hb, &l, fi->bpb, x0, y0, 0, wb, hb, 1, true);
+        if (linear) {
+            uint8_t *dst = s.ptr;
+            for (uint32_t y = 0; y < hb; y++)
+                memcpy(dst + (uint64_t)y * row, surface + (uint64_t)(y0 + y) * lin_stride + (uint64_t)x0 * fi->bpb, row);
+        } else {
+            tegra_copy_region(surface, s.ptr, row, row * hb, &l, fi->bpb, x0, y0, 0, wb, hb, 1, true);
+        }
         uint32_t px = x0 * fi->bw, py = y0 * fi->bh, w = wb * fi->bw, h = hb * fi->bh;
         if (px + w > level_w(b, il)) w = level_w(b, il) > px ? level_w(b, il) - px : 0;
         if (py + h > level_h(b, il)) h = level_h(b, il) > py ? level_h(b, il) - py : 0;
@@ -2889,8 +3006,63 @@ static void upload_texels_written(NvnTexture *t, TexBackend *b) {
                                 .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
                                                      il, layer, 1},
                                 .imageOffset = {(int32_t)px, (int32_t)py, 0}, .imageExtent = {w, h, 1}};
+        vk_dl_note_upload((void *)b->image, w, h, il);
         vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+        texture_trace_record(TEX_TRACE_NATIVE, row * hb, row * hb, 0);
     }
+}
+
+static bool upload_texels_written_try(NvnTexture *t, TexBackend *b) {
+    TexDirtyLevels dl = {0};
+    pthread_mutex_lock(&cw_mu);
+    uint8_t cw = b->cw;
+    uint32_t lv = b->cw_lv, l0 = b->cw_l0, l1 = b->cw_l1, x0 = b->cw_x0, y0 = b->cw_y0, x1 = b->cw_x1, y1 = b->cw_y1;
+    if (cw == 3 && b->cw_extra) {
+        dl = *b->cw_extra;
+        b->cw_extra->mask = 0;
+    }
+    b->cw = 0;
+    pthread_mutex_unlock(&cw_mu);
+    if (!cw) return false;
+    const FormatInfo *fi = t->layout.fmt;
+    VkFmt mf = fmt_of(t->format);
+    bool linear = (t->flags & 0x50) != 0;
+    bool plain = (cw == 1 || (cw == 3 && dl.mask != 0)) && fi && fi->bpb && fi->bpb != 3 &&
+                 !vk_depth16_wide(t->format, b->format) && !b->astc_bw && b->format == mf.vf &&
+#ifdef __ANDROID__
+                 !b->bc_vf &&
+#endif
+                 b->depth == 1 && b->tp <= 0 &&
+                 b->aspect != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
+                 !(b->scalable && (b->width != t->width || b->height != t->height));
+    if (plain && linear && t->layout.levels > 1) plain = false;
+    if (plain && cw == 1 && (lv < b->skip || lv >= t->layout.levels)) plain = false;
+    if (plain && cw == 3) {
+        for (uint32_t m = 0; m < CW_MAX_LEVELS; m++) {
+            if ((dl.mask & (uint16_t)(1u << m)) && (m < b->skip || m >= t->layout.levels)) {
+                plain = false;
+                break;
+            }
+        }
+    }
+    if (!plain) return false;
+    VkCommandBuffer cb = vk_upload_cmd();
+    if (cw == 1) {
+        upload_texels_written_region(t, b, cb, fi, linear, lv, l0, l1, x0, y0, x1, y1);
+    } else {
+        for (uint32_t m = 0; m < CW_MAX_LEVELS; m++) {
+            if (!(dl.mask & (uint16_t)(1u << m))) continue;
+            upload_texels_written_region(t, b, cb, fi, linear, m, dl.lv[m].l0, dl.lv[m].l1,
+                                         dl.lv[m].x0, dl.lv[m].y0, dl.lv[m].x1, dl.lv[m].y1);
+        }
+    }
+    return true;
+}
+
+static void upload_texels_written(NvnTexture *t, TexBackend *b) {
+    if (upload_texels_written_try(t, b)) return;
+    b->uploaded = false;
+    upload_texture(t, b);
 }
 
 // GPU-to-GPU clone from an already-uploaded immutable live texture (avoids re-transcoding BC->ASTC when the

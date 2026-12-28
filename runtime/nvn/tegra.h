@@ -38,6 +38,9 @@ uint64_t tegra_total_size(const TexLayout *t);
 // Copy a block-linear level slice into a linear buffer (row pitch = wb * bpb).
 void tegra_deswizzle(const uint8_t *src, uint8_t *dst, uint32_t wb, uint32_t hb, uint32_t d, uint32_t bpb,
                      uint32_t block_height_log2, uint32_t block_depth_log2);
+// Deswizzle a contiguous horizontal band of rows [y0, y0 + rh) from a 2D block-linear surface into dst (row pitch = wb * bpb).
+void tegra_deswizzle_rows(const uint8_t *src, uint8_t *dst, uint32_t wb, uint32_t hb, uint32_t y0, uint32_t rh,
+                          uint32_t bpb, uint32_t block_height_log2);
 void tegra_swizzle(const uint8_t *src, uint8_t *dst, uint32_t wb, uint32_t hb, uint32_t d, uint32_t bpb,
                    uint32_t block_height_log2, uint32_t block_depth_log2);
 // A region of a level (blocks x0, y0, slice z0; wb x hb x d of them) between the level's block-linear storage `surface`

@@ -287,9 +287,13 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
     return l;
 }
 
-// (sgsr1.frag: all but its texture reads)
+// (sgsr1.frag: all but its texture reads; pc.b.z > 0.5 enables reversible Karis/Reinhard HDR tonemapping + 2x2 anti-ringing)
 #define SGSR1_BODY \
-        "float fastLanczos2(float x) { float wA = x - 4.0; float wB = x * wA - wA; wA *= wA; return wB * wA; }\n" \
+        "float sgsr1_tm_luma1(float l) { return l / (1.0 + max(l, 0.0)); }\n" \
+               "vec4 sgsr1_tm_luma(vec4 l) { return l / (vec4(1.0) + max(l, vec4(0.0))); }\n" \
+               "vec3 sgsr1_tm_rgb(vec3 c) { vec3 p = max(c, vec3(0.0)); return p / (1.0 + max(p.r, max(p.g, p.b))); }\n" \
+               "vec3 sgsr1_inv_tm_rgb(vec3 c) { return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-4); }\n" \
+               "float fastLanczos2(float x) { float wA = x - 4.0; float wB = x * wA - wA; wA *= wA; return wB * wA; }\n" \
                "vec2 weightY(float dx, float dy, float c, float std) {\n" \
                "  float x = (dx * dx + dy * dy) * 0.55 + clamp(abs(c) * std, 0.0, 1.0);\n" \
                "  float w = fastLanczos2(x);\n" \
@@ -298,23 +302,44 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
                "void main() {\n" \
                "  vec4 vi = pc.a;\n" \
                "  vec2 uv = gl_FragCoord.xy / pc.b.xy;\n" \
-               "  vec4 color = bilinear(uv);\n" \
-               "  float alpha = color.w;\n" \
+               "  bool is_hdr = pc.b.z > 0.5;\n" \
+               "  vec4 color;\n" \
+               "  float alpha, centerG;\n" \
+               "  vec3 mnRGB = vec3(0.0), mxRGB = vec3(1.0);\n" \
+               "  if (is_hdr) {\n" \
+               "    vec2 x = uv * vi.zw - 0.5, f = fract(x);\n" \
+               "    ivec2 i = ivec2(floor(x));\n" \
+               "    vec4 c00 = tx(i), c10 = tx(i + ivec2(1, 0)), c01 = tx(i + ivec2(0, 1)), c11 = tx(i + ivec2(1, 1));\n" \
+               "    vec3 t00 = sgsr1_tm_rgb(c00.rgb), t10 = sgsr1_tm_rgb(c10.rgb);\n" \
+               "    vec3 t01 = sgsr1_tm_rgb(c01.rgb), t11 = sgsr1_tm_rgb(c11.rgb);\n" \
+               "    mnRGB = min(min(t00, t10), min(t01, t11));\n" \
+               "    mxRGB = max(max(t00, t10), max(t01, t11));\n" \
+               "    color.rgb = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);\n" \
+               "    alpha = mix(mix(c00.a, c10.a, f.x), mix(c01.a, c11.a, f.x), f.y);\n" \
+               "    centerG = mix(mix(sgsr1_tm_luma1(c00.g), sgsr1_tm_luma1(c10.g), f.x),\n" \
+               "                  mix(sgsr1_tm_luma1(c01.g), sgsr1_tm_luma1(c11.g), f.x), f.y);\n" \
+               "  } else {\n" \
+               "    color = bilinear(uv);\n" \
+               "    alpha = color.w;\n" \
+               "    centerG = color.y;\n" \
+               "  }\n" \
                "  vec2 imgCoord = uv * vi.zw + vec2(-0.5, 0.5);\n" \
                "  vec2 imgCoordPixel = floor(imgCoord);\n" \
                "  vec2 coord = imgCoordPixel * vi.xy;\n" \
                "  vec2 pl = imgCoord - imgCoordPixel;\n" \
                "  vec4 left = gatherG(coord);\n" \
-               "  float edgeVote = abs(left.z - left.y) + abs(color.y - left.y) + abs(color.y - left.z);\n" \
+               "  if (is_hdr) left = sgsr1_tm_luma(left);\n" \
+               "  float edgeVote = abs(left.z - left.y) + abs(centerG - left.y) + abs(centerG - left.z);\n" \
                "  if (edgeVote > EdgeThreshold) {\n" \
                "    coord.x += vi.x;\n" \
                "    vec4 right = gatherG(coord + vec2(vi.x, 0.0));\n" \
                "    vec4 upDown;\n" \
                "    upDown.xy = gatherG(coord + vec2(0.0, -vi.y)).wz;\n" \
                "    upDown.zw = gatherG(coord + vec2(0.0, vi.y)).yx;\n" \
+               "    if (is_hdr) { right = sgsr1_tm_luma(right); upDown = sgsr1_tm_luma(upDown); }\n" \
                "    float mean = (left.y + left.z + right.x + right.w) * 0.25;\n" \
                "    left -= vec4(mean); right -= vec4(mean); upDown -= vec4(mean);\n" \
-               "    color.w = color.y - mean;\n" \
+               "    color.w = centerG - mean;\n" \
                "    float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) + abs(right.x) + abs(right.y) +\n" \
                "                abs(right.z) + abs(right.w) + abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);\n" \
                "    float sumMean = 1.014185e+01 / sum;\n" \
@@ -336,8 +361,14 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
                "    float minY = min(min(left.y, left.z), min(right.x, right.w));\n" \
                "    float deltaY = clamp(EdgeSharpness * finalY, minY, maxY) - color.w;\n" \
                "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);\n" /* (smooth high contrast input) */ \
-               "    color.xyz = clamp(color.xyz + deltaY, 0.0, 1.0);\n" \
+               "    if (is_hdr) {\n" \
+               "      color.xyz = clamp(color.xyz + deltaY, mnRGB, mxRGB);\n" \
+               "      color.xyz = clamp(color.xyz, 0.0, 0.9995);\n" \
+               "    } else {\n" \
+               "      color.xyz = clamp(color.xyz + deltaY, 0.0, 1.0);\n" \
+               "    }\n" \
                "  }\n" \
+               "  if (is_hdr) color.xyz = sgsr1_inv_tm_rgb(clamp(color.xyz, 0.0, 0.9995));\n" \
                "  o = vec4(color.xyz, alpha);\n" \
                "}\n"
 
@@ -753,14 +784,14 @@ static const char *builtin_src(const char *name, int *stage) {
     "layout(set = 0, binding = 0) uniform sampler2D ps0;\n"                                                            \
     "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"                                                        \
     "layout(location = 0) out vec4 o;\n"                                                                               \
-    "const float EdgeThreshold = 8.0 / 255.0, EdgeSharpness = 2.0;\n"
+    "const float EdgeThreshold = 8.0 / 255.0, EdgeSharpness = 2.0;\n"                                                  \
+    "vec4 tx(ivec2 p) { return texelFetch(ps0, clamp(p, ivec2(0), ivec2(pc.a.zw) - 1), 0); }\n"
         if (!fetch)
             return SGSR1_HEAD
                "vec4 bilinear(vec2 uv) { return texture(ps0, uv); }\n"
                "vec4 gatherG(vec2 uv) { return textureGather(ps0, uv, 1); }\n"
                SGSR1_BODY;
         return SGSR1_HEAD
-               "vec4 tx(ivec2 p) { return texelFetch(ps0, clamp(p, ivec2(0), ivec2(pc.a.zw) - 1), 0); }\n"
                "vec4 bilinear(vec2 uv) {\n"
                "  vec2 x = uv * pc.a.zw - 0.5, f = fract(x);\n"
                "  ivec2 i = ivec2(floor(x));\n"

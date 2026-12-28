@@ -12,7 +12,7 @@ enum {
     HEAP_VC_BUDGET_DEFAULT_MB = 768,
     HEAP_PLACED_LOW_RAM_THRESH_GB = 10,   // matches alias_memory.c (< 10 GB disables vk_vamm)
     HEAP_PROG_KEEP_DEFAULT = 1000,        // legacy Mali / low-RAM copy-mode program cap
-    HEAP_PROG_KEEP_PLACED = 1200,         // placed-heap default: keeps shader module/layout RSS bounded on <10 GB devices
+    HEAP_PROG_KEEP_PLACED = 800,          // placed-heap default: bounds shader module/layout RSS on 8 GB S22
     HEAP_RING_CHUNK_DEFAULT_MB = 64,      // normal transient ring chunk size
     HEAP_RING_CHUNK_TIGHT_MB = 16,        // transient ring chunk size on low-RAM or <10 GB GPU-placed heap (avoids +192 MB bursts)
     HEAP_RING_KEEP_DEFAULT = 4,           // normal transient ring kept chunk count
@@ -20,22 +20,25 @@ enum {
     HEAP_RING_IDLE_FRAMES_DEFAULT = 300,  // ~10 s at 30 fps
     HEAP_RING_IDLE_FRAMES_TIGHT = 150,    // ~5 s at 30 fps (~2.5 s at 60 fps menus) to reclaim menu bursts promptly
     HEAP_VMA_BLOCK_TIGHT_MB = 4,          // 4 MB VMA blocks on low-RAM / <10 GB GPU-placed heap (prevents 150+ MB pinned slack)
-    HEAP_TEX_BUDGET_PLACED_8GB_MB = 320,  // default 320 MB GPU texture/RT cap on <10 GB placed-heap (matches true VmaAllocationInfo.size)
-    HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~262 MB at 320 MB) to avoid cliff thrashing
+    HEAP_TEX_BUDGET_PLACED_8GB_MB = 330,  // default 330 MB GPU texture/RT cap on <10 GB placed-heap (GameHub-safe headroom)
+    HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~270 MB at 330 MB) to avoid cliff thrashing
     HEAP_TEX_EMERGENCY_OVER_MB = 16,      // live_bytes > budget + 16 MB uses emergency cooldown (or prealloc ceiling bypass when !low_yield)
-    HEAP_TEX_PREALLOC_EVICT_MIN_BYTES = (1 << 20), // >= 1 MB texture/RT alloc while over budget triggers pre-alloc eviction
+    HEAP_TEX_PREALLOC_EVICT_MIN_BYTES = (4 << 20), // >= 4 MB texture/RT alloc while over budget triggers pre-alloc eviction
     HEAP_TEX_EVICT_COOLDOWN_FRAMES = 90,  // minimum frames between non-emergency general texture budget eviction passes
     HEAP_TEX_EMERGENCY_COOLDOWN_FRAMES = 45, // minimum 45-frame (~1.5 s) cooldown between emergency evictions to prevent per-frame microdip storms
     HEAP_TEX_LOW_YIELD_BACKOFF_FRAMES = 90,  // 90-frame (~3 s) backoff whenever an eviction pass frees < 4 MB (prevents 0 MB loops)
     HEAP_TEX_LOW_YIELD_MIN_BYTES = (4 << 20), // < 4 MB freed in an eviction pass triggers 90-frame low-yield backoff
     HEAP_TEX_EVICT_IDLE_FRAMES_DEFAULT = 150,  // ~5 s at 30 fps (~2.5 s at 60 fps menus) before normal general texture eviction
     HEAP_TEX_EMERGENCY_IDLE_FRAMES = 12,  // fallback emergency idle floor (still fence-completed & non-pinned) during Scope/Map spikes
-    HEAP_STALE_RT_IDLE_FRAMES_PLACED_8GB = 60, // ~2 s at 30 fps before trimming stale >512x512 menu/map/scope RTs on <10 GB placed-heap
+    HEAP_STALE_RT_IDLE_FRAMES_PLACED_8GB = 60, // ~2 s at 30 fps before trimming stale >4 MB menu/map/scope RTs on <10 GB placed-heap
+    HEAP_STALE_UI_RT_MAX_BYTES = (4 << 20),    // <= 4 MB UI/blur RTs keep warm across D-pad weapon/shield quick-switches
+    HEAP_STALE_UI_RT_IDLE_FRAMES = 300,        // ~10 s at 30 fps idle grace for <= 4 MB UI/blur RTs before stale RT trimming
     HEAP_RELOAD_RT_IDLE_FRAMES = 12,      // prompt stale-RT trim idle floor on [synclag] off save-reload transitions
     HEAP_TEX_PRESENTED_HOLD_FRAMES = 120, // protect active swapchain/screen presentation targets presented within the last 120 frames
-    HEAP_TEX_DEDICATED_MIN_BYTES = (256 << 10), // >= 256 KB images get dedicated VkDeviceMemory on tight RAM so eviction frees slabs immediately
-    HEAP_RT_DEDICATED_MIN_BYTES = (128 << 10),  // >= 128 KB RTs get dedicated VkDeviceMemory on tight RAM (zero VMA block slack)
+    HEAP_TEX_DEDICATED_MIN_BYTES = (256 << 10), // >= 256 KB sampled images get dedicated VkDeviceMemory on tight RAM
+    HEAP_RT_DEDICATED_MIN_BYTES = (2 << 20),    // > 2 MB RTs get dedicated VkDeviceMemory; <= 2 MB UI/blur RTs stay in VMA blocks
     HEAP_VC_DEDICATED_MIN_BYTES = (256 << 10),  // >= 256 KB vcache buffers get dedicated VkDeviceMemory on tight RAM
+    HEAP_TEX_HUGE_PARTIAL_MIN_BYTES = (8 << 20), // >= 8 MB CPU-backed textures (e.g. 5120x5120 fmt 0x49) use partial WriteTexels uploads
     HEAP_WB_MED_SLOT_BYTES = (64 << 10),        // 64 KB medium write-back slots (covers 8..64 KB terrain normal/height mips)
     HEAP_WB_MED_SLOTS_DEFAULT = 64,             // 64 x 64 KB = 4 MB medium write-back tier (4x slot count vs 16 big slots)
     HEAP_WB_TIER_SMALL = 0,
@@ -46,10 +49,10 @@ enum {
     HEAP_WB_BIG_SLOTS_MIN = 4,            // minimum tunable LARECOMP_WB_MB slots
     HEAP_WB_BIG_SLOTS_MAX = 64,           // maximum tunable LARECOMP_WB_MB slots
     HEAP_TEX_SMALL_ICON_MAX_DIM = 512,    // protect small offscreen 3D icon renders (e.g. fused weapon icons <= 512x512) from RT eviction
-    HEAP_FONT_ATLAS_WIDTH = 2048,         // TotK's dynamic CPU-written 2D R8 font glyph atlas exact width
-    HEAP_FONT_ATLAS_HEIGHT = 4096,        // TotK's dynamic CPU-written 2D R8 font glyph atlas exact height
-    HEAP_FONT_ATLAS_SLICES = 16,          // 16 slices (512 KB / 256 rows each) hashed in parallel on every bound frame
-    HEAP_PIPE_KEEP_PLACED_8GB = 1500,     // default graphics pipeline cap on <10 GB placed-heap (bounds Turnip ir3 malloc RSS)
+    HEAP_FONT_ATLAS_WIDTH = 2048,         // TotK's primary dynamic CPU-written 2D R8 font glyph atlas width
+    HEAP_FONT_ATLAS_HEIGHT = 4096,        // TotK's primary dynamic CPU-written 2D R8 font glyph atlas height
+    HEAP_FONT_ATLAS_SLICES = 16,          // 16 slices hashed in parallel on every bound frame
+    HEAP_PIPE_KEEP_PLACED_8GB = 1700,     // default graphics pipeline cap on <10 GB placed-heap (+128 burst slack)
     HEAP_PIPE_KEEP_LOW_RAM = 1500,        // legacy non-placed low-RAM / non-Adreno graphics pipeline cap
     HEAP_PIPE_BURST_SLACK = 128,          // overshoot above pipe_keep that triggers immediate burst LRU pruning
     HEAP_PIPE_EVICT_SLICE_MAX = 32,       // max unused VkPipelines destroyed per frame during normal time-sliced pruning (0 = uncapped on OOM)
@@ -590,18 +593,36 @@ static inline bool heap_tex_prealloc_should_evict(uint64_t live_bytes, uint64_t 
 }
 
 // LARECOMP_FONT_ATLAS_HASH (default 1): enables same-frame 16-slice parallel hashing + coalesced dirty-row partial
-// upload and GPU eviction protection strictly for TotK's dynamic CPU-written 2048x4096 R8 font glyph atlas.
+// upload and GPU eviction/pageout protection for dynamic CPU-written glyph caches in placed-heap memory.
 static inline bool heap_font_atlas_hash_env_on(const char *env_val) {
     if (!env_val || !*env_val) return true;
     return atoi(env_val) != 0;
 }
 
-// Strictly matches TotK's dynamic CPU-written 2D R8 font glyph atlas:
-// fmt == 0x1 (R8), target == 1 (2D), !gpu_owned, width == 2048, height == 4096.
+static inline bool heap_tex_is_r8_or_rg8(uint32_t nvn_fmt) {
+    return (nvn_fmt >= 0x01u && nvn_fmt <= 0x04u) || (nvn_fmt >= 0x0Du && nvn_fmt <= 0x10u);
+}
+
+// Broadened glyph-atlas matcher: covers all non-RT single-mip 2D CPU-written glyph caches:
+//   - R8/RG8 2D textures >= 512x512 (block-linear or linear)
+//   - Pitch-linear (NVN_TEXTURE_FLAGS_LINEAR = 0x10) 2D textures >= 256x256
+// Strictly excludes GPU-owned RTs, depth targets, RS_SCENE/RS_OUT scaled RTs, DISPLAY (0x01) / LINEAR_RT (0x40),
+// mipmapped (levels > 1), multi-layer (layers > 1), and non-2D targets.
+static inline bool heap_tex_is_font_atlas_ex(uint32_t nvn_fmt, uint8_t target, uint32_t flags,
+                                             uint32_t levels, uint32_t layers, bool gpu_owned,
+                                             bool is_depth, uint8_t rs_group,
+                                             uint32_t width, uint32_t height) {
+    if (gpu_owned || is_depth || target != 1u || rs_group != 0u) return false;
+    if (levels > 1u || layers > 1u) return false;
+    if (flags & (0x01u | 0x40u)) return false;
+    if (heap_tex_is_r8_or_rg8(nvn_fmt) && width >= 512u && height >= 512u) return true;
+    if ((flags & 0x10u) != 0u && width >= 256u && height >= 256u) return true;
+    return false;
+}
+
 static inline bool heap_tex_is_font_atlas(uint32_t nvn_fmt, uint8_t target, bool gpu_owned,
                                           uint32_t width, uint32_t height) {
-    return nvn_fmt == 0x1u && target == 1u && !gpu_owned &&
-           width == (uint32_t)HEAP_FONT_ATLAS_WIDTH && height == (uint32_t)HEAP_FONT_ATLAS_HEIGHT;
+    return heap_tex_is_font_atlas_ex(nvn_fmt, target, 0u, 1u, 1u, gpu_owned, false, 0u, width, height);
 }
 
 // Computes the byte range [off, off + len) of slice `slice_idx` (0..15) for 16-slice font atlas hashing.
@@ -667,6 +688,41 @@ static inline int heap_font_atlas_dirty_rows(uint16_t dirty_mask, uint64_t total
     return n;
 }
 
+// Maps dirty font-atlas slice bits for a Tegra block-linear 2D surface to coalesced block-row-aligned Y-row bands
+// [out_y0[k], out_y0[k] + out_h[k]), guaranteeing every GOB block touching a dirty byte slice is deswizzled whole.
+static inline int heap_font_atlas_dirty_rows_bl(uint16_t dirty_mask, uint64_t total_bytes, uint32_t width_gobs,
+                                                uint32_t bh_log2, uint32_t height,
+                                                uint32_t out_y0[HEAP_FONT_ATLAS_SLICES],
+                                                uint32_t out_h[HEAP_FONT_ATLAS_SLICES]) {
+    if (!dirty_mask || !total_bytes || !width_gobs || !height || bh_log2 > 5u || !out_y0 || !out_h) return 0;
+    uint32_t gob_rows = 8u << bh_log2;
+    uint64_t block_row_bytes = (uint64_t)width_gobs * (512ull << bh_log2);
+    if (!block_row_bytes) return 0;
+    int n = 0;
+    for (uint8_t s = 0; s < (uint8_t)HEAP_FONT_ATLAS_SLICES; s++) {
+        if (!(dirty_mask & (uint16_t)(1u << s))) continue;
+        uint64_t soff = 0, slen = 0;
+        heap_font_atlas_slice_range(total_bytes, s, &soff, &slen);
+        if (!slen) continue;
+        uint64_t by0 = soff / block_row_bytes;
+        uint64_t by1 = (soff + slen + block_row_bytes - 1ull) / block_row_bytes;
+        uint64_t r0 = by0 * (uint64_t)gob_rows;
+        uint64_t r1 = by1 * (uint64_t)gob_rows;
+        if (r0 > height) r0 = height;
+        if (r1 > height) r1 = height;
+        if (r0 >= r1) continue;
+        if (n > 0 && (uint32_t)r0 <= out_y0[n - 1] + out_h[n - 1]) {
+            uint32_t end = (uint32_t)r1;
+            if (end > out_y0[n - 1] + out_h[n - 1]) out_h[n - 1] = end - out_y0[n - 1];
+        } else {
+            out_y0[n] = (uint32_t)r0;
+            out_h[n] = (uint32_t)(r1 - r0);
+            n++;
+        }
+    }
+    return n;
+}
+
 // Minimum idle frames before an unused texture can be evicted under opt-in general budget eviction
 // (LARECOMP_TEX_EVICT_IDLE_FRAMES overrides, clamped to 30..3600; default 150 frames ~5 s at 30 fps).
 static inline uint64_t heap_tex_evict_idle_frames(const char *env_val) {
@@ -694,13 +750,13 @@ static inline uint64_t heap_stale_rt_idle_frames(bool placed_tight_ram, const ch
     return placed_tight_ram ? (uint64_t)HEAP_STALE_RT_IDLE_FRAMES_PLACED_8GB : 0ull;
 }
 
-// Use dedicated VMA allocations for >= 1 MB textures and >= 512 KB color/depth render targets on low-RAM or < 10 GB
-// GPU-placed heap so destroying or evicting Scope/Map/menu RTs and large textures immediately calls vkFreeMemory()
-// and returns 100% of those pages to KGSL/Android with 0 MB VMA block slack.
+// Use dedicated VMA allocations for >= 256 KB sampled textures and > 2 MB color/depth render targets on low-RAM or
+// < 10 GB GPU-placed heap; keep <= 2 MB transient UI/blur RTs in VMA blocks to avoid KGSL alloc/free hitches during
+// D-pad equipment quick-switches while still freeing large Scope/Map/menu RTs directly to KGSL.
 static inline bool heap_tex_dedicated_alloc_ex(bool low_ram, bool placed_tight_ram, bool is_rt, uint64_t est_bytes) {
     if (!(low_ram || placed_tight_ram)) return false;
-    if (est_bytes >= (uint64_t)HEAP_TEX_DEDICATED_MIN_BYTES) return true;
-    return is_rt && est_bytes >= (uint64_t)HEAP_RT_DEDICATED_MIN_BYTES;
+    if (is_rt) return est_bytes > (uint64_t)HEAP_RT_DEDICATED_MIN_BYTES;
+    return est_bytes >= (uint64_t)HEAP_TEX_DEDICATED_MIN_BYTES;
 }
 
 static inline bool heap_tex_dedicated_alloc(bool low_ram, bool placed_tight_ram, uint64_t est_bytes) {
@@ -817,10 +873,22 @@ static inline bool heap_tex_recently_presented(const HeapTexEvictInfo *t, uint64
     return now_frame - t->presented_frame <= (uint64_t)HEAP_TEX_PRESENTED_HOLD_FRAMES;
 }
 
+// Effective idle grace for stale RT trimming: <= 4 MB non-depth UI/blur RTs keep warm for 300 frames (~10 s) so
+// D-pad weapon/shield quick-switches reuse warm RTs, while > 4 MB Map/Scope RTs and depth RTs trim at base_idle (60f).
+// Save-reload / emergency trims (base_idle <= HEAP_RELOAD_RT_IDLE_FRAMES) retain their prompt 12-frame floor.
+static inline uint64_t heap_stale_rt_effective_idle(uint64_t alloc_bytes, bool is_depth, uint64_t base_idle) {
+    if (!base_idle) return 0ull;
+    if (base_idle <= (uint64_t)HEAP_RELOAD_RT_IDLE_FRAMES) return base_idle;
+    if (!is_depth && alloc_bytes <= (uint64_t)HEAP_STALE_UI_RT_MAX_BYTES &&
+        base_idle < (uint64_t)HEAP_STALE_UI_RT_IDLE_FRAMES)
+        return (uint64_t)HEAP_STALE_UI_RT_IDLE_FRAMES;
+    return base_idle;
+}
+
 // Lightweight stale menu/map/scope render-target eligibility (LARECOMP_STALE_RT_IDLE_FRAMES):
 //   - ONLY evicts GPU-owned render targets (never touches sampled CPU-uploaded textures -> zero open-world thrashing).
 //   - Strictly requires non-pinned (including keep_screen_rt), not recently presented (within 120 frames),
-//     non-font-atlas, no pending CPU work, last_seq <= done_seq, idle >= idle_frames.
+//     non-font-atlas, no pending CPU work, last_seq <= done_seq, idle >= effective idle_frames (300f for <= 4 MB UI/blur RTs).
 //   - Narrowed RS_OUT protection: RS_OUT (rs_group == 2) is protected while !in_world (loading/title screens) or when
 //     pinned (keep_screen_rt) or recently presented (<= 120 frames), while idle (>60 frames) Scope/Map/menu RS_OUT RTs
 //     trim cleanly during in-world gameplay.
@@ -831,7 +899,8 @@ static inline bool heap_stale_rt_evict_eligible(const HeapTexEvictInfo *t, uint6
     if (!t || !idle_frames || !t->has_image || !t->alloc_bytes || !t->gpu_owned) return false;
     if (t->pinned || heap_tex_recently_presented(t, now_frame) || t->has_pending_cpu || t->is_font_atlas) return false;
     if (t->last_seq > done_seq) return false;
-    if (now_frame >= t->last_frame && now_frame - t->last_frame < idle_frames) return false;
+    uint64_t req_idle = heap_stale_rt_effective_idle(t->alloc_bytes, t->is_depth, idle_frames);
+    if (now_frame >= t->last_frame && now_frame - t->last_frame < req_idle) return false;
     if (t->target != 1 || t->levels > 1 || t->layers > 1) return false;
     if (t->rs_group == 2 && !t->in_world) return false;  // protect RS_OUT loading/title backdrops while !in_world
     if (t->rs_group == 0 && !t->is_depth) return false;
@@ -840,7 +909,7 @@ static inline bool heap_stale_rt_evict_eligible(const HeapTexEvictInfo *t, uint6
 }
 
 // Strictly safe eligibility check for LRU texture/RT budget eviction:
-//   - Never evicts protected CPU-written 2D R8 2048x4096 font atlases (t->is_font_atlas).
+//   - Never evicts protected CPU-written glyph atlases (t->is_font_atlas).
 //   - GPU-owned render targets delegate to heap_stale_rt_evict_eligible (same strict icon/screen/persistent protections).
 //   - Sampled CPU-uploaded textures (!gpu_owned): eligible when uploaded, backed by guest RAM, not zero-discarded,
 //     non-pinned, not recently presented, fence-completed (last_seq <= done_seq), and idle >= idle_frames.
@@ -852,4 +921,112 @@ static inline bool heap_tex_evict_eligible(const HeapTexEvictInfo *t, uint64_t d
     if (t->last_seq > done_seq) return false;
     if (now_frame >= t->last_frame && now_frame - t->last_frame < idle_frames) return false;
     return t->uploaded && t->has_guest_addr && !t->discarded;
+}
+
+// Sharp post-quick-switch draw rebound detector: detects > 2x draw rebounds after a < 180-frame low-draw dip
+// (e.g. closing D-pad weapon/shield quick-switch where RS_SCENE never stopped) to trigger vk_note_menu_exit().
+enum {
+    HEAP_DRAW_REBOUND_MIN_BASE = 200,
+    HEAP_DRAW_REBOUND_MIN_REBOUND = 200,
+    HEAP_DRAW_REBOUND_MAX_DIP_FRAMES = HEAP_SYNCLAG_MENU_HOLD_FRAMES,
+};
+
+typedef struct {
+    uint32_t baseline;
+    uint32_t dip_draws;
+    uint32_t dip_frames;
+    bool in_dip;
+    bool triggered_midframe;
+} HeapDrawReboundTracker;
+
+static inline bool heap_draw_rebound_midframe(HeapDrawReboundTracker *t, uint32_t cur_frame_draws) {
+    if (!t || !t->in_dip || t->triggered_midframe) return false;
+    if (t->dip_frames == 0 || t->dip_frames >= (uint32_t)HEAP_DRAW_REBOUND_MAX_DIP_FRAMES) return false;
+    uint32_t ref = t->dip_draws ? t->dip_draws : 1u;
+    if (cur_frame_draws >= (uint32_t)HEAP_DRAW_REBOUND_MIN_REBOUND && cur_frame_draws > ref * 2u) {
+        t->triggered_midframe = true;
+        return true;
+    }
+    return false;
+}
+
+static inline bool heap_draw_rebound_frame_end(HeapDrawReboundTracker *t, uint32_t frame_draws) {
+    if (!t) return false;
+    bool triggered = false;
+    if (t->in_dip) {
+        uint32_t ref = t->dip_draws ? t->dip_draws : 1u;
+        bool rebound = frame_draws >= (uint32_t)HEAP_DRAW_REBOUND_MIN_REBOUND && frame_draws > ref * 2u;
+        if (rebound) {
+            if (!t->triggered_midframe && t->dip_frames > 0 &&
+                t->dip_frames < (uint32_t)HEAP_DRAW_REBOUND_MAX_DIP_FRAMES)
+                triggered = true;
+            t->in_dip = false;
+            t->dip_frames = 0;
+            t->dip_draws = 0;
+            t->triggered_midframe = false;
+            t->baseline = t->baseline ? (t->baseline * 3u + frame_draws) / 4u : frame_draws;
+            return triggered;
+        }
+        t->triggered_midframe = false;
+        t->dip_frames++;
+        if (frame_draws > 0 && (t->dip_draws == 0 || frame_draws < t->dip_draws))
+            t->dip_draws = frame_draws;
+        else if (frame_draws > 0)
+            t->dip_draws = (t->dip_draws * 3u + frame_draws) / 4u;
+        if (t->dip_frames >= (uint32_t)HEAP_DRAW_REBOUND_MAX_DIP_FRAMES) {
+            t->in_dip = false;
+            t->dip_frames = 0;
+            t->dip_draws = 0;
+            t->baseline = frame_draws;
+        }
+        return false;
+    }
+    if (t->baseline >= (uint32_t)HEAP_DRAW_REBOUND_MIN_BASE && frame_draws * 2u < t->baseline) {
+        t->in_dip = true;
+        t->dip_frames = 1;
+        t->dip_draws = frame_draws;
+        t->triggered_midframe = false;
+        return false;
+    }
+    if (!t->baseline) t->baseline = frame_draws;
+    else t->baseline = (t->baseline * 7u + frame_draws) / 8u;
+    return false;
+}
+
+// Optional LARECOMP_FAR_PLANE_M override (integer meters, clamped to 1000..25000; 0 or unset leaves Video setting intact).
+enum {
+    HEAP_FAR_PLANE_MIN_M = 1000,
+    HEAP_FAR_PLANE_MAX_M = 25000,
+};
+
+static inline int heap_far_plane_override_m(const char *env_val) {
+    if (!env_val || !*env_val) return 0;
+    char *end = NULL;
+    long v = strtol(env_val, &end, 10);
+    if (end == env_val || v <= 0) return 0;
+    if (v < HEAP_FAR_PLANE_MIN_M) v = HEAP_FAR_PLANE_MIN_M;
+    if (v > HEAP_FAR_PLANE_MAX_M) v = HEAP_FAR_PLANE_MAX_M;
+    return (int)v;
+}
+
+// SGSR 1 HDR reversible tonemap gate (LARECOMP_SGSR1_HDR_TM, default 1) and float HDR VkFormat detector.
+enum {
+    HEAP_VK_FMT_R16G16B16A16_SFLOAT = 97,
+    HEAP_VK_FMT_R32G32B32A32_SFLOAT = 109,
+    HEAP_VK_FMT_B10G11R11_UFLOAT_PACK32 = 122,
+};
+
+static inline bool heap_sgsr1_hdr_tm_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+static inline bool heap_vk_format_is_hdr_float(int vk_fmt) {
+    return vk_fmt == HEAP_VK_FMT_B10G11R11_UFLOAT_PACK32 ||
+           vk_fmt == HEAP_VK_FMT_R16G16B16A16_SFLOAT ||
+           vk_fmt == HEAP_VK_FMT_R32G32B32A32_SFLOAT;
+}
+
+static inline bool heap_sgsr1_hdr_tm_active(int vk_fmt, const char *env_val) {
+    return heap_sgsr1_hdr_tm_env_on(env_val) && heap_vk_format_is_hdr_float(vk_fmt);
 }

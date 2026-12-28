@@ -335,13 +335,13 @@ int main(void) {
     assert(async_skip_nodepth_allow(0, false, true, true) == false);
     assert(async_skip_nodepth_allow(2, false, true, false) == true);
 
-    // Program cache keep limit (LARECOMP_PROG_KEEP & placed-heap 1200 default).
-    assert(heap_prog_keep_limit(1500, true, NULL) == 1200);
-    assert(heap_prog_keep_limit(1500, true, "") == 1200);
-    assert(heap_prog_keep_limit(1500, false, NULL) == 1000);
+    // Program cache keep limit (LARECOMP_PROG_KEEP & placed-heap 800 default).
+    assert(heap_prog_keep_limit(1700, true, NULL) == 800);
+    assert(heap_prog_keep_limit(1700, true, "") == 800);
+    assert(heap_prog_keep_limit(1700, false, NULL) == 1000);
     assert(heap_prog_keep_limit(0, true, NULL) == 0);
-    assert(heap_prog_keep_limit(1500, true, "0") == 0);
-    assert(heap_prog_keep_limit(1500, true, "2000") == 2000);
+    assert(heap_prog_keep_limit(1700, true, "0") == 0);
+    assert(heap_prog_keep_limit(1700, true, "2000") == 2000);
 
     // --- 4b. Placed-heap 8 GB transient ring & VMA block policy (Purah Pad map / inventory / pause menu spike fix) ---
     assert(heap_placed_tight_ram(true, 7400ull << 20) == true);       // 8 GB phone with placed heap
@@ -484,11 +484,11 @@ int main(void) {
                                      true, false, true, 1, false) == HEAP_TEX_PAGEOUT_NONE);
     }
 
-    // --- 4d. Placed-heap 320 MB texture budget, 82% low-water, 45f emergency / 90f low-yield backoff, & stale RT trimmer ---
-    // General budget: default 320 MB on <10 GB placed-heap (matches true VmaAllocationInfo.size with UBWC padding);
+    // --- 4d. Placed-heap 330 MB texture budget, 82% low-water, 45f emergency / 90f low-yield backoff, & stale RT trimmer ---
+    // General budget: default 330 MB on <10 GB placed-heap (GameHub-safe headroom);
     // 0 (OFF) on >=10 GB or non-placed unless LARECOMP_TEX_BUDGET_MB opts in.
-    assert(heap_tex_budget_bytes(true, NULL) == (320ull << 20));
-    assert(heap_tex_budget_bytes(true, "") == (320ull << 20));
+    assert(heap_tex_budget_bytes(true, NULL) == (330ull << 20));
+    assert(heap_tex_budget_bytes(true, "") == (330ull << 20));
     assert(heap_tex_budget_bytes(false, NULL) == 0);
     assert(heap_tex_budget_bytes(true, "0") == 0);
     assert(heap_tex_budget_bytes(true, "-1") == 0);
@@ -525,22 +525,24 @@ int main(void) {
         // Reboot frame wrap clears cooldown safely.
         assert(heap_tex_budget_should_evict_cooldown(390 * MB, 360 * MB, 5, 500, true, &emerg) == true && emerg);
     }
-    // Pre-allocation eviction before >= 1 MB texture/RT creation when live + req exceeds budget:
+    // Pre-allocation eviction before >= 4 MB texture/RT creation when live + req exceeds budget:
     //   - Respects 45f cooldown when <= budget + 16 MB, and 90f backoff whenever prev_low_yield is true.
     //   - Bypasses 45f cooldown when !prev_low_yield and live + req > budget + 16 MB (emergency ceiling),
     //     while rejecting redundant same-frame scans (now_frame == last_evict_frame).
+    //   - < 4 MB menu/equipment textures/RTs never trigger emergency prealloc purges!
     assert(heap_tex_prealloc_should_evict_ex(361 * MB, 360 * MB, 4 * MB, 500, 0, false) == true);
     assert(heap_tex_prealloc_should_evict_ex(361 * MB, 360 * MB, 4 * MB, 544, 500, false) == false); // <= 376 MB: 45f cooldown
     assert(heap_tex_prealloc_should_evict_ex(361 * MB, 360 * MB, 4 * MB, 545, 500, false) == true);
-    assert(heap_tex_prealloc_should_evict_ex(375 * MB, 360 * MB, 2 * MB, 501, 500, false) == true);  // 377 MB > 376 MB bypasses 45f
-    assert(heap_tex_prealloc_should_evict_ex(375 * MB, 360 * MB, 2 * MB, 500, 500, false) == false); // same-frame dedup guard
-    assert(heap_tex_prealloc_should_evict_ex(375 * MB, 360 * MB, 2 * MB, 545, 500, true) == false);  // prev_low_yield enforces 90f even > 376 MB
+    assert(heap_tex_prealloc_should_evict_ex(375 * MB, 360 * MB, 4 * MB, 501, 500, false) == true);  // 379 MB > 376 MB bypasses 45f
+    assert(heap_tex_prealloc_should_evict_ex(375 * MB, 360 * MB, 4 * MB, 500, 500, false) == false); // same-frame dedup guard
+    assert(heap_tex_prealloc_should_evict_ex(375 * MB, 360 * MB, 4 * MB, 545, 500, true) == false);  // prev_low_yield enforces 90f even > 376 MB
     assert(heap_tex_prealloc_should_evict_ex(361 * MB, 360 * MB, 4 * MB, 589, 500, true) == false);  // 90f low-yield backoff
     assert(heap_tex_prealloc_should_evict_ex(361 * MB, 360 * MB, 4 * MB, 590, 500, true) == true);
-    assert(heap_tex_prealloc_should_evict(359 * MB, 360 * MB, 1 * MB) == false);  // 360 MB not over budget yet
-    assert(heap_tex_prealloc_should_evict(360 * MB, 360 * MB, 1 * MB) == true);   // 361 MB > 360 MB with >= 1 MB req
-    assert(heap_tex_prealloc_should_evict(390 * MB, 360 * MB, 512 * 1024) == false); // < 1 MB skips pre-alloc pass
-    assert(heap_tex_prealloc_should_evict(390 * MB, 0, 16 * MB) == false);           // budget disabled
+    assert(heap_tex_prealloc_should_evict(356 * MB, 360 * MB, 4 * MB) == false);  // 360 MB not over budget yet
+    assert(heap_tex_prealloc_should_evict(357 * MB, 360 * MB, 4 * MB) == true);   // 361 MB > 360 MB with >= 4 MB req
+    assert(heap_tex_prealloc_should_evict(390 * MB, 360 * MB, 3 * MB) == false);  // < 4 MB skips pre-alloc pass (no menu purges)
+    assert(heap_tex_prealloc_should_evict(390 * MB, 360 * MB, 1 * MB) == false);
+    assert(heap_tex_prealloc_should_evict(390 * MB, 0, 16 * MB) == false);        // budget disabled
 
     // Stale menu/map/scope RT trimmer (LARECOMP_STALE_RT_IDLE_FRAMES): default 60 on <10 GB placed-heap, 0 elsewhere.
     assert(heap_stale_rt_idle_frames(true, NULL) == 60);
@@ -559,13 +561,15 @@ int main(void) {
     assert(heap_tex_evict_idle_frames("180") == 180);
     assert(heap_tex_evict_idle_frames("9999") == 3600);
 
-    // Dedicated VMA slabs for >= 256 KB textures, >= 128 KB RTs, >= 256 KB vcache,
-    // and 16 MB wb_buf (LARECOMP_WB_MB) on <10 GB placed-heap.
+    // Dedicated VMA slabs for >= 256 KB sampled textures, > 2 MB RTs (<= 2 MB transient UI/blur RTs stay in VMA blocks),
+    // >= 256 KB vcache, and 16 MB wb_buf (LARECOMP_WB_MB) on <10 GB placed-heap.
     assert(heap_tex_dedicated_alloc(false, true, 256 * 1024) == true);
     assert(heap_tex_dedicated_alloc(false, true, 128 * 1024) == false);
-    assert(heap_tex_dedicated_alloc_ex(false, true, true, 128 * 1024) == true);    // RT >= 128 KB gets dedicated alloc
-    assert(heap_tex_dedicated_alloc_ex(false, true, true, 2 * MB) == true);        // RT >= 2 MB gets dedicated alloc
-    assert(heap_tex_dedicated_alloc_ex(false, true, true, 64 * 1024) == false);    // tiny RT < 128 KB stays suballocated
+    assert(heap_tex_dedicated_alloc_ex(false, true, true, 128 * 1024) == false);   // <= 2 MB RT stays in VMA block
+    assert(heap_tex_dedicated_alloc_ex(false, true, true, 1 * MB) == false);       // <= 2 MB UI/blur RT stays in VMA block
+    assert(heap_tex_dedicated_alloc_ex(false, true, true, 2 * MB) == false);       // exact 2 MB RT stays in VMA block
+    assert(heap_tex_dedicated_alloc_ex(false, true, true, 2 * MB + 1) == true);    // > 2 MB RT gets dedicated alloc
+    assert(heap_tex_dedicated_alloc_ex(false, true, true, 4 * MB) == true);        // > 2 MB RT gets dedicated alloc
     assert(heap_tex_dedicated_alloc_ex(false, false, true, 8 * MB) == false);      // 12 GB+ non-tight RAM stays suballocated
     assert(heap_tex_dedicated_alloc(true, false, 4 * MB) == true);
     assert(heap_tex_dedicated_alloc(false, false, 8 * MB) == false);
@@ -633,6 +637,20 @@ int main(void) {
         assert(heap_stale_rt_evict_eligible(&menu_rt, 50, 250, 60) == false);
         assert(heap_tex_evict_eligible(&menu_rt, 50, 250, 150) == false);
         menu_rt.presented = false;
+
+        // 2b. <= 4 MB UI/blur RT keeps 300-frame (~10 s) idle grace for D-pad quick-switch reuse,
+        //     while reload/emergency trims (12f) still work promptly.
+        HeapTexEvictInfo ui_blur_rt = menu_rt;
+        ui_blur_rt.alloc_bytes = 4 * MB;
+        assert(heap_stale_rt_effective_idle(4 * MB, false, 60) == 300);
+        assert(heap_stale_rt_effective_idle(2 * MB, false, 60) == 300);
+        assert(heap_stale_rt_effective_idle(4 * MB + 1, false, 60) == 60);
+        assert(heap_stale_rt_effective_idle(2 * MB, true, 60) == 60);
+        assert(heap_stale_rt_effective_idle(2 * MB, false, 12) == 12);
+        assert(heap_stale_rt_evict_eligible(&ui_blur_rt, 50, 160, 60) == false);  // 60 < 300 -> kept warm!
+        assert(heap_stale_rt_evict_eligible(&ui_blur_rt, 50, 399, 60) == false);  // 299 < 300 -> kept warm!
+        assert(heap_stale_rt_evict_eligible(&ui_blur_rt, 50, 400, 60) == true);   // 300 >= 300 -> trimmed!
+        assert(heap_stale_rt_evict_eligible(&ui_blur_rt, 50, 112, 12) == true);   // reload/emergency 12f -> trimmed!
 
         // 3. Stale large depth target (1600x900 D32S8, RS_NONE, idle 60 frames) -> ELIGIBLE.
         HeapTexEvictInfo depth_rt = menu_rt;
@@ -784,9 +802,9 @@ int main(void) {
     assert(heap_cbwin_placed_should_enable(1, false, true, false, false) == true);   // explicit LARECOMP_CB_WINDOW=1
     assert(heap_cbwin_placed_should_enable(1, true, false, false, false) == false);  // neither placed nor copy-mode
 
-    // --- 7. Prompt pipeline LRU burst pruning (<10 GB placed-heap Adreno cap = 1500, +128 burst slack, adaptive slice) ---
-    assert(heap_pipe_keep_limit(false, true, false, true, 7400, NULL) == 1500);      // S22 8 GB placed-heap Adreno
-    assert(heap_pipe_keep_limit(false, true, true, true, 7220, NULL) == 1500);       // S22 8 GB placed-heap + RAM saving on
+    // --- 7. Prompt pipeline LRU burst pruning (<10 GB placed-heap Adreno cap = 1700, +128 burst slack, adaptive slice) ---
+    assert(heap_pipe_keep_limit(false, true, false, true, 7400, NULL) == 1700);      // S22 8 GB placed-heap Adreno
+    assert(heap_pipe_keep_limit(false, true, true, true, 7220, NULL) == 1700);       // S22 8 GB placed-heap + RAM saving on
     assert(heap_pipe_keep_limit(false, true, false, false, 11500, NULL) == 0);       // 12 GB+ Adreno unlimited
     assert(heap_pipe_keep_limit(true, false, false, false, 7400, NULL) == 3800);     // 8 GB Mali
     assert(heap_pipe_keep_limit(false, true, true, false, 3600, NULL) == 1500);      // <= 4 GB legacy non-placed low-RAM Adreno
@@ -794,10 +812,10 @@ int main(void) {
     assert(heap_pipe_keep_limit(false, true, false, true, 7400, "0") == 0);          // env disable
     {
         bool burst = false, cont = false;
-        assert(heap_pipe_should_evict(1800, 1800, false, 20, 10, &burst) == false && !burst);
-        assert(heap_pipe_should_evict(1928, 1800, false, 5, 10, &burst) == false && !burst);  // <= keep+128 waits for 10 s
-        assert(heap_pipe_should_evict(1928, 1800, false, 10, 10, &burst) == true && !burst);  // periodic 10 s prune
-        assert(heap_pipe_should_evict(1929, 1800, false, 2, 10, &burst) == true && burst);    // > keep+128 prunes immediately!
+        assert(heap_pipe_should_evict(1700, 1700, false, 20, 10, &burst) == false && !burst);
+        assert(heap_pipe_should_evict(1828, 1700, false, 5, 10, &burst) == false && !burst);  // <= keep+128 waits for 10 s
+        assert(heap_pipe_should_evict(1828, 1700, false, 10, 10, &burst) == true && !burst);  // periodic 10 s prune
+        assert(heap_pipe_should_evict(1829, 1700, false, 2, 10, &burst) == true && burst);    // > keep+128 prunes immediately!
         assert(heap_pipe_should_evict(400, 0, true, 2, 10, &burst) == true && !burst);        // OOM always prunes
 
         // Time-sliced pipe_evict(): 32 unused pipelines per frame across consecutive frames, uncapped (0) on OOM.
@@ -868,18 +886,44 @@ int main(void) {
         assert(eco_cpu_thermal_drs_allow_tier(0.90f, 1.00f, false, false, 1000, &last_step) == true && last_step == 1000);
     }
 
-    // --- 9. Visual/stutter bug fixes: strict 2048x4096 R8 font-atlas incremental hash & narrowed RS_OUT RT trim ---
+    // --- 9. Visual/stutter bug fixes: broadened glyph-atlas matcher, block-linear dirty-band mapping, & narrowed RS_OUT RT trim ---
     assert(heap_font_atlas_hash_env_on(NULL) == true);
     assert(heap_font_atlas_hash_env_on("") == true);
     assert(heap_font_atlas_hash_env_on("1") == true);
     assert(heap_font_atlas_hash_env_on("0") == false);
-    assert(heap_tex_is_font_atlas(0x1, 1, false, 2048, 4096) == true);   // ONLY TotK's exact 2048x4096 R8 CPU glyph atlas
-    assert(heap_tex_is_font_atlas(0x1, 1, false, 1024, 1024) == false);  // non-2048x4096 R8 textures strictly excluded
-    assert(heap_tex_is_font_atlas(0x1, 1, false, 4096, 2048) == false);  // swapped dims excluded
-    assert(heap_tex_is_font_atlas(0x25, 1, false, 2048, 4096) == false); // RGBA8 is not R8 font atlas
-    assert(heap_tex_is_font_atlas(0x1, 3, false, 2048, 4096) == false);  // 2D array is not 2D font atlas
-    assert(heap_tex_is_font_atlas(0x1, 1, true, 2048, 4096) == false);   // GPU-owned RT is not CPU font atlas
-    assert(heap_tex_is_font_atlas(0x1, 1, false, 512, 2048) == false);   // < 2048 width excluded
+    // Broadened glyph-atlas matcher: non-RT single-mip 2D R8/RG8 >= 512x512 AND pitch-linear (flags & 0x10) >= 256x256.
+    assert(heap_tex_is_font_atlas(0x1, 1, false, 2048, 4096) == true);                       // primary 2048x4096 R8 atlas
+    assert(heap_tex_is_font_atlas_ex(0x1, 1, 0x0, 1, 1, false, false, 0, 512, 512) == true);  // 512x512 R8 single-mip
+    assert(heap_tex_is_font_atlas_ex(0x1, 1, 0x0, 1, 1, false, false, 0, 1024, 1024) == true);// 1024x1024 R8 single-mip
+    assert(heap_tex_is_font_atlas_ex(0xD, 1, 0x0, 1, 1, false, false, 0, 1024, 2048) == true);// 1024x2048 RG8 single-mip
+    assert(heap_tex_is_font_atlas_ex(0x1, 1, 0x0, 1, 1, false, false, 0, 256, 512) == false); // non-linear R8 < 512x512 excluded
+    assert(heap_tex_is_font_atlas_ex(0x25, 1, 0x10, 1, 1, false, false, 0, 256, 256) == true);// pitch-linear 256x256 RGBA8 matched
+    assert(heap_tex_is_font_atlas_ex(0x1, 1, 0x14, 1, 1, false, false, 0, 512, 256) == true); // pitch-linear 512x256 R8 matched
+    assert(heap_tex_is_font_atlas_ex(0x25, 1, 0x10, 1, 1, false, false, 0, 128, 256) == false);// pitch-linear < 256 excluded
+    assert(heap_tex_is_font_atlas_ex(0x25, 1, 0x0, 1, 1, false, false, 0, 2048, 4096) == false);// non-linear RGBA8 excluded
+    assert(heap_tex_is_font_atlas_ex(0x1, 1, 0x0, 4, 1, false, false, 0, 2048, 4096) == false);// mipmapped (>1 level) excluded
+    assert(heap_tex_is_font_atlas_ex(0x1, 1, 0x0, 1, 2, false, false, 0, 2048, 4096) == false);// multi-layer excluded
+    assert(heap_tex_is_font_atlas_ex(0x1, 3, 0x0, 1, 1, false, false, 0, 2048, 4096) == false);// 2D array target excluded
+    assert(heap_tex_is_font_atlas_ex(0x1, 1, 0x0, 1, 1, true, false, 0, 2048, 4096) == false); // GPU-owned RT excluded
+    assert(heap_tex_is_font_atlas_ex(0x1, 1, 0x0, 1, 1, false, true, 0, 2048, 4096) == false); // depth target excluded
+    assert(heap_tex_is_font_atlas_ex(0x1, 1, 0x0, 1, 1, false, false, 1, 2048, 4096) == false);// RS_SCENE RT excluded
+    assert(heap_tex_is_font_atlas_ex(0x1, 1, 0x40, 1, 1, false, false, 0, 512, 512) == false); // LINEAR_RT excluded
+    assert(heap_tex_is_font_atlas_ex(0x1, 1, 0x01, 1, 1, false, false, 0, 512, 512) == false); // DISPLAY RT excluded
+
+    // Block-linear dirty-slice -> block-row-aligned Y-band mapping (never splits mid-GOB-block):
+    {
+        uint32_t y0[HEAP_FONT_ATLAS_SLICES], rh[HEAP_FONT_ATLAS_SLICES];
+        // 1024x1024 R8 block-linear: width_gobs = 16, bh_log2 = 4 (gob_rows = 128, block_row_bytes = 128 KB, total = 1 MB).
+        // Slice 0 (0..64 KB) and slice 1 (64..128 KB) both live inside block-row 0 -> full [0, 128) band!
+        assert(heap_font_atlas_dirty_rows_bl(1u << 1, 1024ull * 1024ull, 16, 4, 1024, y0, rh) == 1);
+        assert(y0[0] == 0 && rh[0] == 128);
+        // Non-adjacent slices #0 (block-row 0: 0..128) and #15 (block-row 7: 896..1024) yield 2 clean GOB-aligned bands.
+        assert(heap_font_atlas_dirty_rows_bl((1u << 0) | (1u << 15), 1024ull * 1024ull, 16, 4, 1024, y0, rh) == 2);
+        assert(y0[0] == 0 && rh[0] == 128 && y0[1] == 896 && rh[1] == 128);
+        // 2048x4096 R8 block-linear (width_gobs = 32, bh_log2 = 4, total = 8 MB): slice #3 -> rows [768, 1024).
+        assert(heap_font_atlas_dirty_rows_bl(1u << 3, 2048ull * 4096ull, 32, 4, 4096, y0, rh) == 1);
+        assert(y0[0] == 768 && rh[0] == 256);
+    }
     // Verify incremental 1/16th slice decomposition covers 100% of 8 MB atlas with zero gaps or overlaps (512 KB/slice).
     {
         const uint64_t ATLAS_BYTES = 2048ull * 4096ull;
@@ -1155,6 +1199,62 @@ int main(void) {
         assert(heap_vk_split_us(false, true, true, "0") == 0L);
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy + synclag_hold + sliced_evict + ubo_frame_dedup + font_atlas + vma_slack + wb_tiers, snap_large)\n");
+    // --- 12. S22 GameHub-safe defaults, draw-rebound settle, LARECOMP_FAR_PLANE_M, & SGSR 1 HDR tonemap helpers ---
+    // 12a. Sharp post-quick-switch draw rebound (> 2x after < 180-frame dip) triggers vk_note_menu_exit:
+    {
+        HeapDrawReboundTracker tr = {0};
+        for (int i = 0; i < 10; i++) assert(heap_draw_rebound_frame_end(&tr, 2000) == false);
+        assert(!tr.in_dip && tr.baseline == 2000);
+        // Quick-switch opens: draws drop to 400 (< 2000/2) for 25 frames.
+        for (int i = 0; i < 25; i++) assert(heap_draw_rebound_frame_end(&tr, 400) == false);
+        assert(tr.in_dip && tr.dip_frames == 25);
+        // Quick-switch closes: mid-frame draws exceed 2 * 400 = 800 -> triggers IMMEDIATELY mid-frame!
+        assert(heap_draw_rebound_midframe(&tr, 800) == false);
+        assert(heap_draw_rebound_midframe(&tr, 801) == true);
+        assert(heap_draw_rebound_midframe(&tr, 1500) == false);  // already triggered this frame
+        assert(heap_draw_rebound_frame_end(&tr, 1800) == false); // exits dip cleanly without double trigger
+        assert(!tr.in_dip);
+        // Without midframe call, frame_end triggers on > 2x rebound:
+        for (int i = 0; i < 10; i++) assert(heap_draw_rebound_frame_end(&tr, 350) == false);
+        assert(heap_draw_rebound_frame_end(&tr, 1200) == true);
+        assert(!tr.in_dip);
+        // Long load (>= 180 frames at low draws) does NOT trigger quick-switch rebound:
+        for (int i = 0; i < 10; i++) assert(heap_draw_rebound_frame_end(&tr, 2000) == false);
+        for (int i = 0; i < 180; i++) assert(heap_draw_rebound_frame_end(&tr, 100) == false);
+        assert(!tr.in_dip);
+        assert(heap_draw_rebound_frame_end(&tr, 2000) == false);
+    }
+
+    // 12b. Optional LARECOMP_FAR_PLANE_M override (clamped 1000..25000; 0/unset preserves Video setting):
+    assert(heap_far_plane_override_m(NULL) == 0);
+    assert(heap_far_plane_override_m("") == 0);
+    assert(heap_far_plane_override_m("0") == 0);
+    assert(heap_far_plane_override_m("-1500") == 0);
+    assert(heap_far_plane_override_m("abc") == 0);
+    assert(heap_far_plane_override_m("500") == 1000);
+    assert(heap_far_plane_override_m("1000") == 1000);
+    assert(heap_far_plane_override_m("3000") == 3000);
+    assert(heap_far_plane_override_m("4500") == 4500);
+    assert(heap_far_plane_override_m("25000") == 25000);
+    assert(heap_far_plane_override_m("99999") == 25000);
+
+    // 12c. SGSR 1 HDR float format detector & LARECOMP_SGSR1_HDR_TM gate (default 1):
+    assert(heap_sgsr1_hdr_tm_env_on(NULL) == true);
+    assert(heap_sgsr1_hdr_tm_env_on("") == true);
+    assert(heap_sgsr1_hdr_tm_env_on("1") == true);
+    assert(heap_sgsr1_hdr_tm_env_on("0") == false);
+    assert(heap_vk_format_is_hdr_float(122) == true);  // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+    assert(heap_vk_format_is_hdr_float(97) == true);   // VK_FORMAT_R16G16B16A16_SFLOAT
+    assert(heap_vk_format_is_hdr_float(109) == true);  // VK_FORMAT_R32G32B32A32_SFLOAT
+    assert(heap_vk_format_is_hdr_float(37) == false);  // VK_FORMAT_R8G8B8A8_UNORM (SDR)
+    assert(heap_vk_format_is_hdr_float(64) == false);  // VK_FORMAT_A2B10G10R10_UNORM_PACK32 (SDR)
+    assert(heap_sgsr1_hdr_tm_active(122, NULL) == true);
+    assert(heap_sgsr1_hdr_tm_active(97, "1") == true);
+    assert(heap_sgsr1_hdr_tm_active(109, "") == true);
+    assert(heap_sgsr1_hdr_tm_active(122, "0") == false);
+    assert(heap_sgsr1_hdr_tm_active(37, "1") == false);
+    assert(heap_sgsr1_hdr_tm_active(64, NULL) == false);
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 128/330/1700/800 + draw_rebound + far_plane + broadened_glyph_atlas + sgsr1_hdr_tm, snap_large)\n");
     return 0;
 }

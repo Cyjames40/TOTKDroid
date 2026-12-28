@@ -2084,10 +2084,16 @@ static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t al
 
 // Guest memory copied once per submission, or once per frame across submissions for UBOs/constants when
 // LARECOMP_UBO_FRAME_DEDUP=1 (default 1 on placed-heap; 4-way set-associative, zero CPU content hashing).
+// Sized to 2048 sets x 4 ways (8192 slots) so full-frame open-world roaming (~4000+ draws) avoids set thrashing,
+// with dead-VTX slot reclamation, size/hit-aware victim selection, and a 32-entry large-UBO sub-range cache.
 #define GCOPY_WAYS 4
-#define GCOPY_SETS 1024
+#define GCOPY_SETS 2048
 #define GCOPY_TAB (GCOPY_SETS * GCOPY_WAYS)
-static struct { uint64_t addr, size, key, sub_seq, chunk_gen; VkSpan span; } gcopy[GCOPY_TAB];
+#define GCOPY_BIG_MAX 32
+static struct { uint64_t addr, size, key, sub_seq, chunk_gen; VkSpan span; uint8_t is_vtx, hits; } gcopy[GCOPY_TAB];
+static struct { uint64_t addr, size, key, sub_seq, chunk_gen; VkSpan span; } gcopy_big[GCOPY_BIG_MAX];
+static int gcopy_big_n;
+static uint8_t gcopy_big_rr;
 static uint8_t gcopy_rr[GCOPY_SETS];
 static uint16_t gcopy_active[GCOPY_TAB];
 static int gcopy_nactive;
@@ -2118,7 +2124,7 @@ static bool ubo_frame_dedup_on(void) {
 }
 
 // Cross-thread writeback invalidation queue (wb_apply / gcopy_retire may run on non-render threads; drained lock-free on hot path).
-enum { GCOPY_WB_INV_MAX = 64 };
+enum { GCOPY_WB_INV_MAX = 256 };
 static pthread_mutex_t gcopy_wb_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { uint64_t lo, hi; } gcopy_wb_inv[GCOPY_WB_INV_MAX];
 static _Atomic uint32_t gcopy_wb_inv_n;
@@ -2140,10 +2146,10 @@ static void guest_copy_invalidate_async(uint64_t lo, uint64_t hi) {
 }
 
 static void cbwin_cache_drop(void);
-static void guest_copy_flush(void) { gcopy_gen++; gcopy_nactive = 0; gcopy_active_key = 0; cbwin_cache_drop(); }
-void vk_gcopy_frame_end(void) { gcopy_nactive = 0; gcopy_active_key = 0; }
+static void guest_copy_flush(void) { gcopy_gen++; gcopy_nactive = 0; gcopy_active_key = 0; gcopy_big_n = 0; cbwin_cache_drop(); }
+void vk_gcopy_frame_end(void) { gcopy_nactive = 0; gcopy_active_key = 0; gcopy_big_n = 0; }
 static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
-    if (hi <= lo || !gcopy_nactive) return;
+    if (hi <= lo || (!gcopy_nactive && !gcopy_big_n)) return;
     uint64_t active_key = heap_ubo_dedup_key(ubo_frame_dedup_on(), ring_cur_frame_id(), vk_pending_seq(), gcopy_gen);
     if (gcopy_active_key != active_key) return;
     // A later bind re-adds an invalidated slot. Remove it now so repeated writes cannot fill the list with duplicates (BOTWRecomp PR #752).
@@ -2153,6 +2159,10 @@ static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
             gcopy[s].key = 0;
             gcopy_active[i] = gcopy_active[--gcopy_nactive];
         }
+    }
+    for (int i = gcopy_big_n - 1; i >= 0; i--) {
+        if (gcopy_big[i].key != active_key || heap_ubo_range_overlaps(gcopy_big[i].addr, gcopy_big[i].size, lo, hi))
+            gcopy_big[i] = gcopy_big[--gcopy_big_n];
     }
 }
 
@@ -2235,15 +2245,18 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     uint64_t cur_frame = ring_cur_frame_id();
     uint64_t pending = vk_pending_seq();
     uint64_t active_key = heap_ubo_dedup_key(fdedup, cur_frame, pending, gcopy_gen);
-    uint64_t h = addr * 0x9E3779B97F4A7C15ull;
-    if (gcopy_active_key != active_key) { gcopy_active_key = active_key; gcopy_nactive = 0; }
+    uint64_t h = (addr >> 4) * 0x9E3779B97F4A7C15ull;
+    if (gcopy_active_key != active_key) { gcopy_active_key = active_key; gcopy_nactive = 0; gcopy_big_n = 0; }
     uint32_t set_idx = (uint32_t)(h ^ (h >> 32)) & (GCOPY_SETS - 1);
     uint32_t base = set_idx * GCOPY_WAYS;
     uint32_t free_slot = UINT32_MAX, same_addr_slot = UINT32_MAX;
     bool allow_larger = AB("gcreuse") != 0;
     for (uint32_t w = 0; w < GCOPY_WAYS; w++) {
         uint32_t s_idx = base + w;
-        if (heap_ubo_dedup_entry_valid(fdedup, is_vtx, gcopy[s_idx].key, active_key, gcopy[s_idx].sub_seq, pending,
+        bool entry_live = gcopy[s_idx].key == active_key &&
+                          (!gcopy[s_idx].is_vtx || gcopy[s_idx].sub_seq == pending);
+        if (entry_live &&
+            heap_ubo_dedup_entry_valid(fdedup, is_vtx, gcopy[s_idx].key, active_key, gcopy[s_idx].sub_seq, pending,
                                        gcopy[s_idx].addr, gcopy[s_idx].size, addr, size, allow_larger)) {
             if (gcopy[s_idx].sub_seq != pending) {
                 if (!ring_pin_chunk_gen(gcopy[s_idx].chunk_gen, cur_frame, pending)) {
@@ -2253,19 +2266,62 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
                 }
                 gcopy[s_idx].sub_seq = pending;
             }
+            if (gcopy[s_idx].hits < 255) gcopy[s_idx].hits++;
             prof_gcopy_reused += size;
             return gcopy[s_idx].span;
         }
-        if (gcopy[s_idx].addr == addr && same_addr_slot == UINT32_MAX)
+        if (entry_live && gcopy[s_idx].addr == addr && gcopy[s_idx].is_vtx == (uint8_t)is_vtx &&
+            same_addr_slot == UINT32_MAX)
             same_addr_slot = s_idx;
-        if (gcopy[s_idx].key != active_key && free_slot == UINT32_MAX)
+        if (!entry_live && free_slot == UINT32_MAX)
             free_slot = s_idx;
     }
-    uint32_t slot = free_slot != UINT32_MAX ? free_slot : (same_addr_slot != UINT32_MAX ? same_addr_slot : UINT32_MAX);
+    // Sub-range containment hit against large (>= 4 KB) cached UBO/const spans in the same frame (zero memcpy, zero hash).
+    if (!is_vtx && allow_larger && gcopy_big_n > 0) {
+        uint64_t ubo_align = g_vk.props.limits.minUniformBufferOffsetAlignment;
+        if (!ubo_align) ubo_align = 256;
+        for (int i = gcopy_big_n - 1; i >= 0; i--) {
+            if (gcopy_big[i].key != active_key) {
+                gcopy_big[i] = gcopy_big[--gcopy_big_n];
+                continue;
+            }
+            if (addr < gcopy_big[i].addr || addr - gcopy_big[i].addr > gcopy_big[i].size) continue;
+            uint64_t delta = addr - gcopy_big[i].addr;
+            if (size > gcopy_big[i].size - delta) continue;
+            if (ubo_align > 1 && (delta % ubo_align) != 0) continue;
+            if (gcopy_big[i].sub_seq != pending) {
+                if (!ring_pin_chunk_gen(gcopy_big[i].chunk_gen, cur_frame, pending)) {
+                    gcopy_big[i] = gcopy_big[--gcopy_big_n];
+                    continue;
+                }
+                gcopy_big[i].sub_seq = pending;
+            }
+            prof_gcopy_reused += size;
+            return (VkSpan){gcopy_big[i].span.buf, gcopy_big[i].span.off + delta,
+                            (uint8_t *)gcopy_big[i].span.ptr + delta};
+        }
+    }
+    // Prefer upgrading same-address slot in place over allocating a duplicate way, then reclaim any dead/free slot.
+    uint32_t slot = same_addr_slot != UINT32_MAX ? same_addr_slot : free_slot;
     if (slot == UINT32_MAX) {
-        uint32_t v = gcopy_rr[set_idx] & (GCOPY_WAYS - 1);
-        gcopy_rr[set_idx] = (uint8_t)((v + 1) & (GCOPY_WAYS - 1));
-        slot = base + v;
+        // Smart victim selection (no CPU hashing): evict VTX before UBO/const, then lowest-reuse / smallest UBO
+        // so large hot shared UBOs (4..64 KB) survive across all submissions of a dense open-world frame.
+        uint32_t start = gcopy_rr[set_idx] & (GCOPY_WAYS - 1);
+        gcopy_rr[set_idx] = (uint8_t)((start + 1) & (GCOPY_WAYS - 1));
+        uint32_t best = base + start;
+        uint64_t best_score = UINT64_MAX;
+        for (uint32_t k = 0; k < GCOPY_WAYS; k++) {
+            uint32_t c = base + ((start + k) & (GCOPY_WAYS - 1));
+            uint64_t score = gcopy[c].is_vtx ? 0ull
+                                             : ((uint64_t)(gcopy[c].hits > 0 ? 1u : 0u) << 40) |
+                                               ((uint64_t)gcopy[c].hits << 32) |
+                                               (gcopy[c].size & 0xFFFFFFFFull);
+            if (score < best_score) {
+                best_score = score;
+                best = c;
+            }
+        }
+        slot = best;
     }
     prof_gcopy_bytes += size;
     prof_gcopy_kind[kind] += size;
@@ -2287,6 +2343,18 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     stat_cb_copied += size;
     gcopy[slot].addr = addr; gcopy[slot].size = size; gcopy[slot].key = active_key;
     gcopy[slot].sub_seq = pending; gcopy[slot].chunk_gen = cgen; gcopy[slot].span = s;
+    gcopy[slot].is_vtx = (uint8_t)is_vtx; gcopy[slot].hits = 0;
+    if (!is_vtx && size >= 4096) {
+        int bslot = -1;
+        for (int i = 0; i < gcopy_big_n; i++) {
+            if (gcopy_big[i].addr == addr) { bslot = i; break; }
+        }
+        if (bslot < 0) {
+            if (gcopy_big_n < GCOPY_BIG_MAX) bslot = gcopy_big_n++;
+            else bslot = (gcopy_big_rr++) % GCOPY_BIG_MAX;
+        }
+        gcopy_big[bslot] = (typeof(gcopy_big[0])){addr, size, active_key, pending, cgen, s};
+    }
     return s;
 }
 #ifdef __ANDROID__
@@ -3051,9 +3119,16 @@ uint32_t nvn_window_origin(void);
 uint32_t nvn_depth_mode(void);
 bool renderer_origin_lower_left(void) { return nvn_window_origin() == 0; }
 
+static HeapDrawReboundTracker g_draw_rebound;
+static uint32_t g_frame_draws;
+
 // (LARECOMP_VK_PROF) called once per presented frame: frames over 50 ms are logged with where their time went.
 // present_ns: time in backend_present's acquire/blit/present.
 void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
+    uint32_t fdraws = g_frame_draws;
+    g_frame_draws = 0;
+    if (heap_draw_rebound_frame_end(&g_draw_rebound, fdraws))
+        vk_note_menu_exit(frame ? frame : vk_frame_counter());
     if (!prof) return;
     static uint64_t last_t, l_exec, l_wait, l_draws, l_subs;
     uint64_t now = SDL_GetTicksNS(), cw = atomic_load_explicit(&cum_wait, memory_order_relaxed);
@@ -3406,13 +3481,15 @@ static struct {
     VkRect2D sc;
     VkBuffer ib; VkDeviceSize io; VkIndexType it;
     VkBuffer vb[17]; VkDeviceSize vo[17];
-    VkPipelineLayout layout; VkDescriptorSet sets[2];  // (SS_SETS: the graphics sets bound and their layout,
-    uint32_t ndyn, dyn[64];                             // and their dynamic uniform buffer offsets)
+    VkPipelineLayout layout; VkDescriptorSet sets[2];  // (SS_SETS: per-slot graphics sets bound and their layout,
+    uint8_t set_known, cset_known;                      // set_known bits 0/1: graphics sets 0/1; cset_known: compute set 0)
+    uint32_t ndyn0, ndyn1, dyn0[64], dyn1[64];         // per-slot dynamic uniform buffer offsets
+    VkPipelineLayout comp_layout; VkDescriptorSet comp_set;
     uint64_t vi_gen;    // (SS_VI: the vertex input set - its generation and the program's attribute mask)
     uint32_t vi_mask;
 } ss;
 static int ss_on = -1;
-static void ss_forget(void) { ss.known = 0; ss.vb_known = 0; }
+static void ss_forget(void) { ss.known = 0; ss.vb_known = 0; ss.set_known = 0; ss.cset_known = 0; }
 static bool ss_enabled(void) {
     if (ss_on < 0) { const char *e = getenv("LARECOMP_VK_STATE_FILTER"); ss_on = !e || atoi(e) != 0; }
     return ss_on;
@@ -7474,6 +7551,20 @@ static void tall_layout(const float *f, float *m, uint64_t size, float v, float 
     if (pane && (full || m[23] != f[23] + dy)) panefix_log(full ? "tall full" : map ? "tall map" : "tall hud", f);
 }
 
+static VkDescriptorBufferInfo ubo_zero_span(uint64_t size) {
+    static const uint8_t zeros[0x10000];
+    static VkSpan zsp;
+    static uint64_t zgen, zsize;
+    if (size > sizeof zeros) size = sizeof zeros;
+    if (zgen != ring_active_gen || size > zsize || !ring_pin_active_gen(zgen)) {
+        uint64_t alloc = size < 4096 ? 4096 : size;
+        zsp = vk_transient_copy(zeros, alloc, 256);
+        zgen = ring_active_gen;
+        zsize = alloc;
+    }
+    return ubo_span(zsp, size);
+}
+
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
     static const uint8_t zeros[0x10000];
     if (k == 0) {
@@ -7525,7 +7616,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     int idx = k - 3;  // cbuf_base
     Range r = (idx >= 0 && idx < 18) ? st.ubuf[stage][idx] : (Range){0, 0};
     uint64_t size = si->cbuf_size[k] ? si->cbuf_size[k] : 256;
-    if (!r.addr) return ubo_span(vk_transient_copy(zeros, size, 256), size);
+    if (!r.addr) return ubo_zero_span(size);
     if ((si->cbuf_dynamic & (1u << k)) && r.size) size = r.size > 0x10000 ? 0x10000 : r.size;
     if (size > r.size && r.size) size = r.size;
     if (size < 16) size = 16;
@@ -7536,7 +7627,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         if (nbad++ < 16)
             LOG("[vk] constant buffer %d of stage %d at %llx (%llu bytes) is outside the game's memory: read as zeros\n", k,
                 stage, (unsigned long long)r.addr, (unsigned long long)size);
-        return ubo_span(vk_transient_copy(zeros, size, 256), size);
+        return ubo_zero_span(size);
     }
     if (g_debug_frame && getenv("LARECOMP_DUMP_CBUF_FS")) {
         // (diagnosis) LARECOMP_DUMP_CBUF_FS=<fs hash>+<fs hash>...: in debug frames, every constant buffer of those
@@ -11101,6 +11192,9 @@ void vk_exec_reset(void) {
     gcopy_gen++;
     gcopy_nactive = 0;
     gcopy_active_key = 0;
+    gcopy_big_n = 0;
+    g_draw_rebound = (HeapDrawReboundTracker){0};
+    g_frame_draws = 0;
 #ifdef __ANDROID__
     ubo_frame_dedup_logged = false;
 #endif
@@ -11949,7 +12043,13 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     if (cp->si->uses_gmem) gmem_note_sbuf_reads(5);
     VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
     rpCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
-    rpCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
+    if (!ss_enabled() || !ss.cset_known || ss.comp_layout != cp->p.layout || ss.comp_set != ds) {
+        ss.comp_layout = cp->p.layout;
+        ss.comp_set = ds;
+        ss.cset_known = 1;
+        rpCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
+        stat_set_binds++;
+    }
     rpCmdDispatch(cb, gx, gy, gz);
     vtx_hazard = true;  // (a later pass's vertex stage may read what it wrote: begin_pass)
     if (cp->si->uses_gmem_map && cp->si->uses_gmem_store) gfast_finish(cb);
@@ -13055,15 +13155,44 @@ static void draw_(CmdRec *r, bool indexed) {
     up_fix.sx = 0;
     if (prof) prof_sets += SDL_GetTicksNS() - prof_t1_;
     VkDescriptorSet sets[2] = {vset, fset};
-    // (the same sets and offsets as the previous draw - the set cache, stage_set: not bound again)
+    // Per-slot redundant vkCmdBindDescriptorSets skip (invalidated on cmdbuf begin/reset/pass/layout change via ss_forget / ss.layout).
     uint32_t nd = ndv + ndf;
-    if (ss_need(SS_SETS, ss.layout == pr->layout && ss.sets[0] == vset && ss.sets[1] == fset && ss.ndyn == nd &&
-                       !memcmp(ss.dyn, dyn, nd * sizeof dyn[0]))) {
-        ss.layout = pr->layout, ss.sets[0] = vset, ss.sets[1] = fset;
-        ss.ndyn = nd;
-        memcpy(ss.dyn, dyn, nd * sizeof dyn[0]);
+    if (!ss_on) {
         rpCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 2, sets, nd, dyn);
         stat_set_binds++;
+    } else {
+        if (!(ss.known & SS_SETS) || ss.layout != pr->layout) {
+            ss.known |= SS_SETS;
+            ss.layout = pr->layout;
+            ss.set_known = 0;
+        }
+        bool same0 = (ss.set_known & 1u) && ss.sets[0] == vset && ss.ndyn0 == ndv &&
+                     (!ndv || !memcmp(ss.dyn0, dyn, ndv * sizeof dyn[0]));
+        bool same1 = (ss.set_known & 2u) && ss.sets[1] == fset && ss.ndyn1 == ndf &&
+                     (!ndf || !memcmp(ss.dyn1, dyn + ndv, ndf * sizeof dyn[0]));
+        if (!same0 && !same1) {
+            ss.sets[0] = vset; ss.sets[1] = fset;
+            ss.ndyn0 = ndv; ss.ndyn1 = ndf;
+            if (ndv) memcpy(ss.dyn0, dyn, ndv * sizeof dyn[0]);
+            if (ndf) memcpy(ss.dyn1, dyn + ndv, ndf * sizeof dyn[0]);
+            ss.set_known = 3u;
+            rpCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 2, sets, nd, dyn);
+            stat_set_binds++;
+        } else if (!same0) {
+            ss.sets[0] = vset;
+            ss.ndyn0 = ndv;
+            if (ndv) memcpy(ss.dyn0, dyn, ndv * sizeof dyn[0]);
+            ss.set_known |= 1u;
+            rpCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 1, &vset, ndv, dyn);
+            stat_set_binds++;
+        } else if (!same1) {
+            ss.sets[1] = fset;
+            ss.ndyn1 = ndf;
+            if (ndf) memcpy(ss.dyn1, dyn + ndv, ndf * sizeof dyn[0]);
+            ss.set_known |= 2u;
+            rpCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 1, 1, &fset, ndf, dyn + ndv);
+            stat_set_binds++;
+        }
     }
     if (pr->vi->uses_gmem) gmem_note_sbuf_reads(0);
     if (pr->fi->uses_gmem) gmem_note_sbuf_reads(1);
@@ -13381,6 +13510,9 @@ static void draw_(CmdRec *r, bool indexed) {
     pass_written |= draw_w;
     stat_draws++;
     cum_draws++;
+    g_frame_draws++;
+    if (heap_draw_rebound_midframe(&g_draw_rebound, g_frame_draws))
+        vk_note_menu_exit(vk_frame_counter());
     if (g_gpuprof_frame && gp_n) {
         if (!gp_draws[gp_n - 1]) {  // first draw of the row: its fragment shader hash
             size_t l = strlen(gp_label[gp_n - 1]);
@@ -14190,6 +14322,16 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
     vk_end_rendering(cb);
 }
 
+_Static_assert(HEAP_VK_FMT_R16G16B16A16_SFLOAT == VK_FORMAT_R16G16B16A16_SFLOAT, "HDR R16G16B16A16_SFLOAT mismatch");
+_Static_assert(HEAP_VK_FMT_R32G32B32A32_SFLOAT == VK_FORMAT_R32G32B32A32_SFLOAT, "HDR R32G32B32A32_SFLOAT mismatch");
+_Static_assert(HEAP_VK_FMT_B10G11R11_UFLOAT_PACK32 == VK_FORMAT_B10G11R11_UFLOAT_PACK32, "HDR B10G11R11_UFLOAT mismatch");
+
+static bool sgsr1_hdr_tm_on(VkFormat fmt) {
+    static int env = -1;
+    if (env < 0) env = heap_sgsr1_hdr_tm_env_on(getenv("LARECOMP_SGSR1_HDR_TM")) ? 1 : 0;
+    return env != 0 && heap_vk_format_is_hdr_float((int)fmt);
+}
+
 // The Scaling filter this frame: the setting's (Settings > Video), or bilinear in turns with LARECOMP_AB=<frames>:sfilter
 // (an A/B of the filter's cost in one run: post_process and vk_present_draw ask in the same frame).
 static int scale_filter_now(void) { return AB("sfilter") == 1 ? SCALE_FILTER_BILINEAR : g_settings.scale_filter; }
@@ -14251,7 +14393,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     if (fsr && up == UPSCALE_SGSR1) {
         float iw = (float)b->width, ih = (float)b->height;
         TexBackend *o = post_image(3, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
-        float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
+        float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, 0.0f, 0.0f};
         VkImageView si[3] = {v};
         post_pass(cb, "sgsr1.frag", si, 1, o, ps, false);
         v = post_view(o);
@@ -14325,11 +14467,17 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         VkImageView in[3] = {vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT)};
         TexBackend *o = NULL;
         if (mode == UPSCALE_S2NSR && !(o = vk_nsr_upscale(b, ow, oh))) mode = UPSCALE_SGSR1;  // (being built, or no NPU: SGSR 1)
-        if (o) goto done;
+        if (o) { ss_forget(); goto done; }
         o = post_image(6, ow, oh, b->format);
         gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, mode == UPSCALE_SGSR1 ? "sgsr1" : "easu");
         if (mode == UPSCALE_SGSR1) {
-            float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
+            bool is_hdr = sgsr1_hdr_tm_on(o->format);
+            static VkFormat sgsr1_hdr_logged = VK_FORMAT_UNDEFINED;
+            if (is_hdr && sgsr1_hdr_logged != o->format) {
+                sgsr1_hdr_logged = o->format;
+                LOG("[post] sgsr1 HDR reversible tonemap enabled (format %d)\n", (int)o->format);
+            }
+            float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, is_hdr ? 1.0f : 0.0f, 0.0f};
             post_pass(cb, AB("sgsrfetch") == 1 ? "sgsr1f.frag" : "sgsr1.frag", in, 1, o, ps, false);
         } else {
             TexBackend *e = post_image(5, ow, oh, b->format);

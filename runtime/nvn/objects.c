@@ -10,8 +10,8 @@
 #include "../platform.h"
 #ifdef __ANDROID__
 #include "../platform/eco_cpu.h"
-#include "vulkan/heap_vb_policy.h"
 #endif
+#include "vulkan/heap_vb_policy.h"
 #include "nvn.h"
 #include "vulkan/watchdog.h"
 #include "vulkan/writeback_policy.h"
@@ -1942,9 +1942,9 @@ bool rt_realtime(void) { return realtime_on(); }  // (tools/patches.py: the equi
 // The optional rendering reductions (native.c fix_shadow_size / fix_game_fxaa / fix_far_clamp): shadow map size 0 (the
 // game's) or 288 / 256; the game's own FXAA on / off; the render far plane capped at that many metres (0: not). The
 // Video tab's choices (g_settings, read each time: they apply at once), or LARECOMP_SHADOW_RES=<0|288|256>,
-// LARECOMP_GAME_FXAA=<0|1>, LARECOMP_FAR_CLAMP=<metres> over them.
+// LARECOMP_GAME_FXAA=<0|1>, LARECOMP_FAR_CLAMP=<metres>, LARECOMP_FAR_PLANE_M=<1000..25000> over them.
 void rt_render_opts(int *shadow, int *fxaa, float *far_cap) {
-    static int es = -2, ef = -2;
+    static int es = -2, ef = -2, efpm = 0;
     static float efc = -2;
     if (es == -2) {
         const char *e = getenv("LARECOMP_SHADOW_RES");
@@ -1953,16 +1953,19 @@ void rt_render_opts(int *shadow, int *fxaa, float *far_cap) {
         ef = e ? atoi(e) != 0 : -1;
         e = getenv("LARECOMP_FAR_CLAMP");
         efc = e ? (float)atof(e) : -1;
+        efpm = heap_far_plane_override_m(getenv("LARECOMP_FAR_PLANE_M"));
+        if (efpm > 0) LOG("[totk] far plane at most %d m (LARECOMP_FAR_PLANE_M)\n", efpm);
     }
     int s = es >= 0 ? es : g_settings.shadow_res, f = ef >= 0 ? ef : g_settings.game_fxaa;
-    float fc = efc >= 0 ? efc : (float)g_settings.far_clip;
+    float fc = efpm > 0 ? (float)efpm : (efc >= 0 ? efc : (float)g_settings.far_clip);
     if (s != 288 && s != 256) s = 0;
     static int ls = -1, lf = -1;
     static float lfc = -1;
     if (s != ls || f != lf || fc != lfc) {  // (each change, once)
         ls = s, lf = f, lfc = fc;
-        char far[32] = "the game's", shadows[16] = "the game's";
-        if (fc > 0) snprintf(far, sizeof far, "at most %.0f m", fc);
+        char far[64] = "the game's", shadows[16] = "the game's";
+        if (efpm > 0) snprintf(far, sizeof far, "at most %d m (LARECOMP_FAR_PLANE_M)", efpm);
+        else if (fc > 0) snprintf(far, sizeof far, "at most %.0f m", fc);
         if (s) snprintf(shadows, sizeof shadows, "%d", s);
         LOG("[totk] rendering: shadow maps %s, the game's FXAA %s, far plane %s\n", shadows, f ? "on" : "off", far);
     }
