@@ -2,6 +2,7 @@
 // Pure header shared by runtime/nvn/vulkan/exec.c and tools/test_s22_thermal.c.
 #pragma once
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -20,8 +21,8 @@ enum {
     HEAP_RING_IDLE_FRAMES_DEFAULT = 300,  // ~10 s at 30 fps
     HEAP_RING_IDLE_FRAMES_TIGHT = 150,    // ~5 s at 30 fps (~2.5 s at 60 fps menus) to reclaim menu bursts promptly
     HEAP_VMA_BLOCK_TIGHT_MB = 4,          // 4 MB VMA blocks on low-RAM / <10 GB GPU-placed heap (prevents 150+ MB pinned slack)
-    HEAP_TEX_BUDGET_PLACED_8GB_MB = 330,  // default 330 MB GPU texture/RT cap on <10 GB placed-heap (GameHub-safe headroom)
-    HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~270 MB at 330 MB) to avoid cliff thrashing
+    HEAP_TEX_BUDGET_PLACED_8GB_MB = 315,  // default 315 MB GPU texture/RT cap on <10 GB placed-heap (1X + 512-shadow GameHub-safe headroom)
+    HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~258 MB at 315 MB) to avoid cliff thrashing
     HEAP_TEX_EMERGENCY_OVER_MB = 16,      // live_bytes > budget + 16 MB uses emergency cooldown (or prealloc ceiling bypass when !low_yield)
     HEAP_TEX_PREALLOC_EVICT_MIN_BYTES = (4 << 20), // >= 4 MB texture/RT alloc while over budget triggers pre-alloc eviction
     HEAP_TEX_EVICT_COOLDOWN_FRAMES = 90,  // minimum frames between non-emergency general texture budget eviction passes
@@ -52,6 +53,7 @@ enum {
     HEAP_FONT_ATLAS_WIDTH = 2048,         // TotK's primary dynamic CPU-written 2D R8 font glyph atlas width
     HEAP_FONT_ATLAS_HEIGHT = 4096,        // TotK's primary dynamic CPU-written 2D R8 font glyph atlas height
     HEAP_FONT_ATLAS_SLICES = 16,          // 16 slices hashed in parallel on every bound frame
+    HEAP_FONT_ATLAS_FULL_UPLOAD_MAX_BYTES = (8 << 20), // <= 8 MB guarded glyph atlases use full verified upload on change
     HEAP_PIPE_KEEP_PLACED_8GB = 1700,     // default graphics pipeline cap on <10 GB placed-heap (+128 burst slack)
     HEAP_PIPE_KEEP_LOW_RAM = 1500,        // legacy non-placed low-RAM / non-Adreno graphics pipeline cap
     HEAP_PIPE_BURST_SLACK = 128,          // overshoot above pipe_keep that triggers immediate burst LRU pruning
@@ -688,6 +690,14 @@ static inline int heap_font_atlas_dirty_rows(uint16_t dirty_mask, uint64_t total
     return n;
 }
 
+// Guarded glyph atlases <= 8 MB (e.g. TotK's 2048x4096 R8 flags=0x14 linear+image atlas, or R8/RG8 block-linear
+// glyph caches) change rarely (only when new unseen glyphs are rasterized). Routing any slice-hash change through
+// the verified full-texture deswizzle/upload path avoids partial sub-rect/GOB mismatches that can scramble dynamic
+// pop-up text ("Your shield is badly damaged" / broken shield) while unchanged frames still fast-skip via parallel hash.
+static inline bool heap_font_atlas_use_full_upload(uint64_t total_bytes) {
+    return total_bytes > 0ull && total_bytes <= (uint64_t)HEAP_FONT_ATLAS_FULL_UPLOAD_MAX_BYTES;
+}
+
 // Maps dirty font-atlas slice bits for a Tegra block-linear 2D surface to coalesced block-row-aligned Y-row bands
 // [out_y0[k], out_y0[k] + out_h[k]), guaranteeing every GOB block touching a dirty byte slice is deswizzled whole.
 static inline int heap_font_atlas_dirty_rows_bl(uint16_t dirty_mask, uint64_t total_bytes, uint32_t width_gobs,
@@ -1031,14 +1041,17 @@ static inline bool heap_sgsr1_hdr_tm_active(int vk_fmt, const char *env_val) {
     return heap_sgsr1_hdr_tm_env_on(env_val) && heap_vk_format_is_hdr_float(vk_fmt);
 }
 
-// SGSR 1 shoulder-only smooth invertible HDR knee (knee = 0.85):
-//   - Values <= 0.85 pass through 100% linear untouched (full ground/foliage midtone contrast for edge detection).
-//   - Only highlights > 0.85 compress smoothly (C1 continuous, slope 1.0 at knee) into (0.85, 1.0).
-//   - Inverse restores > 0.85 back to linear HDR (clamped <= 0.9995 to prevent singularity).
+// SGSR 1 perceptual-gamma + shoulder-only smooth invertible HDR transform (knee = 0.85):
+//   - Linear values <= 0.85 pass through shoulder untouched and map via sqrt(max(v, 0)) into perceptual space
+//     so SGSR 1's sRGB-tuned EdgeThreshold (8/255) and sharpening see real terrain/snow contrast instead of tiny
+//     linear deltas on format 122 (B10G11R11_UFLOAT).
+//   - Highlights > 0.85 compress smoothly (C1 continuous, slope 1.0 at knee) into (0.85, 1.0) before sqrt.
+//   - Inverse squares back to linear BEFORE HDR shoulder expansion (clamped <= 0.9995 to prevent singularity).
 #define HEAP_SGSR1_HDR_KNEE      0.85f
 #define HEAP_SGSR1_HDR_SHOULDER  0.15f
 #define HEAP_SGSR1_HDR_MAX_TM    0.9995f
 #define HEAP_SGSR1_MIDTONE_RELAX 0.15f
+#define HEAP_SGSR1_NEAR_NATIVE_RATIO 0.98f
 
 static inline float heap_sgsr1_knee_tm(float v) {
     float p = v > 0.0f ? v : 0.0f;
@@ -1055,6 +1068,16 @@ static inline float heap_sgsr1_knee_inv(float v) {
     float denom = 1.0f - d / HEAP_SGSR1_HDR_SHOULDER;
     if (denom < 1e-4f) denom = 1e-4f;
     return HEAP_SGSR1_HDR_KNEE + d / denom;
+}
+
+static inline float heap_sgsr1_perceptual_tm(float v) {
+    float c = heap_sgsr1_knee_tm(v);
+    return sqrtf(c > 0.0f ? c : 0.0f);
+}
+
+static inline float heap_sgsr1_perceptual_inv(float v) {
+    float p = v > 0.0f ? v : 0.0f;
+    return heap_sgsr1_knee_inv(p * p);
 }
 
 static inline void heap_sgsr1_knee_tm_rgb(const float in[3], float out[3]) {
@@ -1085,6 +1108,29 @@ static inline void heap_sgsr1_knee_inv_rgb(const float in[3], float out[3]) {
     out[0] = r * s; out[1] = g * s; out[2] = b * s;
 }
 
+static inline void heap_sgsr1_perceptual_tm_rgb(const float in[3], float out[3]) {
+    float k[3];
+    heap_sgsr1_knee_tm_rgb(in, k);
+    out[0] = sqrtf(k[0] > 0.0f ? k[0] : 0.0f);
+    out[1] = sqrtf(k[1] > 0.0f ? k[1] : 0.0f);
+    out[2] = sqrtf(k[2] > 0.0f ? k[2] : 0.0f);
+}
+
+static inline void heap_sgsr1_perceptual_inv_rgb(const float in[3], float out[3]) {
+    float sq[3];
+    for (int i = 0; i < 3; i++) {
+        float p = in[i] > 0.0f ? in[i] : 0.0f;
+        sq[i] = p * p;
+    }
+    heap_sgsr1_knee_inv_rgb(sq, out);
+}
+
+// True when SGSR 1 scale ratio is near-1:1 (e.g. 1280x717 -> 1280x720) where 12-tap directional blur softens detail.
+static inline bool heap_sgsr1_is_near_native(float src_w, float src_h, float dst_w, float dst_h) {
+    return src_w >= dst_w * HEAP_SGSR1_NEAR_NATIVE_RATIO &&
+           src_h >= dst_h * HEAP_SGSR1_NEAR_NATIVE_RATIO;
+}
+
 // Anti-ringing clamp relaxation factor for SGSR 1 HDR mode:
 //   - Returns 0.15 on pure midtones (max_2x2 <= 0.85) so normal sharpening overshoot is preserved.
 //   - Smoothly tightens to 0.0 (strict 2x2 min/max clamp) as max_2x2 reaches 1.0+ on bright sky/sun/cloud edges.
@@ -1096,14 +1142,15 @@ static inline float heap_sgsr1_hdr_clamp_relax(float max_2x2) {
 }
 
 // Low-RAM half-size mip-0 skip threshold (LARECOMP_HALF_TEX_MIN_DIM):
-//   - Unset/empty/invalid: default 1024 px (keeps small/medium tiled world & terrain textures < 1024 at full mip 0).
+//   - Unset/empty/invalid: default 256 px (GameHub-safe 1X + 512-shadow VRAM headroom; 1024+ halve cleanly).
 //   - "0" (or <= 0): disables mip-1 halving completely for A/B testing.
 //   - Positive integer: clamped to 128..16384 px.
+//   - Normal/terrain formats stay at full mip 0 up to 512 px (max(w, h) <= 512).
 enum {
-    HEAP_HALF_TEX_MIN_DIM_DEFAULT = 1024,
+    HEAP_HALF_TEX_MIN_DIM_DEFAULT = 256,
     HEAP_HALF_TEX_MIN_DIM_FLOOR = 128,
     HEAP_HALF_TEX_MIN_DIM_CEIL = 16384,
-    HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM = 1024,
+    HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM = 512,
 };
 
 static inline uint32_t heap_half_tex_min_dim(const char *env_val) {
@@ -1180,16 +1227,26 @@ static inline int heap_shadow_map_size_override(const char *env_val) {
 }
 
 // Optional S2NFG output frame-rate cap (LARECOMP_S2NFG_TARGET_FPS: 0/unset = existing behavior; >0 clamped 20..120).
-// When target_fps <= 30, enters 30 FPS fill-mode: skips generation completely whenever real frame interval <= 36.0 ms,
-// and during dips (> 36.0 ms) emits at most 1 extrapolated fill frame per real frame with clamped alpha <= 0.55.
+// When target_fps <= 30, enters true 30 FPS fill-mode with an output-rate cadence gate tracked across BOTH real game
+// presents and generated presents:
+//   - Requires real game frame interval dt_ns >= 42.0 ms (real FPS < 24 FPS), so 24-30 FPS emits ZERO generated frames.
+//   - Requires (now_ns - last_present_ns) >= (target_interval_ns - 2 ms) (~31.33 ms for 30 FPS) AND cumulative
+//     output-rate pacing budget so total presents/sec NEVER exceeds target_fps (e.g. 30 FPS).
+//   - Keeps max 1 generated frame per real frame and clamped extrapolation alpha <= 0.50.
 enum {
     HEAP_S2NFG_TARGET_FPS_MIN = 20,
     HEAP_S2NFG_TARGET_FPS_MAX = 120,
     HEAP_S2NFG_FILL30_MAX_FPS = 30,
 };
-#define HEAP_S2NFG_FILL30_SKIP_DT_NS 36000000.0
-#define HEAP_S2NFG_FILL30_MAX_ALPHA  0.55
-#define HEAP_S2NFG_FILL30_MIN_ALPHA  0.25
+#define HEAP_S2NFG_FILL30_SKIP_DT_NS        42000000.0
+#define HEAP_S2NFG_FILL30_CADENCE_MARGIN_NS 2000000ull
+#define HEAP_S2NFG_FILL30_MAX_ALPHA         0.50
+#define HEAP_S2NFG_FILL30_MIN_ALPHA         0.25
+
+typedef struct {
+    uint64_t last_present_ns;  // timestamp of most recent present (real game OR generated)
+    uint64_t pace_next_ns;     // cumulative output-rate deadline (advances by target_interval_ns per present)
+} HeapS2nfgCadence;
 
 static inline int heap_s2nfg_target_fps(const char *env_val) {
     if (!env_val || !*env_val) return 0;
@@ -1211,15 +1268,44 @@ static inline float heap_s2nfg_window_want_fps(int target_fps, int default_want_
     return (float)target_fps;
 }
 
-static inline bool heap_s2nfg_should_generate(double dt_ns, uint64_t vsync_ns, int target_fps, bool after,
-                                              double *out_alpha, uint64_t *out_hold_ns, bool *out_no_room) {
+static inline void heap_s2nfg_cadence_note_present(HeapS2nfgCadence *c, uint64_t now_ns, int target_fps) {
+    if (!c || !now_ns) return;
+    if (now_ns > c->last_present_ns) c->last_present_ns = now_ns;
+    if (target_fps > 0 && target_fps <= HEAP_S2NFG_FILL30_MAX_FPS) {
+        uint64_t target_ns = (uint64_t)heap_s2nfg_target_interval_ns(target_fps);
+        uint64_t base = c->pace_next_ns;
+        if (!base || now_ns > base) base = now_ns;
+        uint64_t next = base + target_ns;
+        if (next > now_ns + 2ull * target_ns) next = now_ns + 2ull * target_ns;
+        c->pace_next_ns = next;
+    }
+}
+
+static inline bool heap_s2nfg_should_generate_paced(double dt_ns, uint64_t vsync_ns, int target_fps, bool after,
+                                                    uint64_t now_ns, const HeapS2nfgCadence *cadence,
+                                                    double *out_alpha, uint64_t *out_hold_ns, bool *out_no_room) {
     if (out_no_room) *out_no_room = false;
     if (dt_ns <= 0.0) return false;
     double target_ns = heap_s2nfg_target_interval_ns(target_fps);
     if (target_fps > 0 && target_fps <= HEAP_S2NFG_FILL30_MAX_FPS) {
-        if (dt_ns <= HEAP_S2NFG_FILL30_SKIP_DT_NS) {
+        if (dt_ns < HEAP_S2NFG_FILL30_SKIP_DT_NS) {
             if (out_no_room) *out_no_room = true;
             return false;
+        }
+        if (cadence && now_ns) {
+            uint64_t target_u = (uint64_t)target_ns;
+            uint64_t min_gap = target_u > HEAP_S2NFG_FILL30_CADENCE_MARGIN_NS
+                                   ? target_u - HEAP_S2NFG_FILL30_CADENCE_MARGIN_NS
+                                   : 0ull;
+            if (cadence->last_present_ns &&
+                (now_ns < cadence->last_present_ns || now_ns - cadence->last_present_ns < min_gap)) {
+                if (out_no_room) *out_no_room = true;
+                return false;
+            }
+            if (cadence->pace_next_ns && now_ns + HEAP_S2NFG_FILL30_CADENCE_MARGIN_NS < cadence->pace_next_ns) {
+                if (out_no_room) *out_no_room = true;
+                return false;
+            }
         }
         if (vsync_ns && dt_ns / (double)vsync_ns < 1.9) {
             if (out_no_room) *out_no_room = true;
@@ -1243,6 +1329,39 @@ static inline bool heap_s2nfg_should_generate(double dt_ns, uint64_t vsync_ns, i
     if (out_alpha) *out_alpha = 0.5;
     if (out_hold_ns) *out_hold_ns = (uint64_t)(dt_ns * 0.5);
     return true;
+}
+
+static inline bool heap_s2nfg_should_generate(double dt_ns, uint64_t vsync_ns, int target_fps, bool after,
+                                              double *out_alpha, uint64_t *out_hold_ns, bool *out_no_room) {
+    return heap_s2nfg_should_generate_paced(dt_ns, vsync_ns, target_fps, after, 0ull, NULL,
+                                            out_alpha, out_hold_ns, out_no_room);
+}
+
+// Launcher Display-scaling swapchain / pointer coordinate override (Android "Scaling to the screen: Display"):
+// When the Vulkan swapchain extent (sc_w x sc_h, e.g. 1560x720) is smaller than physical window pixels
+// (pix_w x pix_h, e.g. 2340x1080), ImGui must render at DisplaySize=(sc_w, sc_h), FramebufferScale=(1, 1) and
+// SDL window pointer coordinates (0..win_w, 0..win_h) must scale by (sc_w/win_w, sc_h/win_h).
+static inline bool heap_launcher_swapchain_override(int win_w, int win_h, int pix_w, int pix_h,
+                                                    int sc_w, int sc_h,
+                                                    float *out_disp_w, float *out_disp_h,
+                                                    float *out_fb_sx, float *out_fb_sy,
+                                                    float *out_ptr_sx, float *out_ptr_sy) {
+    if (sc_w > 0 && sc_h > 0 && pix_w > 0 && pix_h > 0 && (sc_w != pix_w || sc_h != pix_h)) {
+        if (out_disp_w) *out_disp_w = (float)sc_w;
+        if (out_disp_h) *out_disp_h = (float)sc_h;
+        if (out_fb_sx) *out_fb_sx = 1.0f;
+        if (out_fb_sy) *out_fb_sy = 1.0f;
+        if (out_ptr_sx) *out_ptr_sx = win_w > 0 ? ((float)sc_w / (float)win_w) : 1.0f;
+        if (out_ptr_sy) *out_ptr_sy = win_h > 0 ? ((float)sc_h / (float)win_h) : 1.0f;
+        return true;
+    }
+    if (out_disp_w) *out_disp_w = (float)win_w;
+    if (out_disp_h) *out_disp_h = (float)win_h;
+    if (out_fb_sx) *out_fb_sx = (win_w > 0 && pix_w > 0) ? ((float)pix_w / (float)win_w) : 1.0f;
+    if (out_fb_sy) *out_fb_sy = (win_h > 0 && pix_h > 0) ? ((float)pix_h / (float)win_h) : 1.0f;
+    if (out_ptr_sx) *out_ptr_sx = 1.0f;
+    if (out_ptr_sy) *out_ptr_sy = 1.0f;
+    return false;
 }
 
 // GOB-aligned horizontal band partitioning for huge >= 8 MB block-linear CPU-written textures (e.g. 5120x5120 fmt 0x49).

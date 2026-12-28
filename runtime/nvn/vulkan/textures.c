@@ -733,9 +733,9 @@ VkFormat vk_view_format(NvnTexture *t, VkFormat vf) {
 
 static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t rs_group, uint32_t tw, uint32_t th,
                                 uint32_t levels, uint32_t samples) {
-    // Low RAM (exec.c vk_low_ram, or LARECOMP_HALF_TEXTURES=1 / 0): skip mip 0 only on huge compressed color textures
-    // (>= LARECOMP_HALF_TEX_MIN_DIM, default 1024; 0 disables halving). Small/medium tiled terrain textures stay at
-    // full mip 0, and BC5 / BC4 / RG8 / SNORM normal & terrain height/splat maps stay at full mip 0 up to 1024 px.
+    // Low RAM (exec.c vk_low_ram, or LARECOMP_HALF_TEXTURES=1 / 0): skip mip 0 on compressed color textures
+    // (>= LARECOMP_HALF_TEX_MIN_DIM, default 256; 0 disables halving). BC5 / BC4 / RG8 / SNORM normal & terrain
+    // height/splat maps stay at full mip 0 up to 512 px (max(w, h) <= 512) while 1024+ halve cleanly for 1X VRAM headroom.
     static int half = -1;
     static uint32_t min_dim = HEAP_HALF_TEX_MIN_DIM_DEFAULT;
     if (half < 0) {
@@ -746,10 +746,11 @@ static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t r
         if (half) {
             if (min_dim > 0) {
                 LOG("[vk] textures from their second level (half size): low RAM\n");
-                LOG("[vk] half-size mip skip threshold: >= %u px (normal maps kept full, LARECOMP_HALF_TEX_MIN_DIM)\n",
-                    min_dim);
+                LOG("[vk] half-size mip skip threshold: >= %u px (normal maps <= %u kept full, LARECOMP_HALF_TEX_MIN_DIM)\n",
+                    min_dim, (unsigned)HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM);
             } else {
-                LOG("[vk] half-size mip skip threshold: >= 0 px (disabled, normal maps kept full, LARECOMP_HALF_TEX_MIN_DIM)\n");
+                LOG("[vk] half-size mip skip threshold: >= 0 px (disabled, normal maps <= %u kept full, LARECOMP_HALF_TEX_MIN_DIM)\n",
+                    (unsigned)HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM);
             }
         }
     }
@@ -2670,7 +2671,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     if (linear && t->layout.levels == 1 && t->layout.layers <= 1 && t->layout.depth <= 1) {
         LevelLayout l0 = tegra_level(&t->layout, 0);
         uint64_t lin_total = LIN_STRIDE((uint64_t)l0.wb * fi->bpb) * l0.hb;
-        if (lin_total && lin_total < total) total = lin_total;
+        if (lin_total && ((t->flags & 0x10) || lin_total < total)) total = lin_total;
     }
     b->checked_frame = frame;
     prof_tex_checks++;
@@ -2812,8 +2813,10 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     // Same-frame parallel 16-slice verification for matched CPU-written glyph caches:
     // TotK draws newly added pop-up / Game Over strings ONCE into an offscreen UI layout RT on the exact frame the
     // CPU writes new glyphs into the atlas. Hashing all 16 slices in parallel across the 4 vk-hash threads (~0.2 ms)
-    // catches 100% of new glyphs on the exact same frame, and uploads ONLY the dirty Y-bands (handling both
-    // pitch-linear row copies and Tegra block-linear deswizzling via tegra_deswizzle_rows).
+    // catches 100% of new glyphs on the exact same frame with zero upload on unchanged frames. When any slice changes
+    // on a guarded glyph atlas (<= 8 MB, e.g. 2048x4096 R8 flags=0x14 = NVN_TEXTURE_FLAGS_LINEAR | IMAGE, or R8/RG8
+    // block-linear caches), fall through to the verified full-texture deswizzle/upload path so dynamic pop-up letters
+    // ("Your shield is badly damaged" / broken shield) are never scrambled by partial sub-rect/GOB uploads.
     bool font_slice_changed = false;
     bool font_prehashed = false;
     uint64_t font_pre_h = 0;
@@ -2827,34 +2830,25 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         }
         memcpy(b->font_slice_hash, new_slices, sizeof new_slices);
         b->font_slice_cursor = 0;
-        bool plain_partial = dirty_mask != 0 && dirty_mask != 0xFFFFu &&
-                             t->layout.levels == 1 && b->levels == 1 && b->skip == 0 &&
-                             t->layout.layers <= 1 && b->layers == 1 && b->depth == 1 &&
-                             fi->bw == 1 && fi->bh == 1 && !mf.expand_rgb && !vk_depth16_wide(t->format, b->format) &&
-                             !b->astc_bw && b->format == mf.vf &&
+        bool use_partial = !heap_font_atlas_use_full_upload(total) &&
+                           linear && dirty_mask != 0 && dirty_mask != 0xFFFFu &&
+                           t->layout.levels == 1 && b->levels == 1 && b->skip == 0 &&
+                           t->layout.layers <= 1 && b->layers == 1 && b->depth == 1 &&
+                           fi->bw == 1 && fi->bh == 1 && !mf.expand_rgb && !vk_depth16_wide(t->format, b->format) &&
+                           !b->astc_bw && b->format == mf.vf &&
 #ifdef __ANDROID__
-                             !b->bc_vf &&
+                           !b->bc_vf &&
 #endif
-                             b->tp <= 0 && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
-                             !(b->scalable && (b->width != t->width || b->height != t->height));
-        if (plain_partial) {
+                           b->tp <= 0 && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+                           !(b->scalable && (b->width != t->width || b->height != t->height));
+        if (use_partial) {
             LevelLayout l0 = tegra_level(&t->layout, 0);
             uint32_t row = l0.wb * fi->bpb;
             uint32_t span_y0[HEAP_FONT_ATLAS_SLICES], span_h[HEAP_FONT_ATLAS_SLICES];
             int nspans = 0;
-            uint64_t stride = linear ? LIN_STRIDE(row) : (uint64_t)row;
-            if (linear) {
-                if (row > 0 && stride >= row && total == stride * (uint64_t)l0.hb)
-                    nspans = heap_font_atlas_dirty_rows(dirty_mask, total, stride, l0.hb, span_y0, span_h);
-            } else if (row > 0 && l0.block_height_log2 <= 5u) {
-                uint32_t width_gobs = (row + 63u) / 64u;
-                uint32_t gob_rows = 8u << l0.block_height_log2;
-                uint64_t bl_total = (uint64_t)((l0.hb + gob_rows - 1u) / gob_rows) *
-                                    (uint64_t)width_gobs * (512ull << l0.block_height_log2);
-                if (width_gobs > 0 && total == bl_total)
-                    nspans = heap_font_atlas_dirty_rows_bl(dirty_mask, total, width_gobs,
-                                                           l0.block_height_log2, l0.hb, span_y0, span_h);
-            }
+            uint64_t stride = LIN_STRIDE(row);
+            if (row > 0 && stride >= row && total == stride * (uint64_t)l0.hb)
+                nspans = heap_font_atlas_dirty_rows(dirty_mask, total, stride, l0.hb, span_y0, span_h);
             if (nspans > 0) {
                 prof_tex_full++;
                 prof_tex_full_bytes += total;
@@ -2879,16 +2873,12 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                     uint32_t rh_c = y0 + rh <= bh ? rh : bh - y0;
                     uint64_t copy_sz = (uint64_t)row * rh_c;
                     VkSpan s = vk_transient(copy_sz, 16);
-                    if (linear) {
-                        if (stride == row) {
-                            memcpy(s.ptr, src + (uint64_t)y0 * stride, copy_sz);
-                        } else {
-                            uint8_t *dst = s.ptr;
-                            for (uint32_t y = 0; y < rh_c; y++)
-                                memcpy(dst + (uint64_t)y * row, src + (uint64_t)(y0 + y) * stride, row);
-                        }
+                    if (stride == row) {
+                        memcpy(s.ptr, src + (uint64_t)y0 * stride, copy_sz);
                     } else {
-                        tegra_deswizzle_rows(src, s.ptr, l0.wb, l0.hb, y0, rh_c, fi->bpb, l0.block_height_log2);
+                        uint8_t *dst = s.ptr;
+                        for (uint32_t y = 0; y < rh_c; y++)
+                            memcpy(dst + (uint64_t)y * row, src + (uint64_t)(y0 + y) * stride, row);
                     }
                     VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = l0.wb, .bufferImageHeight = rh_c,
                                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},

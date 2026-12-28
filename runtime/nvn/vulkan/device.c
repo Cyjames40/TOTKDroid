@@ -1687,6 +1687,10 @@ void vk_frame_resume(void) {
 }
 
 VkExtent2D vk_frame_extent(void) { return g_vk.sc_extent; }
+void vk_frame_size(int *w, int *h) {
+    if (w) *w = (int)g_vk.sc_extent.width;
+    if (h) *h = (int)g_vk.sc_extent.height;
+}
 void *vk_frame_cmd(void) { return (void *)vk_cmd(); }
 
 static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
@@ -1726,7 +1730,10 @@ static void late_present(void) {  // (with late.m)
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
                            .pWaitSemaphores = &done_sem[late.img], .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &late.img};
     late.r = vkQueuePresentKHR(g_vk.queue, &pi);
-    if (late.r == VK_SUCCESS || late.r == VK_SUBOPTIMAL_KHR) g_presented_images++;
+    if (late.r == VK_SUCCESS || late.r == VK_SUBOPTIMAL_KHR) {
+        g_presented_images++;
+        vk_nfg_note_present(plat_now_ns(), true);
+    }
     late.on = false;
 }
 
@@ -2007,6 +2014,7 @@ void backend_present(NvnTexture *t) {
             vk_present_draw(vk_cmd(), gen[g], g_fg_layout[0], g_fg_layout[1], g_fg_layout[2], g_fg_layout[3], g_fg_pv);
             menu_render_again((void *)vk_cmd());
             vk_frame_end(NULL);
+            vk_nfg_note_present(plat_now_ns(), true);
             last_shown = SDL_GetTicksNS();
         }
         if (ng && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
@@ -2123,6 +2131,9 @@ void backend_present(NvnTexture *t) {
         if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
         bool shot = win_shot && (long)total_frames + 1 == win_shot;
         vk_frame_end(shot ? "build/window.png" : NULL);
+#ifdef __ANDROID__
+        vk_nfg_note_present(plat_now_ns(), false);
+#endif
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
 #ifdef __ANDROID__
         if (after) vk_nfg_record();  // (its GPU work, behind the game's frame)

@@ -25,6 +25,7 @@ int vk_nfg_target_fps(void); // LARECOMP_S2NFG_TARGET_FPS (0 = uncapped/existing
 bool vk_nfg_capture(void);          // true: this frame's depth was taken now, the composite's draw follows
 void vk_nfg_scene(TexBackend *b);   // the final image with the scene in it and no HUD yet
 int vk_nfg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t vsync_ns);
+void vk_nfg_note_present(uint64_t now_ns, bool generated);
 void vk_nfg_record(void);     // extrapolation: the generated frame's GPU work, after the game's frame was presented
 int vk_nfg_status(const char **why);         // as vk_fg_status (lsfg/lsfg_present.c)
 int vk_framegen_status(const char **why);    // of the generator chosen (g_settings.fg_engine)

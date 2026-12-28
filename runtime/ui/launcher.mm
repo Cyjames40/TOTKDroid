@@ -61,6 +61,7 @@ void *ui_metal_device(void);
 // runtime/nvn/vulkan: window frames and ImGui plumbing
 bool vk_frame_begin(const float clear[4]);
 void vk_frame_end(const char *shot_path);
+void vk_frame_size(int *w, int *h);
 void *vk_frame_cmd(void);
 bool vk_imgui_backend_init(void);
 void vk_imgui_backend_shutdown(void);
@@ -2759,7 +2760,37 @@ extern "C" void launcher_run(const char *root) {
                                    e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))
                 autoplay_until = 0;  // (the player is here: no autoplay)
             if (page == SETTINGS && bind_capture_event(&e)) continue;  // (waiting for a new binding: controls_ui.mm)
-            if (!launcher_pad_event(e)) ImGui_ImplSDL3_ProcessEvent(&e);
+            if (!launcher_pad_event(e)) {
+#ifndef __APPLE__
+                // When Android "Scaling to the screen: Display" shrinks the Vulkan swapchain (e.g. 1560x720 on a
+                // 2340x1080 panel), ImGui renders into the swapchain's extent (DisplaySize = sc_w x sc_h,
+                // FramebufferScale = 1,1). Scale SDL window pointer/touch coordinates into that swapchain space so
+                // taps never miss by the Display-scaling ratio.
+                SDL_Event ev = e;
+                int ww = 0, wh = 0, pw = 0, ph = 0, fw = 0, fh = 0;
+                SDL_GetWindowSize(win, &ww, &wh);
+                SDL_GetWindowSizeInPixels(win, &pw, &ph);
+                vk_frame_size(&fw, &fh);
+                if (fw > 0 && fh > 0 && pw > 0 && ph > 0 && (fw != pw || fh != ph) && ww > 0 && wh > 0) {
+                    float sx = (float)fw / (float)ww;
+                    float sy = (float)fh / (float)wh;
+                    if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+                        ev.motion.x *= sx;
+                        ev.motion.y *= sy;
+                        ev.motion.xrel *= sx;
+                        ev.motion.yrel *= sy;
+                    } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                        ev.button.x *= sx;
+                        ev.button.y *= sy;
+                        io.AddMouseSourceEvent(ev.button.which == SDL_TOUCH_MOUSEID ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
+                        io.AddMousePosEvent(ev.button.x, ev.button.y);
+                    }
+                }
+                ImGui_ImplSDL3_ProcessEvent(&ev);
+#else
+                ImGui_ImplSDL3_ProcessEvent(&e);
+#endif
+            }
             if (e.type == SDL_EVENT_QUIT) exit(0);
 #ifdef __ANDROID__
             if (e.type == SDL_EVENT_DID_ENTER_BACKGROUND) g_home_bg = true;  // (the start screen's carousel waits)
@@ -2827,6 +2858,21 @@ extern "C" void launcher_run(const char *root) {
             ImGui_ImplVulkan_NewFrame();
 #endif
             ImGui_ImplSDL3_NewFrame();
+#ifndef __APPLE__
+            {
+                // Match ImGui's DisplaySize & FramebufferScale to the actual Vulkan swapchain extent whenever
+                // "Scaling to the screen: Display" (or LARECOMP_SWAP_H) renders to a smaller swapchain than the
+                // physical display pixels; otherwise ImGui_ImplVulkan sets a full-panel viewport on a 720p swapchain,
+                // cropping and zooming the launcher UI to the top-left corner.
+                int fw = 0, fh = 0, pw = 0, ph = 0;
+                vk_frame_size(&fw, &fh);
+                SDL_GetWindowSizeInPixels(win, &pw, &ph);
+                if (fw > 0 && fh > 0 && pw > 0 && ph > 0 && (fw != pw || fh != ph)) {
+                    io.DisplaySize = ImVec2((float)fw, (float)fh);
+                    io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+                }
+            }
+#endif
             // the backend (manual mode, no gamepads of its own) clears HasGamepad every frame, and ImGui then drops the
             // controller presses launcher_pad_event fed in and turns gamepad navigation off: set it again while a
             // controller is connected

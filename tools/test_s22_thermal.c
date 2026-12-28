@@ -484,11 +484,11 @@ int main(void) {
                                      true, false, true, 1, false) == HEAP_TEX_PAGEOUT_NONE);
     }
 
-    // --- 4d. Placed-heap 330 MB texture budget, 82% low-water, 45f emergency / 90f low-yield backoff, & stale RT trimmer ---
-    // General budget: default 330 MB on <10 GB placed-heap (GameHub-safe headroom);
+    // --- 4d. Placed-heap 315 MB texture budget, 82% low-water, 45f emergency / 90f low-yield backoff, & stale RT trimmer ---
+    // General budget: default 315 MB on <10 GB placed-heap (1X + 512-shadow GameHub-safe headroom);
     // 0 (OFF) on >=10 GB or non-placed unless LARECOMP_TEX_BUDGET_MB opts in.
-    assert(heap_tex_budget_bytes(true, NULL) == (330ull << 20));
-    assert(heap_tex_budget_bytes(true, "") == (330ull << 20));
+    assert(heap_tex_budget_bytes(true, NULL) == (315ull << 20));
+    assert(heap_tex_budget_bytes(true, "") == (315ull << 20));
     assert(heap_tex_budget_bytes(false, NULL) == 0);
     assert(heap_tex_budget_bytes(true, "0") == 0);
     assert(heap_tex_budget_bytes(true, "-1") == 0);
@@ -1256,14 +1256,15 @@ int main(void) {
     assert(heap_sgsr1_hdr_tm_active(64, NULL) == false);
 
     // --- 13. S22 visual-quality, shadow-map, SGSR 1 shoulder-knee, S2NFG 30fps cap, & huge band helpers ---
-    // 13a. LARECOMP_HALF_TEX_MIN_DIM threshold, normal/terrain protection, & sampler anisotropy preservation:
+    // 13a. LARECOMP_HALF_TEX_MIN_DIM threshold (default 256), normal/terrain protection (<= 512), & sampler anisotropy:
     {
-        assert(heap_half_tex_min_dim(NULL) == 1024u);
-        assert(heap_half_tex_min_dim("") == 1024u);
-        assert(heap_half_tex_min_dim("abc") == 1024u);
+        assert(heap_half_tex_min_dim(NULL) == 256u);
+        assert(heap_half_tex_min_dim("") == 256u);
+        assert(heap_half_tex_min_dim("abc") == 256u);
         assert(heap_half_tex_min_dim("0") == 0u);
         assert(heap_half_tex_min_dim("-512") == 0u);
         assert(heap_half_tex_min_dim("64") == 128u);
+        assert(heap_half_tex_min_dim("256") == 256u);
         assert(heap_half_tex_min_dim("512") == 512u);
         assert(heap_half_tex_min_dim("1024") == 1024u);
         assert(heap_half_tex_min_dim("2048") == 2048u);
@@ -1283,17 +1284,21 @@ int main(void) {
         assert(heap_tex_is_normal_or_terrain_fmt(0x4Eu) == false); // BC7 sRGB color
         assert(heap_tex_is_normal_or_terrain_fmt(0x79u) == false); // ASTC 4x4 color
 
-        // Small/medium terrain color textures (< 1024) stay full mip 0; huge >= 1024 color textures halve:
+        // At default 256 threshold: 128 color stays full, 256+ color halves cleanly:
+        assert(heap_tex_should_half_skip(true, 256u, 0x41u, true, false, 0, 0, true, 1, 6, 6, 128, 128) == false);
+        assert(heap_tex_should_half_skip(true, 256u, 0x41u, true, false, 0, 0, true, 1, 7, 7, 256, 256) == true);
+        assert(heap_tex_should_half_skip(true, 256u, 0x4Eu, true, false, 0, 0, true, 1, 8, 8, 512, 512) == true);
+        assert(heap_tex_should_half_skip(true, 256u, 0x4Eu, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == true);
+        // Explicit override 1024 still works as before:
         assert(heap_tex_should_half_skip(true, 1024u, 0x4Eu, true, false, 0, 0, true, 1, 8, 8, 512, 512) == false);
-        assert(heap_tex_should_half_skip(true, 1024u, 0x41u, true, false, 0, 0, true, 1, 7, 7, 256, 256) == false);
-        assert(heap_tex_should_half_skip(true, 1024u, 0x4Eu, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == true);
         assert(heap_tex_should_half_skip(true, 1024u, 0x44u, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == true);
-        // Normal maps (BC5) & terrain height/splat (BC4) stay full mip 0 up to 1024 even if threshold is lowered:
-        assert(heap_tex_should_half_skip(true, 1024u, 0x4Cu, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == false);
-        assert(heap_tex_should_half_skip(true, 512u, 0x4Cu, true, false, 0, 0, true, 1, 9, 9, 512, 512) == false);
-        assert(heap_tex_should_half_skip(true, 512u, 0x4Bu, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == false);
-        assert(heap_tex_should_half_skip(true, 1024u, 0x49u, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == false);
-        // Huge > 1024 BC5/BC4 still halve to stay within 330 MB budget:
+        // Normal maps (BC5) & terrain height/splat (BC4) stay full mip 0 up to 512 px; 1024+ halve cleanly for 1X VRAM:
+        assert(heap_tex_should_half_skip(true, 256u, 0x4Cu, true, false, 0, 0, true, 1, 9, 9, 512, 512) == false);
+        assert(heap_tex_should_half_skip(true, 256u, 0x4Bu, true, false, 0, 0, true, 1, 8, 8, 256, 512) == false);
+        assert(heap_tex_should_half_skip(true, 256u, 0x49u, true, false, 0, 0, true, 1, 9, 9, 512, 512) == false);
+        assert(heap_tex_should_half_skip(true, 256u, 0x4Cu, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == true);
+        assert(heap_tex_should_half_skip(true, 256u, 0x4Bu, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == true);
+        assert(heap_tex_should_half_skip(true, 256u, 0x49u, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == true);
         assert(heap_tex_should_half_skip(true, 1024u, 0x4Cu, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == true);
         // min_dim == 0 disables mip-1 halving completely for A/B testing:
         assert(heap_tex_should_half_skip(true, 0u, 0x4Eu, true, false, 0, 0, true, 1, 12, 12, 4096, 4096) == false);
@@ -1352,6 +1357,30 @@ int main(void) {
         heap_sgsr1_knee_inv_rgb(tm_hdr, inv_hdr);
         assert(near_f(inv_hdr[0], rgb_hdr[0]) && near_f(inv_hdr[1], rgb_hdr[1]) && near_f(inv_hdr[2], rgb_hdr[2]));
 
+        // Perceptual gamma (sqrt on 0..0.85 + shoulder > 0.85) round-trip & contrast boost vs linear:
+        const float p_vals[] = {0.0f, 0.02f, 0.04f, 0.16f, 0.25f, 0.50f, 0.85f, 1.0f, 2.0f, 8.0f, 16.0f};
+        for (size_t i = 0; i < sizeof(p_vals) / sizeof(p_vals[0]); i++) {
+            float v = p_vals[i];
+            float p = heap_sgsr1_perceptual_tm(v);
+            assert(p >= 0.0f && p < 1.0f);
+            float r = heap_sgsr1_perceptual_inv(p);
+            float err = fabsf(r - v);
+            assert(err <= (v > 1.0f ? v * 2e-4f : 1e-4f));
+        }
+        // Dark linear terrain delta (0.04 -> 0.08 = 0.04 linear) expands >2x in perceptual space (0.20 -> 0.283):
+        assert((heap_sgsr1_perceptual_tm(0.08f) - heap_sgsr1_perceptual_tm(0.04f)) > 0.08f);
+        float prgb_in[3] = {0.04f, 0.16f, 4.0f}, prgb_tm[3], prgb_inv[3];
+        heap_sgsr1_perceptual_tm_rgb(prgb_in, prgb_tm);
+        heap_sgsr1_perceptual_inv_rgb(prgb_tm, prgb_inv);
+        assert(fabsf(prgb_inv[0] - prgb_in[0]) < 1e-3f);
+        assert(fabsf(prgb_inv[1] - prgb_in[1]) < 1e-3f);
+        assert(fabsf(prgb_inv[2] - prgb_in[2]) < 2e-3f);
+        // Near-1:1 bypass detector: 1280x717 -> 1280x720 bypasses directional blur, 960x538 -> 1280x720 upscales:
+        assert(heap_sgsr1_is_near_native(1280.0f, 717.0f, 1280.0f, 720.0f) == true);
+        assert(heap_sgsr1_is_near_native(1280.0f, 720.0f, 1280.0f, 720.0f) == true);
+        assert(heap_sgsr1_is_near_native(960.0f, 538.0f, 1280.0f, 720.0f) == false);
+        assert(heap_sgsr1_is_near_native(1152.0f, 648.0f, 1280.0f, 720.0f) == false);
+
         // Adaptive 2x2 clamp relaxation: 0.15 on midtones (<=0.85), smoothly tightens to 0.0 on bright HDR (>=1.0):
         assert(near_f(heap_sgsr1_hdr_clamp_relax(0.50f), 0.15f));
         assert(near_f(heap_sgsr1_hdr_clamp_relax(0.85f), 0.15f));
@@ -1360,7 +1389,7 @@ int main(void) {
         assert(near_f(heap_sgsr1_hdr_clamp_relax(8.00f), 0.0f));
     }
 
-    // 13d. LARECOMP_S2NFG_TARGET_FPS=30 fill-mode gating, display refresh request, & alpha clamping:
+    // 13d. LARECOMP_S2NFG_TARGET_FPS=30 true output-rate cadence gate, display refresh request, & alpha <= 0.50:
     {
         assert(heap_s2nfg_target_fps(NULL) == 0);
         assert(heap_s2nfg_target_fps("") == 0);
@@ -1383,18 +1412,20 @@ int main(void) {
         double alpha = 0.0;
         uint64_t hold = 0;
         bool no_room = false;
-        // At target_fps=30, skip completely whenever real frame interval <= 36.0 ms:
+        // At target_fps=30, skip completely whenever real frame interval < 42.0 ms (24..30 FPS -> ZERO gen frames):
         assert(heap_s2nfg_should_generate(33333333.0, vsync60, 30, true, &alpha, &hold, &no_room) == false);
         assert(no_room == true);
-        assert(heap_s2nfg_should_generate(36000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == false);
+        assert(heap_s2nfg_should_generate(36400000.0, vsync60, 30, true, &alpha, &hold, &no_room) == false);
         assert(no_room == true);
-        // During dips (> 36.0 ms), emit 1 fill frame with clamped extrapolation alpha <= 0.55:
-        assert(heap_s2nfg_should_generate(38000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
-        assert(alpha <= 0.550001 && alpha >= 0.25 && hold == (uint64_t)(38000000.0 * alpha));
+        assert(heap_s2nfg_should_generate(41900000.0, vsync60, 30, true, &alpha, &hold, &no_room) == false);
+        assert(no_room == true);
+        // During dips (>= 42.0 ms), emit at most 1 fill frame with clamped extrapolation alpha <= 0.50:
+        assert(heap_s2nfg_should_generate(42000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
+        assert(alpha <= 0.500001 && alpha >= 0.499999 && hold == (uint64_t)(42000000.0 * alpha));
         assert(heap_s2nfg_should_generate(50000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
-        assert(alpha <= 0.550001 && alpha >= 0.549999);
+        assert(alpha <= 0.500001 && alpha >= 0.499999);
         assert(heap_s2nfg_should_generate(66666667.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
-        assert(alpha > 0.499 && alpha < 0.501);
+        assert(alpha > 0.499 && alpha <= 0.500001);
         assert(heap_s2nfg_should_generate(100000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
         assert(alpha > 0.333 && alpha < 0.334);
         assert(heap_s2nfg_should_generate(200000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
@@ -1404,6 +1435,70 @@ int main(void) {
         assert(alpha == 0.5);
         assert(heap_s2nfg_should_generate(22000000.0, vsync60, 0, true, &alpha, &hold, &no_room) == false);
         assert(no_room == true);
+
+        // Simulate 10 seconds of steady gameplay at various real FPS under target_fps=30:
+        //   - 24, 25, 27.5, 30 FPS: ZERO generated frames!
+        //   - 15, 16, 18, 20, 22, 23 FPS: fill frames inserted, total presents/sec ALWAYS <= 30.0 FPS!
+        const double test_fps[] = {15.0, 16.0, 18.0, 20.0, 22.0, 23.0, 24.0, 25.0, 27.5, 30.0};
+        for (size_t i = 0; i < sizeof(test_fps) / sizeof(test_fps[0]); i++) {
+            double rfps = test_fps[i];
+            uint64_t dt_u = (uint64_t)(1e9 / rfps);
+            HeapS2nfgCadence cad = {0};
+            uint64_t t = 1000000000ull;  // start at 1 s
+            uint64_t end_t = t + 10000000000ull; // 10 s window
+            int real_n = 0, gen_n = 0;
+            while (t < end_t) {
+                double a = 0.0;
+                uint64_t h = 0;
+                bool nr = false;
+                bool gen = heap_s2nfg_should_generate_paced((double)dt_u, vsync60, 30, true, t, &cad, &a, &h, &nr);
+                // Real game frame presents at t:
+                heap_s2nfg_cadence_note_present(&cad, t, 30);
+                real_n++;
+                if (gen) {
+                    assert(a <= 0.500001);
+                    assert(h < dt_u);
+                    // Extrapolated frame presents at t + h:
+                    heap_s2nfg_cadence_note_present(&cad, t + h, 30);
+                    gen_n++;
+                }
+                t += dt_u;
+            }
+            double total_fps = (double)(real_n + gen_n) / 10.0;
+            if (rfps >= 24.0) {
+                assert(gen_n == 0);
+            } else {
+                assert(gen_n > 0);
+                assert(total_fps <= 30.5);
+                assert(total_fps > rfps);
+            }
+        }
+    }
+
+    // 13f. Guarded glyph atlas full-upload gate (<= 8 MB) & Launcher Display-scaling override:
+    {
+        // 2048x4096 R8 flags=0x14 (LINEAR | IMAGE) = 8 MB -> guarded & routed through verified full-texture upload:
+        assert(heap_tex_is_font_atlas_ex(0x01u, 1u, 0x14u, 1u, 1u, false, false, 0u, 2048u, 4096u) == true);
+        assert(heap_font_atlas_use_full_upload(2048ull * 4096ull) == true);
+        assert(heap_font_atlas_use_full_upload(1024ull * 1024ull) == true);
+        assert(heap_font_atlas_use_full_upload((8ull << 20) + 1ull) == false);
+        assert(heap_font_atlas_use_full_upload(0ull) == false);
+
+        // Launcher Display-scaling override (S22 2340x1080 panel with 1560x720 Display-scaled swapchain):
+        float dw = 0, dh = 0, fsx = 0, fsy = 0, psx = 0, psy = 0;
+        assert(heap_launcher_swapchain_override(2340, 1080, 2340, 1080, 1560, 720, &dw, &dh, &fsx, &fsy, &psx, &psy) == true);
+        assert(near_f(dw, 1560.0f) && near_f(dh, 720.0f));
+        assert(near_f(fsx, 1.0f) && near_f(fsy, 1.0f));
+        assert(near_f(1170.0f * psx, 780.0f) && near_f(540.0f * psy, 360.0f)); // center tap maps to center!
+        // HiDPI window (win != pix) + Display-scaled swapchain:
+        assert(heap_launcher_swapchain_override(1170, 540, 2340, 1080, 1560, 720, &dw, &dh, &fsx, &fsy, &psx, &psy) == true);
+        assert(near_f(dw, 1560.0f) && near_f(dh, 720.0f) && near_f(585.0f * psx, 780.0f) && near_f(270.0f * psy, 360.0f));
+        // GPU scaling (swapchain == physical pixels): no override!
+        assert(heap_launcher_swapchain_override(2340, 1080, 2340, 1080, 2340, 1080, &dw, &dh, &fsx, &fsy, &psx, &psy) == false);
+        assert(near_f(dw, 2340.0f) && near_f(dh, 1080.0f) && near_f(psx, 1.0f) && near_f(psy, 1.0f));
+        // Desktop HiDPI without Display scaling: preserves FramebufferScale=2.0, ptr_scale=1.0:
+        assert(heap_launcher_swapchain_override(1280, 720, 2560, 1440, 2560, 1440, &dw, &dh, &fsx, &fsy, &psx, &psy) == false);
+        assert(near_f(dw, 1280.0f) && near_f(dh, 720.0f) && near_f(fsx, 2.0f) && near_f(fsy, 2.0f) && near_f(psx, 1.0f));
     }
 
     // 13e. Huge >= 8 MB texture GOB-aligned band partitioning & coalescing (e.g. 5120x5120 fmt 0x49):
@@ -1419,6 +1514,6 @@ int main(void) {
         assert(n == 2 && y0[0] == 256u && rh[0] == 256u && y0[1] == 1024u && rh[1] == 128u);
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 128/330/1700/800 + draw_rebound + far_plane + shadow_map_size + half_tex_min_dim + sgsr1_shoulder_knee + s2nfg_target_fps + huge_bands, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 128/315/1700/800 + font_full_upload + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_30fps_cadence + launcher_display_scale + huge_bands, snap_large)\n");
     return 0;
 }

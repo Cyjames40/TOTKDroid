@@ -172,6 +172,24 @@ static struct {
 #endif
 } S;
 
+#ifdef __ANDROID__
+static pthread_mutex_t g_cadence_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+static HeapS2nfgCadence g_cadence;
+
+void vk_nfg_note_present(uint64_t now_ns, bool generated) {
+    (void)generated;
+    int tfps = vk_nfg_target_fps();
+    if (!now_ns) now_ns = plat_now_ns();
+#ifdef __ANDROID__
+    pthread_mutex_lock(&g_cadence_mu);
+#endif
+    heap_s2nfg_cadence_note_present(&g_cadence, now_ns, tfps);
+#ifdef __ANDROID__
+    pthread_mutex_unlock(&g_cadence_mu);
+#endif
+}
+
 // LARECOMP_S2NFG_DUMP: this frame is one to be written
 static bool dump_now(void) {
     static long from = -1, burst, every;
@@ -713,9 +731,20 @@ static int generate(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint6
     double alpha = 0.5;
     uint64_t calc_hold = 0;
     bool no_room = false;
+    uint64_t now_ns = plat_now_ns();
+    HeapS2nfgCadence cad;
+#ifdef __ANDROID__
+    pthread_mutex_lock(&g_cadence_mu);
+#endif
+    cad = g_cadence;
+#ifdef __ANDROID__
+    pthread_mutex_unlock(&g_cadence_mu);
+#endif
     // (one image a refresh: 30 fps on 60 Hz leaves room for one more, 45 doesn't; device.c asks for a faster refresh.
-    // With LARECOMP_S2NFG_TARGET_FPS <= 30, skip whenever dt <= 36 ms and emit at most 1 fill frame with alpha <= 0.55.)
-    if (!heap_s2nfg_should_generate(dt, vsync_ns, tfps, after, &alpha, &calc_hold, &no_room)) {
+    // With LARECOMP_S2NFG_TARGET_FPS <= 30, enforce true output-rate cadence gate across real + generated presents:
+    // skip whenever dt < 42.0 ms or (now - last_present_ns) < (target_interval_ns - 2 ms) or over target FPS budget,
+    // emitting at most 1 fill frame per real frame with clamped extrapolation alpha <= 0.50.)
+    if (!heap_s2nfg_should_generate_paced(dt, vsync_ns, tfps, after, now_ns, &cad, &alpha, &calc_hold, &no_room)) {
         if (no_room) S.no_room = 1;
         return none(no_room ? NG_ROOM : NG_PACE);
     }
