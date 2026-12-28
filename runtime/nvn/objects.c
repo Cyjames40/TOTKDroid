@@ -888,6 +888,22 @@ static void texture_release(NvnTexture *t) {  // g_live_lock; render work draine
 #endif
     free(t);
 }
+static void texture_retire_drain(void) {
+    if (!__atomic_load_n(&g_nretired, __ATOMIC_RELAXED)) return;
+    extern uint64_t renderer_present_count(void);
+    uint64_t now = renderer_present_count();
+    pthread_mutex_lock(&g_live_lock);
+    int k = 0;
+    for (int i = 0; i < g_nretired; i++) {
+        if (g_retired[i].frame + RETIRE_FRAMES <= now) {
+            texture_release(g_retired[i].t);
+        } else {
+            g_retired[k++] = g_retired[i];
+        }
+    }
+    __atomic_store_n(&g_nretired, k, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_live_lock);
+}
 static void texture_retire(NvnTexture *t) {
     extern uint64_t renderer_present_count(void);
     uint64_t now = renderer_present_count();
@@ -900,14 +916,13 @@ static void texture_retire(NvnTexture *t) {
             g_retired[k++] = g_retired[i];
         }
     }
-    g_nretired = k;
-    if (g_nretired == g_cap_retired) {
+    if (k == g_cap_retired) {
         g_cap_retired = g_cap_retired ? g_cap_retired * 2 : 256;
         g_retired = realloc(g_retired, g_cap_retired * sizeof *g_retired);
         if (!g_retired) FATAL("nvn: out of memory retiring textures\n");
     }
-    g_retired[g_nretired].t = t, g_retired[g_nretired].frame = now;
-    g_nretired++;
+    g_retired[k].t = t, g_retired[k].frame = now;
+    __atomic_store_n(&g_nretired, k + 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_live_lock);
 }
 static void texture_drop_owner(NvnTexture *t) {
@@ -2220,6 +2235,10 @@ NVN(nvnQueuePresentTexture) {
         }
     }
     frame_step_update(plat_now_ns());  // (TOTK 1.4.3's world step: the time between presents)
+#ifdef __ANDROID__
+    texreg_retire_out();
+#endif
+    texture_retire_drain();
     if (i >= 0 && i < w->num) backend_present(HOST(NvnTexture, w->textures[i]));
 }
 

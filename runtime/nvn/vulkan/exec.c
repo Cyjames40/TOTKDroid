@@ -1551,6 +1551,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     uint64_t ta = drvt_t0();
     ring_retire();
     vk_collect_dead();
+    vk_textures_evict();
     g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s, Pipe.used_s)
     pipe_evict();
     prog_evict();
@@ -1710,11 +1711,59 @@ bool vk_low_ram(void) {
     }
     return low;
 }
-#define CHUNK_SIZE (vk_low_ram() ? 16ull << 20 : 64ull << 20)
-#define RING_KEEP (vk_low_ram() ? 2 : 4)
+#define CHUNK_SIZE ring_chunk_size()
+#define RING_KEEP ring_keep_count()
+#ifdef __ANDROID__
+static bool gmem_placed_(void);
+static _Atomic bool g_heap_place_done;
+#endif
+bool vk_placed_tight_ram(void) {
+#ifdef __ANDROID__
+    long total_mb = 0;
+    vk_low_ram_auto(&total_mb);
+    bool placed = gmem_placed_();
+    if (!placed && !atomic_load_explicit(&g_heap_place_done, memory_order_relaxed)) {
+        extern bool vk_turnip_path_on(int setting), vk_heap_file_asked(void);
+        bool ram_ok = !total_mb || total_mb >= 7 * 1024 || getenv("LARECOMP_HEAP_ANY_RAM") != NULL;
+        placed = ram_ok &&
+                 ((g_vk.map_placed && !getenv("LARECOMP_VK_NO_PLACED") && vk_turnip_path_on(g_settings.gpu_heap)) ||
+                  (vk_heap_file_asked() && g_settings.gpu_heap != 0));
+    }
+    return heap_placed_tight_ram(placed, total_mb > 0 ? ((uint64_t)total_mb << 20) : 0ull);
+#else
+    return false;
+#endif
+}
+static bool ring_placed_tight_ram(void) { return vk_placed_tight_ram(); }
+static uint64_t ring_chunk_size(void) {
+    static long env_mb = -1;
+    if (env_mb < 0) {
+        const char *e = getenv("LARECOMP_RING_CHUNK_MB");
+        env_mb = e && *e ? atol(e) : 0L;
+    }
+    return heap_ring_chunk_size_bytes(vk_low_ram(), ring_placed_tight_ram(), env_mb);
+}
+static int ring_keep_count(void) {
+    static long env_keep = -1;
+    if (env_keep < 0) {
+        const char *e = getenv("LARECOMP_RING_KEEP");
+        env_keep = e && *e ? atol(e) : 0L;
+    }
+    return heap_ring_keep_count(vk_low_ram(), ring_placed_tight_ram(), env_keep);
+}
+static uint64_t ring_idle_frames(void) {
+    static long env_idle = -1;
+    if (env_idle < 0) {
+        const char *e = getenv("LARECOMP_RING_IDLE_FRAMES");
+        env_idle = e && *e ? atol(e) : 0L;
+    }
+    return heap_ring_idle_frames(vk_low_ram(), ring_placed_tight_ram(), env_idle);
+}
 typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame; } Chunk;  // frame: last picked
 static Chunk *chunks;
 static int nchunks, active = -1;
+static uint64_t ring_retire_last_frame;
+static void vc_collect_dead_if_any(void);
 
 static int new_chunk(uint64_t size) {
     chunks = realloc(chunks, (nchunks + 1) * sizeof *chunks);
@@ -1724,8 +1773,10 @@ static int new_chunk(uint64_t size) {
                              .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    bool dedicated = heap_ring_dedicated_alloc(vk_low_ram(), ring_placed_tight_ram());
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
-                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                                           (dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0)};
     if (getenv("LARECOMP_VK_RING_SYSMEM")) ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;  // (test: a GPU without resizable BAR)
     VmaAllocationInfo info;
     VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &c->buf, &c->mem, &info));
@@ -1734,13 +1785,49 @@ static int new_chunk(uint64_t size) {
     if (!nchunks) {  // where the ring lives: device-local (resizable BAR) or system memory read across PCIe
         VkMemoryPropertyFlags f;
         vmaGetMemoryTypeProperties(g_vk.vma, info.memoryType, &f);
-        LOG("[vk] transient ring: memory type %u (%s%s%s)\n", info.memoryType, f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? "device-local " : "system memory ",
-            f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ? "host-visible " : "", f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? "cached" : "");
+        LOG("[vk] transient ring: memory type %u (%s%s%s), chunk %llu MB, keep %d, idle %llu frames%s\n",
+            info.memoryType, f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? "device-local " : "system memory ",
+            f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ? "host-visible " : "", f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? "cached" : "",
+            (unsigned long long)(CHUNK_SIZE >> 20), RING_KEEP, (unsigned long long)ring_idle_frames(),
+            dedicated ? ", dedicated" : "");
     }
     return nchunks++;
 }
 
-static void ring_retire(void) {}  // chunks are recycled lazily in vk_transient
+static void ring_trim_idle(uint64_t done, uint64_t now) {
+    uint64_t csize = CHUNK_SIZE;
+    int keep = RING_KEEP;
+    uint64_t idle = ring_idle_frames();
+    for (int i = nchunks - 1; i >= 0; i--) {
+        if (!heap_ring_should_retire_chunk(nchunks, keep, chunks[i].size, csize, i == active,
+                                           chunks[i].seq, done, chunks[i].frame, now, idle))
+            continue;
+        vmaDestroyBuffer(g_vk.vma, chunks[i].buf, chunks[i].mem);
+        chunks[i] = chunks[--nchunks];
+        if (active == nchunks) active = i;
+    }
+}
+
+// Active retirement after submissions: frees idle burst / oversized chunks back to Vulkan without waiting for
+// the active chunk to overflow (critical with GPU-placed heap + alias vcache where steady uploads are light).
+static void ring_retire(void) {
+    vc_collect_dead_if_any();
+    if (!nchunks) return;
+    int keep = RING_KEEP;
+    uint64_t csize = CHUNK_SIZE;
+    bool need = nchunks > keep;
+    for (int i = 0; !need && i < nchunks; i++)
+        if (chunks[i].size > csize) need = true;
+    if (!need) return;
+    uint64_t now = renderer_present_count();
+    if (now >= ring_retire_last_frame && now - ring_retire_last_frame < 30) return;
+    ring_retire_last_frame = now;
+    uint64_t done = vk_completed_seq();
+#ifdef __ANDROID__
+    gcopy_retire(done);
+#endif
+    ring_trim_idle(done, now);
+}
 
 // LARECOMP_UPLOAD_STATS=1: the ring's bytes by caller (the return address; vk_transient_copy's caller for its copies),
 // the largest every 2 s as offsets in libmain.so for llvm-symbolizer - "upload" in the [vk] line is all of them
@@ -1793,20 +1880,22 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
 #ifdef __ANDROID__
     gcopy_retire(done);  // (copies back out of chunks about to be reused)
 #endif
-    // Chunks idle for 10 s go back to the driver: a burst of copies (hundreds of MB a frame after a load on a Mali,
-    // BOTWRecompAndroid #89) grew the ring for good, and the app's memory with it - 256 MB steps up to the crash in
-    // #131. The first free one is always picked, so after a burst the extra chunks stay unpicked.
+    // Chunks idle past the idle window go back to the driver: a burst of copies (hundreds of MB a frame after a load on a Mali,
+    // BOTWRecompAndroid #89, or opening Purah Pad map / inventory / pause menu on 8 GB placed-heap) must not retain burst chunks.
     uint64_t now = renderer_present_count();
-    for (int i = nchunks - 1; i >= 0 && nchunks > RING_KEEP; i--) {
-        if (i == active || chunks[i].seq > done || now - chunks[i].frame < 300) continue;
-        vmaDestroyBuffer(g_vk.vma, chunks[i].buf, chunks[i].mem);
-        chunks[i] = chunks[--nchunks];
-        if (active == nchunks) active = i;
-    }
+    uint64_t csize = CHUNK_SIZE;
+    int keep = RING_KEEP;
+    ring_trim_idle(done, now);
     int pick = -1;
-    for (int i = 0; i < nchunks; i++)
-        if (i != active && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
-    if (pick < 0) pick = new_chunk(size > CHUNK_SIZE ? size : CHUNK_SIZE);
+    if (nchunks <= 64) {
+        uint64_t csizes[64], cseqs[64];
+        for (int i = 0; i < nchunks; i++) { csizes[i] = chunks[i].size; cseqs[i] = chunks[i].seq; }
+        pick = heap_ring_pick_chunk(nchunks, active, keep, size, csize, done, csizes, cseqs);
+    } else {
+        for (int i = 0; i < nchunks; i++)
+            if (i != active && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
+    }
+    if (pick < 0) pick = new_chunk(size > csize ? size : csize);
     active = pick;
     chunks[pick].used = size;
     chunks[pick].seq = pending;
@@ -6035,10 +6124,15 @@ static bool is_attachment_entry(const NvnTexEntry *e) {
 }
 
 static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
-    Snap *s = NULL;
-    for (int i = 0; i < nsnaps; i++) if (snaps[i].key == t) s = &snaps[i];
+    Snap *s = NULL, *free_s = NULL;
+    for (int i = 0; i < nsnaps; i++) {
+        if (snaps[i].key == t) { s = &snaps[i]; break; }
+        if (!snaps[i].key && !free_s) free_s = &snaps[i];
+    }
     if (!s) {
-        if (nsnaps == 16) { static int rr; s = &snaps[rr++ & 15]; } else s = &snaps[nsnaps++];
+        if (free_s) s = free_s;
+        else if (nsnaps == 16) { static int rr; s = &snaps[rr++ & 15]; }
+        else s = &snaps[nsnaps++];
         s->key = t;
     }
     TexBackend *d = &s->copy;
@@ -6060,7 +6154,11 @@ static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
                                 .extent = {src->width, src->height, 1}, .mipLevels = nm, .arrayLayers = nl,
                                 .samples = (VkSampleCountFlagBits)src->samples, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        uint64_t est = (uint64_t)src->width * src->height * 4ull * nl * (src->samples ? src->samples : 1u);
+        if (nm > 1) est += est / 3u;
+        bool ded = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est);
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                                      .flags = ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
         d->format = src->format; d->width = src->width; d->height = src->height; d->depth = 1; d->layers = nl; d->levels = nm;
         d->samples = src->samples; d->aspect = src->aspect; d->base_type = nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
@@ -6333,15 +6431,37 @@ static bool alias_make(NvnTexture *src, NvnTexture *dst, TexBackend *s, TexBacke
     return true;
 }
 
-// textures.c: t is being freed - an alias source hands its contents over first
+// textures.c: t is being freed - an alias source hands its contents over first, and any feedback snapshot for t is released
 void vk_alias_texture_destroyed(NvnTexture *t) {
+    for (int i = 0; i < nsnaps; i++) {
+        if (snaps[i].key != t) continue;
+        if (snaps[i].copy.image) {
+            vk_views_forget(&snaps[i].copy);
+            vk_defer_image(snaps[i].copy.image, snaps[i].copy.mem);
+            snaps[i].copy.image = VK_NULL_HANDLE;
+            snaps[i].copy.mem = VK_NULL_HANDLE;
+        }
+        snaps[i].key = NULL;
+    }
     for (int i = nstale - 1; i >= 0; i--) if (stale[i].dst == t) stale[i] = stale[--nstale];
     if (naliases) alias_before_write(t, 0, "freed");  // (before the rest: it may leave a new stale destination of t's)
     for (int i = nstale - 1; i >= 0; i--)  // a stale destination goes: nothing to do; its source goes: it catches up now
         if (stale[i].dst == t) stale[i] = stale[--nstale];
         else if (stale[i].src == t) { if (alias_valid(&stale[i])) { alias_copy(&stale[i], ((TexBackend *)stale[i].dst->backend)->aspect, "src freed"); stat_alias_late++; } stale[i] = stale[--nstale]; }
 }
-void vk_alias_reset(void) { naliases = nstale = nhist = 0; }  // (reboot: every texture goes)
+void vk_alias_reset(void) {
+    for (int i = 0; i < nsnaps; i++) {
+        if (snaps[i].copy.image) {
+            vk_views_forget(&snaps[i].copy);
+            vk_defer_image(snaps[i].copy.image, snaps[i].copy.mem);
+            snaps[i].copy.image = VK_NULL_HANDLE;
+            snaps[i].copy.mem = VK_NULL_HANDLE;
+        }
+        snaps[i].key = NULL;
+    }
+    nsnaps = 0;
+    naliases = nstale = nhist = 0;
+}  // (reboot: every texture goes)
 
 // (renderer_stats, once per stats interval) copies made aliases / renamed / partly or fully copied later
 void vk_alias_stats(void) {
@@ -8165,7 +8285,7 @@ bool vk_heap_place(uint64_t size) {
     // OS's write tracking - vk_exec_init turns it on only without placed memory at all, so a Turnip that has it but
     // isn't an Adreno 8xx (Automatic) had neither: every vertex and index buffer copied each frame, ~150 MB, 7-9 fps
     // on an Adreno 730 (issue #31). A page not tracked yet counts as written, so turning it on late is safe.
-#define NOT_PLACED() (gcopy_mode ? plat_write_tracking_enable(VC_TRACK_LO, HEAP_BASE + HEAP_MAX) : (void)0, false)
+#define NOT_PLACED() (atomic_store_explicit(&g_heap_place_done, true, memory_order_relaxed), gcopy_mode ? plat_write_tracking_enable(VC_TRACK_LO, HEAP_BASE + HEAP_MAX) : (void)0, false)
     // Without placed maps, the same through an exported file (VK_KHR_external_memory_fd, a dma-buf) mapped at the heap's
     // address by mmap (BOTWRecompAndroid ed53b68, after legendszaonandroid's VULKAN_BACKEND.md, MIT; memfd_probe.c tests
     // it): Mali and Xclipse have neither the placed map nor the import, and their CPU copies with write tracking upload
@@ -8187,6 +8307,7 @@ bool vk_heap_place(uint64_t size) {
             if (gmem_import(want)) {
                 if (!getenv("LARECOMP_HOST_IMPORT_NO_WT"))
                     plat_write_tracking_enable(VC_TRACK_LO, HEAP_BASE + HEAP_MAX);
+                atomic_store_explicit(&g_heap_place_done, true, memory_order_relaxed);
                 return true;
             }
             gcopy_mode = !getenv("LARECOMP_VK_NO_GCOPY");
@@ -8257,6 +8378,7 @@ bool vk_heap_place(uint64_t size) {
         gmem_mem = hch[0].mem;
         gmem_size = size;
         gmem_placed = true;
+        atomic_store_explicit(&g_heap_place_done, true, memory_order_relaxed);
         prog_keep_val = -1;
         gmem_file = true;
         gcopy_mode = false;
@@ -8397,6 +8519,7 @@ placed_ahb:  // (MEMFD_FAILED: the heap as an Android hardware buffer)
     gmem_size = size;
     gmem_coherent = type >= 0 && (mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     gmem_placed = true;
+    atomic_store_explicit(&g_heap_place_done, true, memory_order_relaxed);
     prog_keep_val = -1;  // re-evaluate prog_keep() with gmem_placed == true (1500 default)
     gmem_file = memfd;
     gcopy_mode = false;
@@ -9990,6 +10113,10 @@ static void vc_free_dead(bool all) {
     vc_ndead = k;
 }
 
+static void vc_collect_dead_if_any(void) {
+    if (vc_ndead) vc_free_dead(false);
+}
+
 static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it are done)
     if (vc_ndead == VC_DEAD) { vk_wait_seq(vk_pending_seq() - 1); vc_free_dead(false); }
     if (vc_ndead == VC_DEAD) return false;  // (all read by the pending submission: keep it)
@@ -10201,7 +10328,9 @@ static bool vcache_lookup_ex(uint64_t addr, uint64_t size, uint64_t probe_addr, 
         e = &vc_tab[free_slot];
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = hi - lo,
                                  .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        bool vc_ded = heap_vc_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), hi - lo);
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                                      .flags = vc_ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
         if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->buf, &e->mem, NULL) != VK_SUCCESS) { memset(e, 0, sizeof *e); prof_vc_why[5] += size; return false; }
         e->lo = lo; e->hi = hi;
 #ifdef __ANDROID__
@@ -10509,7 +10638,9 @@ void vk_exec_reset(void) {
     g_inplace_copy = -1;  // (the next boot reads the setting again: resolve_feedback)
 #ifdef __ANDROID__
     gmem_placed = gmem_file = false;
+    atomic_store_explicit(&g_heap_place_done, false, memory_order_relaxed);
     gmem_alias_vcache = false;
+    ring_retire_last_frame = 0;
     gmem_bda = 0;
     gwin_mode = false;  // (from BOTWRecomp 7845d58)
     gfast_win = (VkDescriptorBufferInfo){0};
@@ -10555,6 +10686,8 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
             if (!nomemo && memo[ms].tex == e->tex && memo[ms].vh == vh && memo[ms].frame == frame && memo[ms].gen == vk_view_gen &&
                 memo[ms].type == st_->type && memo[ms].has_view == e->has_view) {
                 view = memo[ms].view;
+                TexBackend *mb = e->tex->backend;
+                if (mb) { mb->last_frame = frame; mb->last_seq = vk_pending_seq(); }
             } else {
                 view = vk_view(naliases || nstale ? alias_read(e->tex) : e->tex, &e->view, e->has_view, false, st_->type);
                 memo[ms].tex = e->tex; memo[ms].vh = vh; memo[ms].frame = frame; memo[ms].gen = vk_view_gen;
@@ -13391,7 +13524,11 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
                                 .format = f, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        uint64_t est = (uint64_t)src->width * src->height * 4ull * nl * (src->samples ? src->samples : 1u);
+        if (nm > 1) est += est / 3u;
+        bool ded = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est);
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                                      .flags = ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
         d->format = f; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
         d->samples = 1; d->aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
@@ -13417,7 +13554,11 @@ static VkImageView smaa_lut(int i) {
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f,
                                 .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        uint64_t est = (uint64_t)src->width * src->height * 4ull * nl * (src->samples ? src->samples : 1u);
+        if (nm > 1) est += est / 3u;
+        bool ded = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est);
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                                      .flags = ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
         d->format = f; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
         d->samples = 1; d->aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
@@ -14278,6 +14419,25 @@ void backend_execute(uint64_t handle) {
     game_pending = false;
     if (prewarm_enabled()) prewarm_tick();
 #endif
+}
+
+// Returns true if t is currently bound as a render target or referenced by active pass/alias/feedback/band/writeback state.
+bool vk_tex_pinned(const NvnTexture *t) {
+    if (!t) return false;
+    if (t == st.rt.depth || t == keep_screen_rt || t == band_tex || t == scene_up.t || t == g_pass_t0) return true;
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++)
+        if (st.rt.color[i] == t) return true;
+    for (int i = 0; i < wb_npass; i++)
+        if (wb_pass[i] == t) return true;
+    for (int i = 0; i < naliases; i++)
+        if (aliases[i].src == t || aliases[i].dst == t) return true;
+    for (int i = 0; i < nstale; i++)
+        if (stale[i].src == t || stale[i].dst == t) return true;
+    for (int i = 0; i < nfeedback; i++)
+        if (feedback_tex[i] == t) return true;
+    for (int i = 0; i < 8; i++)
+        if (snap_ok[i] && snap_tex[i] == t) return true;
+    return false;
 }
 
 // What the Vulkan side holds, for the memory mappings log (platform/android.c): on a Mali the process's large mallocs

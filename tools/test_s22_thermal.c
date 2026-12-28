@@ -301,6 +301,203 @@ int main(void) {
     assert(heap_prog_keep_limit(1500, true, "0") == 0);
     assert(heap_prog_keep_limit(1500, true, "2000") == 2000);
 
+    // --- 4b. Placed-heap 8 GB transient ring & VMA block policy (Purah Pad map / inventory / pause menu spike fix) ---
+    assert(heap_placed_tight_ram(true, 7400ull << 20) == true);       // 8 GB phone with placed heap
+    assert(heap_placed_tight_ram(true, 11233ull << 20) == false);     // 12 GB phone with placed heap
+    assert(heap_placed_tight_ram(false, 7400ull << 20) == false);     // 8 GB phone without placed heap
+    assert(heap_placed_tight_ram(true, 0) == false);                  // unknown RAM
+
+    // Chunk size: 16 MB on low_ram or <10 GB placed-heap; 64 MB on 12 GB placed or 8 GB non-placed; env overrides & clamps.
+    assert(heap_ring_chunk_size_bytes(false, true, 0) == (16ull << 20));
+    assert(heap_ring_chunk_size_bytes(true, false, 0) == (16ull << 20));
+    assert(heap_ring_chunk_size_bytes(false, false, 0) == (64ull << 20));
+    assert(heap_ring_chunk_size_bytes(false, true, 32) == (32ull << 20));
+    assert(heap_ring_chunk_size_bytes(false, true, 1) == (4ull << 20));
+    assert(heap_ring_chunk_size_bytes(false, true, 512) == (256ull << 20));
+
+    // Kept chunks: 2 (32 MB steady state) on low_ram or <10 GB placed-heap vs 4 (256 MB) default; env overrides & clamps.
+    assert(heap_ring_keep_count(false, true, 0) == 2);
+    assert(heap_ring_keep_count(true, false, 0) == 2);
+    assert(heap_ring_keep_count(false, false, 0) == 4);
+    assert(heap_ring_keep_count(false, true, 3) == 3);
+    assert(heap_ring_keep_count(false, true, 99) == 16);
+
+    // Idle retirement frames: 150 (~5 s at 30 fps) on tight RAM vs 300 (~10 s) default; env overrides & clamps.
+    assert(heap_ring_idle_frames(false, true, 0) == 150);
+    assert(heap_ring_idle_frames(true, false, 0) == 150);
+    assert(heap_ring_idle_frames(false, false, 0) == 300);
+    assert(heap_ring_idle_frames(false, true, 10) == 30);
+    assert(heap_ring_idle_frames(false, true, 240) == 240);
+    assert(heap_ring_idle_frames(false, true, 99999) == 3600);
+
+    // Dedicated VMA allocations & 32 MB VMA block cap on low_ram or <10 GB placed-heap (vs 0 = 256 MB default).
+    assert(heap_ring_dedicated_alloc(false, true) == true);
+    assert(heap_ring_dedicated_alloc(true, false) == true);
+    assert(heap_ring_dedicated_alloc(false, false) == false);
+    assert(heap_vma_block_size_bytes(false, true, 0) == (32ull << 20));
+    assert(heap_vma_block_size_bytes(true, false, 0) == (32ull << 20));
+    assert(heap_vma_block_size_bytes(false, false, 0) == 0);
+    assert(heap_vma_block_size_bytes(false, true, 64) == (64ull << 20));
+    assert(heap_vma_block_size_bytes(false, true, 2) == (8ull << 20));
+    assert(heap_vma_block_size_bytes(false, true, 1024) == (256ull << 20));
+
+    // Retirement predicate: active / in-flight never retired; >keep or oversized retired once idle; reboot wrap safe.
+    const uint64_t MB = 1ull << 20;
+    assert(heap_ring_should_retire_chunk(4, 2, 16 * MB, 16 * MB, true, 10, 20, 100, 300, 150) == false);   // active
+    assert(heap_ring_should_retire_chunk(4, 2, 16 * MB, 16 * MB, false, 25, 20, 100, 300, 150) == false);  // in-flight
+    assert(heap_ring_should_retire_chunk(4, 2, 16 * MB, 16 * MB, false, 10, 20, 100, 249, 150) == false);  // idle < 150
+    assert(heap_ring_should_retire_chunk(4, 2, 16 * MB, 16 * MB, false, 10, 20, 100, 250, 150) == true);   // >keep & idle
+    assert(heap_ring_should_retire_chunk(2, 2, 16 * MB, 16 * MB, false, 10, 20, 100, 500, 150) == false);  // <=keep & normal
+    assert(heap_ring_should_retire_chunk(2, 2, 48 * MB, 16 * MB, false, 10, 20, 100, 250, 150) == true);   // oversized & idle
+    assert(heap_ring_should_retire_chunk(3, 2, 16 * MB, 16 * MB, false, 10, 20, 500, 10, 150) == true);    // reboot reset
+
+    // Chunk picking: prefers normal chunk over oversized chunk; spawns normal chunk when <=keep so oversized retires.
+    {
+        uint64_t sz2[2] = {16 * MB, 48 * MB};
+        uint64_t sq2[2] = {10, 9};
+        // Only oversized chunk 1 is free and nchunks (2) <= keep (2) -> return -1 to allocate a normal 16 MB chunk.
+        assert(heap_ring_pick_chunk(2, 0, 2, 4096, 16 * MB, 10, sz2, sq2) == -1);
+        // Oversized request (32 MB) still reuses oversized chunk 1.
+        assert(heap_ring_pick_chunk(2, 0, 2, 32 * MB, 16 * MB, 10, sz2, sq2) == 1);
+
+        uint64_t sz3[3] = {16 * MB, 48 * MB, 16 * MB};
+        uint64_t sq3[3] = {12, 9, 10};
+        // Normal chunk 2 is free -> prefers normal chunk 2 over oversized chunk 1 (leaving chunk 1 to age out).
+        assert(heap_ring_pick_chunk(3, 0, 2, 4096, 16 * MB, 11, sz3, sq3) == 2);
+        // If normal chunk 2 is still in-flight (seq 12 > done 11) and nchunks (3) > keep (2), reuse chunk 1 temporarily.
+        sq3[2] = 12;
+        assert(heap_ring_pick_chunk(3, 0, 2, 4096, 16 * MB, 11, sz3, sq3) == 1);
+    }
+
+    // End-to-end simulation of a Purah Pad map / inventory / pause menu burst on 8 GB placed heap:
+    // 5 chunks active during burst (4 x 16 MB + 1 x 32 MB oversized = 96 MB peak, vs 256+ MB legacy),
+    // retiring cleanly back to 2 x 16 MB = 32 MB (0 permanent retention) after closing the menu.
+    {
+        uint64_t csize = heap_ring_chunk_size_bytes(false, true, 0);
+        int keep = heap_ring_keep_count(false, true, 0);
+        uint64_t idle = heap_ring_idle_frames(false, true, 0);
+        assert(csize == 16 * MB && keep == 2 && idle == 150);
+        struct { uint64_t size, seq, frame; } sim[8] = {
+            {16 * MB, 100, 1000}, {32 * MB, 101, 1001}, {16 * MB, 102, 1002},
+            {16 * MB, 103, 1003}, {16 * MB, 104, 1004},
+        };
+        int n = 5, act = 0;
+        // 150 frames later (menu closed, GPU caught up to seq 104): chunks 2,3,4 (>keep) and chunk 1 (oversized) retire,
+        // leaving 2 normal chunks once a second 16 MB chunk is used (or 1 active + 1 kept = 32 MB max).
+        uint64_t now = 1200, done = 104;
+        for (int i = n - 1; i >= 0; i--) {
+            if (!heap_ring_should_retire_chunk(n, keep, sim[i].size, csize, i == act, sim[i].seq, done, sim[i].frame, now, idle))
+                continue;
+            sim[i] = sim[--n];
+            if (act == n) act = i;
+        }
+        // Only active chunk 0 (16 MB) remains because chunks 2..4 were >keep and chunk 1 was oversized (32 MB > 16 MB).
+        assert(n == 1 && sim[0].size == 16 * MB);
+    }
+
+    // --- 4c. Placed-heap 8 GB texture/RT residency budget, dedicated slabs, and safe LRU eviction ---
+    // Budget: default 288 MB on <10 GB placed-heap; 0 (disabled) on 12 GB+ or non-placed; LARECOMP_TEX_BUDGET_MB overrides.
+    assert(heap_tex_budget_bytes(true, NULL) == (288ull << 20));
+    assert(heap_tex_budget_bytes(true, "") == (288ull << 20));
+    assert(heap_tex_budget_bytes(false, NULL) == 0);
+    assert(heap_tex_budget_bytes(true, "0") == 0);
+    assert(heap_tex_budget_bytes(true, "-1") == 0);
+    assert(heap_tex_budget_bytes(true, "32") == (64ull << 20));      // clamped >= 64 MB
+    assert(heap_tex_budget_bytes(false, "320") == (320ull << 20));   // explicit opt-in on any device
+    assert(heap_tex_budget_bytes(true, "9999") == (2048ull << 20));  // clamped <= 2048 MB
+
+    // Eviction idle window (LARECOMP_TEX_EVICT_IDLE_FRAMES): default 150 frames (~5 s), clamped 30..3600.
+    assert(heap_tex_evict_idle_frames(NULL) == 150);
+    assert(heap_tex_evict_idle_frames("") == 150);
+    assert(heap_tex_evict_idle_frames("10") == 30);
+    assert(heap_tex_evict_idle_frames("180") == 180);
+    assert(heap_tex_evict_idle_frames("9999") == 3600);
+
+    // Dedicated VMA slabs for >= 1 MB textures/RTs and >= 2 MB vcache buffers on low-RAM or <10 GB placed-heap.
+    assert(heap_tex_dedicated_alloc(false, true, 1 * MB) == true);
+    assert(heap_tex_dedicated_alloc(false, true, 512 * 1024) == false);
+    assert(heap_tex_dedicated_alloc(true, false, 4 * MB) == true);
+    assert(heap_tex_dedicated_alloc(false, false, 8 * MB) == false);
+    assert(heap_vc_dedicated_alloc(false, true, 2 * MB) == true);
+    assert(heap_vc_dedicated_alloc(false, true, 1 * MB) == false);
+    assert(heap_vc_dedicated_alloc(false, false, 16 * MB) == false);
+
+    // Safe LRU eviction eligibility (heap_tex_evict_eligible):
+    {
+        // 1. Sampled Purah Pad map tile (4 MB, CPU-uploaded, idle 150 frames, GPU done) -> ELIGIBLE.
+        HeapTexEvictInfo map_tile = {
+            .alloc_bytes = 4 * MB, .last_seq = 50, .last_frame = 100,
+            .width = 2048, .height = 2048, .levels = 11, .layers = 1, .target = 1, .rs_group = 0,
+            .has_image = true, .gpu_owned = false, .uploaded = true, .discarded = false,
+            .has_guest_addr = true, .is_depth = false, .presented = false, .pinned = false, .has_pending_cpu = false,
+        };
+        assert(heap_tex_evict_eligible(&map_tile, 50, 250, 150) == true);
+        // Still in-flight (last_seq 51 > done 50) -> BLOCKED.
+        map_tile.last_seq = 51;
+        assert(heap_tex_evict_eligible(&map_tile, 50, 250, 150) == false);
+        map_tile.last_seq = 50;
+        // Too recent (idle 149 < 150) -> BLOCKED.
+        assert(heap_tex_evict_eligible(&map_tile, 50, 249, 150) == false);
+        // Guest bytes discarded (MADV_DONTNEED) -> BLOCKED (cannot safely re-upload).
+        map_tile.discarded = true;
+        assert(heap_tex_evict_eligible(&map_tile, 50, 250, 150) == false);
+        map_tile.discarded = false;
+        // Pinned or pending CPU update -> BLOCKED.
+        map_tile.pinned = true;
+        assert(heap_tex_evict_eligible(&map_tile, 50, 250, 150) == false);
+        map_tile.pinned = false;
+        map_tile.has_pending_cpu = true;
+        assert(heap_tex_evict_eligible(&map_tile, 50, 250, 150) == false);
+        map_tile.has_pending_cpu = false;
+
+        // 2. Stale pause-menu / map 16:9 scaled render target (1280x720 RS_SCENE, 8 MB, idle 150 frames) -> ELIGIBLE.
+        HeapTexEvictInfo menu_rt = {
+            .alloc_bytes = 8 * MB, .last_seq = 40, .last_frame = 100,
+            .width = 1280, .height = 720, .levels = 1, .layers = 1, .target = 1, .rs_group = 1,
+            .has_image = true, .gpu_owned = true, .uploaded = false, .discarded = false,
+            .has_guest_addr = true, .is_depth = false, .presented = false, .pinned = false, .has_pending_cpu = false,
+        };
+        assert(heap_tex_evict_eligible(&menu_rt, 50, 250, 150) == true);
+        // Currently bound/pinned RT -> BLOCKED.
+        menu_rt.pinned = true;
+        assert(heap_tex_evict_eligible(&menu_rt, 50, 250, 150) == false);
+        menu_rt.pinned = false;
+        // Presented swapchain target -> BLOCKED.
+        menu_rt.presented = true;
+        assert(heap_tex_evict_eligible(&menu_rt, 50, 250, 150) == false);
+        menu_rt.presented = false;
+
+        // 3. Stale large depth target (1600x900 D32S8, RS_NONE, idle 150 frames) -> ELIGIBLE.
+        HeapTexEvictInfo depth_rt = menu_rt;
+        depth_rt.rs_group = 0; depth_rt.is_depth = true; depth_rt.width = 1600; depth_rt.height = 900;
+        assert(heap_tex_evict_eligible(&depth_rt, 50, 250, 150) == true);
+
+        // 4. Fused weapon / shield offscreen 3D icon (256x256 or 512x512, gpu_owned, RS_NONE) -> STRICTLY PROTECTED!
+        HeapTexEvictInfo fused_icon = {
+            .alloc_bytes = 1 * MB, .last_seq = 10, .last_frame = 50,
+            .width = 256, .height = 256, .levels = 1, .layers = 1, .target = 1, .rs_group = 0,
+            .has_image = true, .gpu_owned = true, .uploaded = false, .discarded = false,
+            .has_guest_addr = true, .is_depth = false, .presented = false, .pinned = false, .has_pending_cpu = false,
+        };
+        assert(heap_tex_evict_eligible(&fused_icon, 100, 5000, 150) == false);
+        fused_icon.width = 512; fused_icon.height = 512;
+        assert(heap_tex_evict_eligible(&fused_icon, 100, 5000, 150) == false);
+        // Even a small 512x512 depth buffer (e.g. icon/shadow depth) is protected by <= 512 check.
+        fused_icon.is_depth = true;
+        assert(heap_tex_evict_eligible(&fused_icon, 100, 5000, 150) == false);
+
+        // 5. Persistent terrain height array (1024x1024x8, layers=8) & mipmapped / 3D / cubemap targets -> STRICTLY PROTECTED!
+        HeapTexEvictInfo terrain_arr = menu_rt;
+        terrain_arr.layers = 8;
+        assert(heap_tex_evict_eligible(&terrain_arr, 100, 5000, 150) == false);
+        HeapTexEvictInfo mip_rt = menu_rt;
+        mip_rt.levels = 5;
+        assert(heap_tex_evict_eligible(&mip_rt, 100, 5000, 150) == false);
+        HeapTexEvictInfo lut3d = menu_rt;
+        lut3d.target = 2;
+        assert(heap_tex_evict_eligible(&lut3d, 100, 5000, 150) == false);
+    }
+
     // --- 5. snap_large.h (LARECOMP_INPLACE_HOLD hysteresis) ---
     assert(snap_large_hold_parse(NULL) == 30);
     assert(snap_large_hold_parse("") == 30);

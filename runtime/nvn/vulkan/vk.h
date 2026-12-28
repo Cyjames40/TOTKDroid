@@ -170,6 +170,9 @@ typedef struct TexBackend {
     uint32_t cw_lv, cw_l0, cw_l1, cw_x0, cw_y0, cw_x1, cw_y1;
     uint16_t view_slots[4];  // the view_tab slots this texture's views went into (textures.c views_forget)
     uint8_t view_count;      // 0..4 of them; 5: more than that - views_forget scans the table
+    uint64_t alloc_bytes;    // VMA allocation size in bytes (0 when evicted; read atomically by vk_texture_bytes)
+    uint64_t last_frame;     // last presented frame this texture was bound/sampled/rendered (textures.c LRU eviction)
+    uint64_t last_seq;       // last pending submission sequence that referenced this texture (fence-safe eviction)
 } TexBackend;
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)
@@ -203,6 +206,9 @@ void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags as
 void vk_defer_image(VkImage img, VmaAllocation mem);
 void vk_defer_view(VkImageView v);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
+void vk_textures_evict(void);         // proactive LRU eviction of idle textures/menu RTs above budget (<10 GB placed heap)
+bool vk_placed_tight_ram(void);       // true on <10 GB RAM with GPU-placed guest heap (exec.c)
+bool vk_tex_pinned(const NvnTexture *t);  // true if t is bound/aliased/feedback/writeback-active in exec.c
 uint64_t vk_frame_counter(void);
 
 // ---- shaders / pipelines (shaders.c)

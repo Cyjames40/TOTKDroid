@@ -24,6 +24,7 @@
 #include "replay.h"
 #include "timing_trace.h"
 #include "device_compat.h"
+#include "heap_vb_policy.h"
 #include "../output_scale.h"
 #include "../renderer.h"
 
@@ -1080,10 +1081,25 @@ static void create_device(void) {
     ai.vulkanApiVersion = g_vk.api;
     VmaVulkanFunctions vf = {.vkGetInstanceProcAddr = vkGetInstanceProcAddr, .vkGetDeviceProcAddr = vkGetDeviceProcAddr};
     ai.pVulkanFunctions = &vf;  // (VMA_DYNAMIC_VULKAN_FUNCTIONS: from the driver volk loaded)
-    {   // Low RAM (exec.c vk_low_ram): 32 MB blocks, not VMA's 256 MB - a block taken whole for a few textures (the GPU
-        // memory went from 96 to 480 MB at once on a 4 GB tablet's title screen)
-        extern bool vk_low_ram(void);
-        if (vk_low_ram()) ai.preferredLargeHeapBlockSize = 32ull << 20;
+    {   // Low RAM (exec.c vk_low_ram) or < 10 GB RAM with GPU-placed guest heap (~2.1 GB pinned up front):
+        // 32 MB VMA blocks instead of VMA's 256 MB default so temporary Purah Pad map, inventory, and pause menu
+        // textures/buffers cannot grab and permanently pin a 256 MB VMA block.
+        extern bool vk_low_ram(void), vk_low_ram_auto(long *total_mb), vk_heap_file_asked(void);
+        bool vk_turnip_path_on(int setting);
+        long total_mb = 0;
+        vk_low_ram_auto(&total_mb);
+        bool ram_ok = !total_mb || total_mb >= 7 * 1024 || getenv("LARECOMP_HEAP_ANY_RAM") != NULL;
+        bool heap_will_place = ram_ok &&
+                               ((g_vk.map_placed && !getenv("LARECOMP_VK_NO_PLACED") && vk_turnip_path_on(g_settings.gpu_heap)) ||
+                                (vk_heap_file_asked() && g_settings.gpu_heap != 0));
+        bool placed_tight = heap_placed_tight_ram(heap_will_place, total_mb > 0 ? ((uint64_t)total_mb << 20) : 0ull);
+        const char *blk_env = getenv("LARECOMP_VMA_BLOCK_MB");
+        uint64_t blk = heap_vma_block_size_bytes(vk_low_ram(), placed_tight, blk_env ? atol(blk_env) : 0L);
+        if (blk) {
+            ai.preferredLargeHeapBlockSize = blk;
+            LOG("[vk] VMA large heap block size: %llu MB (%s)\n", (unsigned long long)(blk >> 20),
+                blk_env && *blk_env ? "LARECOMP_VMA_BLOCK_MB" : vk_low_ram() ? "low RAM" : "placed heap < 10 GB RAM");
+        }
     }
 #endif
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));

@@ -20,6 +20,7 @@
 #endif
 
 #include "vk.h"
+#include "heap_vb_policy.h"
 #include "../astc.h"
 #include "../tex_hash.h"
 #include "../renderer.h"
@@ -638,6 +639,10 @@ typedef struct { VkImage img; VmaAllocation mem; VkImageView view; uint64_t seq;
 static Dead *dead;
 static int ndead, cap_dead;
 static void views_forget(TexBackend *b);
+static void views_forget_at(TexBackend *b, uint64_t seq);
+static uint64_t g_tex_live_bytes;
+static int g_tex_resident;
+static uint64_t g_tex_evict_last_frame;
 #ifdef __ANDROID__
 // (the render thread (vulkan/async.c) collects and defers too, the game thread meanwhile: the list grew under a
 // collection - a crash in free() after a level change)
@@ -730,6 +735,52 @@ static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t r
         samples == 1 && levels >= 2 && t->layout.levels >= 2 && tw >= 128 && th >= 128)
         return 1;
     return 0;
+}
+
+static uint64_t tex_est_image_bytes(const NvnTexture *t, uint32_t tw, uint32_t th, uint32_t depth,
+                                    uint32_t layers, uint32_t levels, uint32_t samples, VkFormat vf) {
+    uint64_t base = 0;
+    if (vf >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && vf <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK) {
+        base = (uint64_t)((tw + 3u) / 4u) * ((th + 3u) / 4u) * 8ull;
+    } else if ((vf >= VK_FORMAT_BC2_UNORM_BLOCK && vf <= VK_FORMAT_BC3_SRGB_BLOCK) ||
+               (vf >= VK_FORMAT_BC5_UNORM_BLOCK && vf <= VK_FORMAT_BC7_SRGB_BLOCK)) {
+        base = (uint64_t)((tw + 3u) / 4u) * ((th + 3u) / 4u) * 16ull;
+    } else if (vf == VK_FORMAT_BC4_UNORM_BLOCK || vf == VK_FORMAT_BC4_SNORM_BLOCK ||
+               vf == VK_FORMAT_EAC_R11_UNORM_BLOCK || vf == VK_FORMAT_EAC_R11_SNORM_BLOCK) {
+        base = (uint64_t)((tw + 3u) / 4u) * ((th + 3u) / 4u) * 8ull;
+    } else if (vf == VK_FORMAT_EAC_R11G11_UNORM_BLOCK || vf == VK_FORMAT_EAC_R11G11_SNORM_BLOCK) {
+        base = (uint64_t)((tw + 3u) / 4u) * ((th + 3u) / 4u) * 16ull;
+    } else if (vf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && vf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) {
+        uint32_t bw = t->layout.fmt && t->layout.fmt->bw > 1 ? t->layout.fmt->bw : 4u;
+        uint32_t bh = t->layout.fmt && t->layout.fmt->bh > 1 ? t->layout.fmt->bh : 4u;
+        base = (uint64_t)((tw + bw - 1u) / bw) * ((th + bh - 1u) / bh) * 16ull;
+    } else {
+        uint64_t bpp = 4ull;
+        switch (vf) {
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8_SRGB: case VK_FORMAT_S8_UINT:
+            bpp = 1ull; break;
+        case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8_SRGB: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
+            bpp = 2ull; break;
+        case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            bpp = 8ull; break;
+        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+            bpp = 16ull; break;
+        default:
+            bpp = 4ull; break;
+        }
+        base = (uint64_t)tw * th * bpp;
+    }
+    uint64_t total = base * (depth ? depth : 1u) * (layers ? layers : 1u) * (samples ? samples : 1u);
+    if (levels > 1) total += total / 3u;
+    if (!total && t->layout.fmt) total = tegra_total_size(&t->layout);
+    return total;
 }
 
 static void create_image(NvnTexture *t, TexBackend *b) {
@@ -862,8 +913,13 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         b->fmt_twin = fl_fmts[1];
     }
 #endif
-    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    VkResult r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL);
+    extern bool vk_low_ram(void);
+    uint64_t est_bytes = tex_est_image_bytes(t, tw, th, depth, layers, levels, samples, vf);
+    bool dedicated = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est_bytes);
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                                  .flags = dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
+    VmaAllocationInfo alloc_info = {0};
+    VkResult r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &alloc_info);
     if (r != VK_SUCCESS) {
         LOG("[vk] image creation failed (%d): nvn fmt %#x %ux%ux%u target %u\n", r, t->format, t->width, t->height, t->depth, t->target);
         ci.format = vf = VK_FORMAT_R8G8B8A8_UNORM;
@@ -874,9 +930,16 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         ci.pNext = NULL;
         b->fmt_listed = false;
 #endif
-        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL));
+        est_bytes = tex_est_image_bytes(t, tw, th, depth, layers, levels, samples, vf);
+        ai.flags = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est_bytes) ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
+        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &alloc_info));
         depthfmt = false;
     }
+    __atomic_store_n(&b->alloc_bytes, alloc_info.size, __ATOMIC_RELAXED);
+    g_tex_live_bytes += alloc_info.size;
+    __atomic_add_fetch(&g_tex_resident, 1, __ATOMIC_RELAXED);
+    b->last_frame = vk_frame_counter();
+    b->last_seq = vk_pending_seq();
     b->format = vf;
     if (t->format == 0x32) {  // LARECOMP_LOG_D16=1: the D16 targets as made - which became float, at what scale
         static int nlog, on = -1;
@@ -927,14 +990,15 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         tt_note_alloc(b->mem, t->format, vk_format(t->format), b->format, tt_kind_of(b), tegra_total_size(&t->layout));
 }
 
-static void defer(Dead d) {
+static void defer_at(Dead d, uint64_t seq) {
     if (d.mem && texture_trace_on()) tt_note_gone(d.mem, false);
-    d.seq = vk_pending_seq();
+    d.seq = seq;
     DEAD_LOCK();
     if (ndead == cap_dead) { cap_dead = cap_dead ? cap_dead * 2 : 256; dead = realloc(dead, cap_dead * sizeof *dead); }
     dead[ndead++] = d;
     DEAD_UNLOCK();
 }
+static void defer(Dead d) { defer_at(d, vk_pending_seq()); }
 
 void vk_defer_image(VkImage img, VmaAllocation mem) { defer((Dead){.img = img, .mem = mem}); }
 void vk_defer_view(VkImageView v) { defer((Dead){.view = v}); }
@@ -983,7 +1047,12 @@ static void destroy_image(TexBackend *b) {
     bc_shadow_destroy(b);
 #endif
     views_forget(b);
-    if (b->image || b->mem) defer((Dead){.img = b->image, .mem = b->mem});  // (never the same allocation twice)
+    if (b->image || b->mem) {
+        uint64_t ab = __atomic_exchange_n(&b->alloc_bytes, 0, __ATOMIC_RELAXED);
+        g_tex_live_bytes = g_tex_live_bytes >= ab ? g_tex_live_bytes - ab : 0;
+        if (b->image) __atomic_sub_fetch(&g_tex_resident, 1, __ATOMIC_RELAXED);
+        defer((Dead){.img = b->image, .mem = b->mem});  // (never the same allocation twice)
+    }
     b->image = VK_NULL_HANDLE;
     b->mem = VK_NULL_HANDLE;
 }
@@ -1218,6 +1287,11 @@ static bool tex_cache_put(const NvnTexture *t, TexBackend *b) {
     tex_cache_lru_push_front(idx);
     __atomic_add_fetch(&tex_cache_bytes, alloc_bytes, __ATOMIC_RELAXED);
     tex_cache_count++;
+    {
+        uint64_t ab = __atomic_exchange_n(&b->alloc_bytes, 0, __ATOMIC_RELAXED);
+        g_tex_live_bytes = g_tex_live_bytes >= ab ? g_tex_live_bytes - ab : 0;
+        if (b->image) __atomic_sub_fetch(&g_tex_resident, 1, __ATOMIC_RELAXED);
+    }
     b->image = VK_NULL_HANDLE;
     b->mem = VK_NULL_HANDLE;
     return true;
@@ -1248,6 +1322,11 @@ static TexBackend *tex_cache_take(const TexCacheKey *key, int tp, uint64_t frame
     b->sx = 1.0f; b->sy = 1.0f; b->rs_group = RS_NONE; b->uploaded = true;
     b->data_hash = ent.key.data_hash; b->sample_hash = ent.key.sample_hash;
     b->tp = tp; b->checked_frame = frame; b->full_frame = frame;
+    __atomic_store_n(&b->alloc_bytes, ent.alloc_bytes, __ATOMIC_RELAXED);
+    g_tex_live_bytes += ent.alloc_bytes;
+    __atomic_add_fetch(&g_tex_resident, 1, __ATOMIC_RELAXED);
+    b->last_frame = frame;
+    b->last_seq = vk_pending_seq();
     return b;
 }
 
@@ -1260,12 +1339,13 @@ static void tex_cache_clear(void) {
 uint64_t vk_texture_bytes(uint64_t *targets) {
     uint64_t all = __atomic_load_n(&tex_cache_bytes, __ATOMIC_RELAXED), rt = 0;
     for (int i = 0; i < g_nlive; i++) {
-        TexBackend *b = g_live[i] ? g_live[i]->backend : NULL;
-        if (!b || !b->mem) continue;
-        VmaAllocationInfo info;
-        vmaGetAllocationInfo(g_vk.vma, b->mem, &info);
-        all += info.size;
-        if (vk_texture_scale_group(g_live[i]) != RS_NONE || renderer_format_is_depth(g_live[i]->format)) rt += info.size;
+        NvnTexture *t = g_live[i];
+        TexBackend *b = t ? t->backend : NULL;
+        if (!b) continue;
+        uint64_t sz = __atomic_load_n(&b->alloc_bytes, __ATOMIC_RELAXED);
+        if (!sz) continue;
+        all += sz;
+        if (b->rs_group != RS_NONE || renderer_format_is_depth(t->format)) rt += sz;
     }
     if (targets) *targets = rt;
     return all;
@@ -1310,7 +1390,7 @@ int vk_texture_count(void) {
                 i, (unsigned long long)t->addr, t->width, t->height, t->depth, t->format, t->target, t->flags, t->refs, t->finalized, t->label);
         }
     }
-    return g_nlive;
+    return __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED);
 }
 // (diagnosis, exec.c vk_dump_watch_frame) the live texture over guest address addr with the most levels x layers
 NvnTexture *vk_texture_at(uint64_t addr) {
@@ -1339,7 +1419,11 @@ static void live_remove(TexBackend *b) {
 static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) {
-        if (rs_stale(b)) {  // output resolution changed: reallocate
+        if (!b->image) {  // previously evicted by GPU texture budget: recreate on demand
+            vk_collect_dead();
+            b->rs_group = tex_scale_group(t);
+            create_image(t, b);
+        } else if (rs_stale(b)) {  // output resolution changed: reallocate
             destroy_image(b);
             create_image(t, b);
         }
@@ -1356,6 +1440,110 @@ static TexBackend *tex_backend(NvnTexture *t) {
 
 static void texture_snapshot_forget(TexBackend *b);
 static void tex_check_forget(TexBackend *b);
+
+typedef struct { int idx; uint64_t last_frame, alloc_bytes; } TexEvictCand;
+static int tex_evict_cmp(const void *a, const void *b) {
+    const TexEvictCand *x = (const TexEvictCand *)a, *y = (const TexEvictCand *)b;
+    if (x->last_frame != y->last_frame) return x->last_frame < y->last_frame ? -1 : 1;
+    if (x->alloc_bytes != y->alloc_bytes) return x->alloc_bytes > y->alloc_bytes ? -1 : 1;
+    return 0;
+}
+
+// Proactive LRU eviction of idle sampled textures and stale menu/pause render targets above budget
+// (default 288 MB on < 10 GB RAM with GPU-placed guest heap; LARECOMP_TEX_BUDGET_MB overrides, 0 = off).
+// Runs on the render thread after submissions when no pass is open.
+void vk_textures_evict(void) {
+    static const char *bud_env, *idle_env;
+    static bool env_read;
+    if (!env_read) {
+        bud_env = getenv("LARECOMP_TEX_BUDGET_MB");
+        idle_env = getenv("LARECOMP_TEX_EVICT_IDLE_FRAMES");
+        env_read = true;
+    }
+    uint64_t budget = heap_tex_budget_bytes(vk_placed_tight_ram(), bud_env);
+    if (!budget || g_tex_live_bytes <= budget || g_nlive <= 0) return;
+    uint64_t now = vk_frame_counter();
+    if (now >= g_tex_evict_last_frame && now - g_tex_evict_last_frame < 30) return;
+    g_tex_evict_last_frame = now;
+
+    uint64_t done = vk_completed_seq();
+    uint64_t idle = heap_tex_evict_idle_frames(idle_env);
+    TexEvictCand *cands = malloc((size_t)g_nlive * sizeof *cands);
+    if (!cands) return;
+    int nc = 0;
+    for (int i = 0; i < g_nlive; i++) {
+        NvnTexture *t = g_live[i];
+        TexBackend *b = t ? t->backend : NULL;
+        if (!b || !b->image) continue;
+        bool pending_cpu = b->pending_rgba != NULL || b->cw != 0;
+#ifdef __ANDROID__
+        if (b->bc_shadow) pending_cpu = true;
+#endif
+        HeapTexEvictInfo info = {
+            .alloc_bytes = __atomic_load_n(&b->alloc_bytes, __ATOMIC_RELAXED),
+            .last_seq = b->last_seq,
+            .last_frame = b->last_frame,
+            .width = t->width,
+            .height = t->height,
+            .levels = t->levels ? t->levels : 1u,
+            .layers = t->layout.layers ? t->layout.layers : 1u,
+            .target = t->target,
+            .rs_group = b->rs_group,
+            .has_image = b->image != VK_NULL_HANDLE,
+            .gpu_owned = b->gpu_owned,
+            .uploaded = b->uploaded,
+            .discarded = b->discarded,
+            .has_guest_addr = t->addr != 0,
+            .is_depth = renderer_format_is_depth(t->format),
+            .presented = b->presented,
+            .pinned = vk_tex_pinned(t),
+            .has_pending_cpu = pending_cpu,
+        };
+        if (!heap_tex_evict_eligible(&info, done, now, idle)) continue;
+        cands[nc++] = (TexEvictCand){i, b->last_frame, info.alloc_bytes};
+    }
+    if (!nc) { free(cands); return; }
+    qsort(cands, (size_t)nc, sizeof *cands, tex_evict_cmp);
+
+    int evicted = 0, evicted_rt = 0;
+    uint64_t freed_bytes = 0;
+    for (int k = 0; k < nc && g_tex_live_bytes > budget && evicted < 512; k++) {
+        NvnTexture *t = g_live[cands[k].idx];
+        TexBackend *b = t ? t->backend : NULL;
+        if (!b || !b->image) continue;
+        uint64_t seq = b->last_seq;  // guaranteed <= done by heap_tex_evict_eligible
+        if (b->gpu_owned) evicted_rt++;
+        tex_check_forget(b);
+        texture_snapshot_forget(b);
+        views_forget_at(b, seq);  // deferred views queued before image so vk_collect_dead destroys views first
+        uint64_t ab = __atomic_exchange_n(&b->alloc_bytes, 0, __ATOMIC_RELAXED);
+        g_tex_live_bytes = g_tex_live_bytes >= ab ? g_tex_live_bytes - ab : 0;
+        __atomic_sub_fetch(&g_tex_resident, 1, __ATOMIC_RELAXED);
+        defer_at((Dead){.img = b->image, .mem = b->mem}, seq);
+        b->image = VK_NULL_HANDLE;
+        b->mem = VK_NULL_HANDLE;
+        b->uploaded = false;
+        b->gpu_owned = false;
+        b->dynamic = false;
+        b->data_hash = 0;
+        b->sample_hash = 0;
+        b->same_run = 0;
+        b->rt_frame = 0;
+        b->rt_oneoff = false;
+        freed_bytes += ab;
+        evicted++;
+    }
+    free(cands);
+    if (evicted) {
+        vk_collect_dead();  // destroys views then images/VMA allocations immediately since seq <= done
+        static int nlog;
+        if (nlog++ < 24 || !(nlog % 10))
+            LOG("[vk] texture budget eviction: evicted %d (%llu MB, %d stale RTs), live %llu MB / %llu MB budget (%d resident)\n",
+                evicted, (unsigned long long)(freed_bytes >> 20), evicted_rt,
+                (unsigned long long)(g_tex_live_bytes >> 20), (unsigned long long)(budget >> 20),
+                __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED));
+    }
+}
 
 void backend_texture_destroyed(NvnTexture *t) {
     TexBackend *b = t->backend;
@@ -1384,6 +1572,9 @@ void vk_textures_reset(void) {
     while (g_nlive > 0) backend_texture_destroyed(g_live[g_nlive - 1]);
     tex_cache_clear();
     g_in_textures_reset = false;
+    g_tex_live_bytes = 0;
+    __atomic_store_n(&g_tex_resident, 0, __ATOMIC_RELAXED);
+    g_tex_evict_last_frame = 0;
     vk_collect_dead();
     LOG("[vk] reboot: %d textures released\n", n);
 }
@@ -2396,10 +2587,17 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
             prof_up_ns += d, prof_up_cum += d;
         }
     }
+    b->last_frame = vk_frame_counter();
+    b->last_seq = vk_pending_seq();
     return b;
 }
 
-void renderer_mark_gpu_owned(NvnTexture *t) { tex_backend(t)->gpu_owned = true; }
+void renderer_mark_gpu_owned(NvnTexture *t) {
+    TexBackend *b = tex_backend(t);
+    b->gpu_owned = true;
+    b->last_frame = vk_frame_counter();
+    b->last_seq = vk_pending_seq();
+}
 bool renderer_is_gpu_owned(NvnTexture *t) { return t && t->backend && ((TexBackend *)t->backend)->gpu_owned; }
 
 // ReadTexels of a texture the GPU drew in (from totk-android's read_texels, MIT; the code is ours): its contents live in
@@ -2543,24 +2741,25 @@ uint32_t vk_view_gen;  // bumped whenever a cached view may be destroyed (exec.c
 // every texture destroyed or re-uploaded. A remembered slot may have been taken by another texture's view since (an
 // eviction): the owner check skips it, and an eviction never touches the evicted entry's texture (it may be gone). Past
 // 4 views, or with LARECOMP_VIEWS_CHECK=1 (which also scans after, and logs any view left over), the whole table.
-static void views_forget(TexBackend *b) {
+static void views_forget_at(TexBackend *b, uint64_t seq) {
     static int check = -1;
     if (check < 0) check = getenv("LARECOMP_VIEWS_CHECK") && atoi(getenv("LARECOMP_VIEWS_CHECK"));
     vk_view_gen++;
     if (b->view_count <= 4) {
         for (int i = 0; i < b->view_count; i++) {
             ViewEnt *e = &view_tab[b->view_slots[i]];
-            if (e->b == b) { defer((Dead){.view = e->view}); e->b = NULL; e->view = VK_NULL_HANDLE; }
+            if (e->b == b) { defer_at((Dead){.view = e->view}, seq); e->b = NULL; e->view = VK_NULL_HANDLE; }
         }
     }
     if (b->view_count > 4 || check) {
         int left = 0;
         for (int i = 0; i < VIEW_TAB; i++)
-            if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; left++; }
+            if (view_tab[i].b == b) { defer_at((Dead){.view = view_tab[i].view}, seq); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; left++; }
         if (check && b->view_count <= 4 && left) LOG("[vk] views_forget: %d view(s) not in the texture's slots\n", left);
     }
     b->view_count = 0;
 }
+static void views_forget(TexBackend *b) { views_forget_at(b, vk_pending_seq()); }
 
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
                           uint32_t nly, VkComponentMapping sw, VkImageAspectFlags aspect) {
@@ -2997,7 +3196,11 @@ void vk_bc_shadows_resolve(NvnTexture *const *targets, const NvnTextureView *vie
 // compresses it to BC4); never uploaded, it stayed zero - the fast-travel dissolve without its noise.
 void vk_tex_upload_for_mips(NvnTexture *t) {
     TexBackend *b = t->backend;
-    if (b && (b->gpu_owned || b->uploaded)) return;
+    if (b && b->image && (b->gpu_owned || b->uploaded)) {
+        b->last_frame = vk_frame_counter();
+        b->last_seq = vk_pending_seq();
+        return;
+    }
     static int nlog;
     if (nlog++ < 8) LOG("[vk] %ux%ux%u (nvn %#x) first drawn into at a level past 0: its CPU contents uploaded first\n",
                         t->width, t->height, t->depth, t->format);
