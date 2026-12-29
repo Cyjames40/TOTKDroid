@@ -27,5 +27,6 @@ void vk_nfg_scene(TexBackend *b);   // the final image with the scene in it and 
 int vk_nfg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t vsync_ns);
 void vk_nfg_note_present(uint64_t now_ns, bool generated);
 void vk_nfg_record(void);     // extrapolation: the generated frame's GPU work, after the game's frame was presented
+void vk_nfg_cancel(void);     // drop pending extrapolated work if swapchain acquire would stall the render thread
 int vk_nfg_status(const char **why);         // as vk_fg_status (lsfg/lsfg_present.c)
 int vk_framegen_status(const char **why);    // of the generator chosen (g_settings.fg_engine)

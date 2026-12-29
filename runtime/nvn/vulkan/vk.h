@@ -116,6 +116,9 @@ uint64_t vk_completed_seq(void);
 void vk_wait_seq(uint64_t seq);
 void vk_full_barrier(VkCommandBuffer cb);
 void vk_end_pass(void);
+void vk_state_forget(void);           // reset per-cmdbuf redundant state filter (external CB writers: device.c, s2nfg.c)
+bool vk_profile_on(void);             // LARECOMP_PROFILE=1 opt-in 2s phase profiler (0 overhead when off)
+void vk_profile_add_game_wait(uint64_t ns);  // accumulate game-thread wait ns for LARECOMP_PROFILE=1
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra);  // submit + one more cb (present)
 
 // Transient GPU-visible memory that lives until the submission it was allocated for completes.
@@ -177,6 +180,7 @@ typedef struct TexBackend {
     uint64_t alloc_bytes;    // VMA allocation size in bytes (0 when evicted; read atomically by vk_texture_bytes)
     uint64_t last_frame;     // last presented frame this texture was bound/sampled/rendered (textures.c LRU eviction)
     uint64_t last_seq;       // last pending submission sequence that referenced this texture (fence-safe eviction)
+    uint64_t validated_frame; // per-frame validation epoch (vk_tex_validation_epoch(); 0 = invalidated by write/RT/copy/resize)
     uint64_t font_slice_hash[16]; // 16-slice hashes for dynamic CPU-written font glyph atlases (all hashed per bound frame)
     uint8_t font_slice_cursor;    // reserved / reset to 0 after full 16-slice pass
     uint8_t cpu_texels_dirty;     // atomic flag: nvnTextureWriteTexels wrote into an uploaded !gpu_owned texture
@@ -186,6 +190,7 @@ typedef struct TexBackend {
 } TexBackend;
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)
+uint64_t vk_tex_validation_epoch(void);               // current per-frame + scale texture validation epoch (textures.c)
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)
 void vk_tex_upload_for_mips(NvnTexture *t);  // (drawn into at a level past 0: the CPU's contents first, if never uploaded)
 VkFormat vk_format(uint32_t nvn_format);

@@ -522,9 +522,17 @@ static void bc_decode_par(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint3
 //             the internal resolution (Video > Internal resolution)
 static float g_rs[3][2] = {{1, 1}, {1, 1}, {1, 1}};
 void renderer_get_scale(float *sx, float *sy) { *sx = g_rs[RS_OUT][0]; *sy = g_rs[RS_OUT][1]; }
-void renderer_set_scale(float sx, float sy) { g_rs[RS_OUT][0] = sx; g_rs[RS_OUT][1] = sy; }
+static uint32_t g_tex_scale_epoch = 1;
+void renderer_set_scale(float sx, float sy) {
+    if (g_rs[RS_OUT][0] != sx || g_rs[RS_OUT][1] != sy) { g_rs[RS_OUT][0] = sx; g_rs[RS_OUT][1] = sy; g_tex_scale_epoch++; }
+}
 void renderer_get_scene_scale(float *sx, float *sy) { *sx = g_rs[RS_SCENE][0]; *sy = g_rs[RS_SCENE][1]; }
-void renderer_set_scene_scale(float sx, float sy) { g_rs[RS_SCENE][0] = sx; g_rs[RS_SCENE][1] = sy; }
+void renderer_set_scene_scale(float sx, float sy) {
+    if (g_rs[RS_SCENE][0] != sx || g_rs[RS_SCENE][1] != sy) { g_rs[RS_SCENE][0] = sx; g_rs[RS_SCENE][1] = sy; g_tex_scale_epoch++; }
+}
+uint64_t vk_tex_validation_epoch(void) {
+    return ((vk_frame_counter() + 1ull) << 16) | (uint64_t)(g_tex_scale_epoch & 0xFFFFu);
+}
 uint64_t renderer_present_count(void);
 static bool rs_stale(const TexBackend *b) {
     return b->rs_group && (b->sx != g_rs[b->rs_group][0] || b->sy != g_rs[b->rs_group][1]);
@@ -1075,6 +1083,7 @@ static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_
 #endif
 
 static void destroy_image(TexBackend *b) {
+    b->validated_frame = 0;
 #ifdef __ANDROID__
     bc_shadow_destroy(b);
 #endif
@@ -3225,6 +3234,7 @@ void renderer_texels_written(NvnTexture *t, uint32_t level, uint32_t layer0, uin
     if (off < 0) off = getenv("LARECOMP_NO_TEXEL_WRITES") != NULL;
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
     if (off || !b || !wb || !hb || !nlayers) return;
+    b->validated_frame = 0;
     if (!b->image) {
         if (b->uploaded) __atomic_store_n(&b->cpu_texels_dirty, 1, __ATOMIC_RELEASE);
         return;
@@ -3431,6 +3441,17 @@ static TexBackend *tex_live_clone(NvnTexture *t, const TexCacheKey *key, int tp,
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render) {
     TexBackend *b = t->backend;
+    uint64_t cur_epoch = vk_tex_validation_epoch();
+    // Per-frame validation epoch fast path: static/already-validated textures bound repeatedly within the same frame
+    // skip tex_backend/rs_stale/dirty/hash/layout checks immediately (strictly invalidated on WriteTexels, RT draws,
+    // copy-to-texture writes, RGBA uploads, scale changes, or image destruction).
+    if (b && !for_render && b->image && b->validated_frame == cur_epoch &&
+        !b->pending_rgba && !b->cw &&
+        !__atomic_load_n(&b->cpu_texels_dirty, __ATOMIC_RELAXED)) {
+        b->last_frame = vk_frame_counter();
+        b->last_seq = vk_pending_seq();
+        return b;
+    }
     if (!b && !for_render && tex_cache_cap_bytes() > 0 && (tex_cache_count > 0 || tex_live_clone_on()) &&
         t->layout.fmt && t->layout.fmt->bpb) {
         uint64_t total = tegra_total_size(&t->layout);
@@ -3516,8 +3537,10 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
                 e->flags, (unsigned long long)e->addr, (unsigned long long)(ee - e->addr));
         }
     }
-    if (for_render) b->gpu_owned = true;
-    else if (!b->gpu_owned) {
+    if (for_render) {
+        b->gpu_owned = true;
+        b->validated_frame = 0;
+    } else if (!b->gpu_owned) {
         extern uint64_t prof_up_ns;
         uint64_t t0 = prof_up_ns != ~0ull ? SDL_GetTicksNS() : 0;
         upload_texture(t, b);
@@ -3527,6 +3550,9 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
             prof_up_ns += d, prof_up_cum += d;
         }
     }
+    if (!for_render && b->image && !b->pending_rgba && !b->cw &&
+        !__atomic_load_n(&b->cpu_texels_dirty, __ATOMIC_RELAXED) && (b->uploaded || b->gpu_owned))
+        b->validated_frame = cur_epoch;
     b->last_frame = vk_frame_counter();
     b->last_seq = vk_pending_seq();
     return b;
@@ -3535,6 +3561,7 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
 void renderer_mark_gpu_owned(NvnTexture *t) {
     TexBackend *b = tex_backend(t);
     b->gpu_owned = true;
+    b->validated_frame = 0;
     b->last_frame = vk_frame_counter();
     b->last_seq = vk_pending_seq();
 }
@@ -3666,6 +3693,7 @@ void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t 
     b->pending_rgba = copy;
     b->pending_w = w; b->pending_h = h; b->pending_stride = stride;
     b->gpu_owned = true;
+    b->validated_frame = 0;
     pthread_mutex_unlock(&pending_lock);
 }
 
@@ -4058,6 +4086,7 @@ VkImageView vk_bc_shadow_view(NvnTexture *t, const NvnTextureView *v, VkFormat *
 
 // The blocks drawn into b's shadow, back on the CPU and decoded into its image
 static void bc_shadow_resolve(TexBackend *b) {
+    b->validated_frame = 0;
     BcShadow *s = b->bc_shadow;
     bool is3d = b->base_type == VK_IMAGE_VIEW_TYPE_3D;
     uint32_t nlv = s->img.levels, nslices = s->first[nlv - 1] + level_slices(b, nlv - 1), n = 0;
@@ -4216,12 +4245,21 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
 VkSampler vk_sampler_plain(NvnSamplerDesc *d) {
     VkSampler s = vk_sampler(d);
     if (!d->compare_mode) return s;
+    static struct { const NvnSamplerDesc *d; VkSampler cmp, plain; uint64_t validated_frame; } epoch[256];
+    uint64_t cur_frame = vk_frame_counter() + 1ull;
+    uint32_t slot = (uint32_t)(((uintptr_t)d >> 6) & 255u);
+    if (epoch[slot].validated_frame == cur_frame && epoch[slot].d == d && epoch[slot].cmp == s)
+        return epoch[slot].plain;
     static struct { VkSampler cmp, plain; } tab[256];
     static int n, next;
-    for (int i = 0; i < n; i++) if (tab[i].cmp == s) return tab[i].plain;
+    for (int i = 0; i < n; i++) if (tab[i].cmp == s) {
+        epoch[slot] = (typeof(epoch[0])){d, s, tab[i].plain, cur_frame};
+        return tab[i].plain;
+    }
     VkSampler p = make_sampler(d, false);
     int i = n < 256 ? n++ : next++ % 256;  // (full: the oldest pair goes; its sampler stays alive, as the slots' do)
     tab[i].cmp = s; tab[i].plain = p;
+    epoch[slot] = (typeof(epoch[0])){d, s, p, cur_frame};
     return p;
 }
 
@@ -4234,9 +4272,17 @@ VkSampler vk_sampler_point(NvnSamplerDesc *d) {
     if (off < 0) off = getenv("LARECOMP_DEPTH_FILTERED") != NULL;
     VkSampler s = vk_sampler_plain(d);
     if (off || (d->mag_filter != 1 && d->min_filter != 1 && d->min_filter < 3 && d->max_aniso <= 1)) return s;
+    static struct { const NvnSamplerDesc *d; VkSampler from, point; uint64_t validated_frame; } epoch[256];
+    uint64_t cur_frame = vk_frame_counter() + 1ull;
+    uint32_t slot = (uint32_t)(((uintptr_t)d >> 6) & 255u);
+    if (epoch[slot].validated_frame == cur_frame && epoch[slot].d == d && epoch[slot].from == s)
+        return epoch[slot].point;
     static struct { VkSampler from, point; } tab[256];
     static int n, next;
-    for (int i = 0; i < n; i++) if (tab[i].from == s) return tab[i].point;
+    for (int i = 0; i < n; i++) if (tab[i].from == s) {
+        epoch[slot] = (typeof(epoch[0])){d, s, tab[i].point, cur_frame};
+        return tab[i].point;
+    }
     NvnSamplerDesc p = *d;
     p.mag_filter = 0;
     p.min_filter = p.min_filter <= 1 ? 0 : 2;  // (nearest, or nearest of the nearest level)
@@ -4244,6 +4290,7 @@ VkSampler vk_sampler_point(NvnSamplerDesc *d) {
     VkSampler q = make_sampler(&p, false);
     int i = n < 256 ? n++ : next++ % 256;
     tab[i].from = s; tab[i].point = q;
+    epoch[slot] = (typeof(epoch[0])){d, s, q, cur_frame};
     return q;
 }
 
@@ -4267,7 +4314,15 @@ bool vk_format_filters_linear(VkFormat f) {
 }
 
 VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare) {
-    // Pool descriptors can be rewritten at the same address: cache their values, not their pointers.
+    // Pool descriptors can be rewritten at the same address: key per-frame epoch cache by (d, d->backend, compare)
+    // since register_sampler clears d->backend = NULL on rewrite.
+    VkSampler base = vk_sampler(d);
+    static struct { const NvnSamplerDesc *d; VkSampler base, s; bool compare; uint64_t validated_frame; } epoch[256];
+    uint64_t cur_frame = vk_frame_counter() + 1ull;
+    uint32_t slot = (uint32_t)((((uintptr_t)d >> 6) ^ (compare ? 0x55u : 0u)) & 255u);
+    if (epoch[slot].validated_frame == cur_frame && epoch[slot].d == d &&
+        epoch[slot].base == base && epoch[slot].compare == compare)
+        return epoch[slot].s;
     static struct { NvnSamplerDesc d; bool compare; VkSampler s; } tab[256];
     static int n, next;
     NvnSamplerDesc point = *d;
@@ -4275,10 +4330,14 @@ VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare) {
     point.min_filter = point.min_filter <= 1 ? 0 : 2;
     point.max_aniso = 1;
     for (int i = 0; i < n; i++)
-        if (tab[i].compare == compare && !memcmp(&tab[i].d, &point, sizeof point)) return tab[i].s;
+        if (tab[i].compare == compare && !memcmp(&tab[i].d, &point, sizeof point)) {
+            epoch[slot] = (typeof(epoch[0])){d, base, tab[i].s, compare, cur_frame};
+            return tab[i].s;
+        }
     VkSampler s = make_sampler(&point, compare);
     int i = n < 256 ? n++ : next++ % 256;
     tab[i].d = point; tab[i].compare = compare; tab[i].s = s;
+    epoch[slot] = (typeof(epoch[0])){d, base, s, compare, cur_frame};
     return s;
 }
 

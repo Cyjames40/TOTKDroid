@@ -8,7 +8,7 @@
 #include <stdlib.h>
 
 enum {
-    HEAP_VC_BUDGET_PLACED_8GB_MB = 128,   // conservative vcache cap on <10 GB RAM when guest heap is already placed (~2.1 GB)
+    HEAP_VC_BUDGET_PLACED_8GB_MB = 96,    // tight vcache cap on <10 GB RAM when guest heap is already placed (ref uploads run at ~0.0 MB)
     HEAP_VC_BUDGET_IMPORT_MB = 512,
     HEAP_VC_BUDGET_DEFAULT_MB = 768,
     HEAP_PLACED_LOW_RAM_THRESH_GB = 10,   // matches alias_memory.c (< 10 GB disables vk_vamm)
@@ -21,8 +21,8 @@ enum {
     HEAP_RING_IDLE_FRAMES_DEFAULT = 300,  // ~10 s at 30 fps
     HEAP_RING_IDLE_FRAMES_TIGHT = 150,    // ~5 s at 30 fps (~2.5 s at 60 fps menus) to reclaim menu bursts promptly
     HEAP_VMA_BLOCK_TIGHT_MB = 4,          // 4 MB VMA blocks on low-RAM / <10 GB GPU-placed heap (prevents 150+ MB pinned slack)
-    HEAP_TEX_BUDGET_PLACED_8GB_MB = 315,  // default 315 MB GPU texture/RT cap on <10 GB placed-heap (1X + 512-shadow GameHub-safe headroom)
-    HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~258 MB at 315 MB) to avoid cliff thrashing
+    HEAP_TEX_BUDGET_PLACED_8GB_MB = 330,  // default 330 MB GPU texture/RT cap on <10 GB placed-heap (+15 MB world textures vs 315 MB; VC+TEX ceiling -17 MB)
+    HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~270 MB at 330 MB) to avoid cliff thrashing
     HEAP_TEX_EMERGENCY_OVER_MB = 16,      // live_bytes > budget + 16 MB uses emergency cooldown (or prealloc ceiling bypass when !low_yield)
     HEAP_TEX_PREALLOC_EVICT_MIN_BYTES = (4 << 20), // >= 4 MB texture/RT alloc while over budget triggers pre-alloc eviction
     HEAP_TEX_EVICT_COOLDOWN_FRAMES = 90,  // minimum frames between non-emergency general texture budget eviction passes
@@ -1229,7 +1229,8 @@ static inline int heap_shadow_map_size_override(const char *env_val) {
 // Optional S2NFG output frame-rate cap (LARECOMP_S2NFG_TARGET_FPS: 0/unset = existing behavior; >0 clamped 20..120).
 // When target_fps <= 30, enters true 30 FPS fill-mode with an output-rate cadence gate tracked across BOTH real game
 // presents and generated presents:
-//   - Requires real game frame interval dt_ns >= 42.0 ms (real FPS < 24 FPS), so 24-30 FPS emits ZERO generated frames.
+//   - Requires real game frame interval dt_ns >= 38.0 ms (real FPS <= ~26.3 FPS), smoothing 22-26 FPS dips earlier
+//     while emitting ZERO generated frames at 27-30 FPS.
 //   - Requires (now_ns - last_present_ns) >= (target_interval_ns - 2 ms) (~31.33 ms for 30 FPS) AND cumulative
 //     output-rate pacing budget so total presents/sec NEVER exceeds target_fps (e.g. 30 FPS).
 //   - Keeps max 1 generated frame per real frame and clamped extrapolation alpha <= 0.50.
@@ -1237,11 +1238,76 @@ enum {
     HEAP_S2NFG_TARGET_FPS_MIN = 20,
     HEAP_S2NFG_TARGET_FPS_MAX = 120,
     HEAP_S2NFG_FILL30_MAX_FPS = 30,
+    HEAP_S2NFG_NATIVE_MAX_W = 1280,
+    HEAP_S2NFG_NATIVE_MAX_H = 544,
+    HEAP_S2NFG_MAX_WORK_W_PLACED_8GB = 640,
+    HEAP_S2NFG_MAX_WORK_W_MIN = 128,
+    HEAP_S2NFG_MAX_WORK_W_MAX = 1280,
+    HEAP_S2NFG_WORK_ALIGN = 16,
 };
-#define HEAP_S2NFG_FILL30_SKIP_DT_NS        42000000.0
+#define HEAP_S2NFG_FILL30_SKIP_DT_NS        38000000.0
 #define HEAP_S2NFG_FILL30_CADENCE_MARGIN_NS 2000000ull
 #define HEAP_S2NFG_FILL30_MAX_ALPHA         0.50
 #define HEAP_S2NFG_FILL30_MIN_ALPHA         0.25
+
+// Env-overridable S2NFG internal motion/work grid width cap (LARECOMP_S2NFG_MAX_WORK_W):
+//   - Unset/empty/invalid: 640 px on placed-8GB / low-RAM devices; 0 (uncapped upstream behavior) otherwise.
+//   - "0" (or <= 0): uncapped upstream behavior (up to 1280x544, 8-px aligned).
+//   - Positive integer: clamped to 128..1280 and aligned down to 16 px.
+static inline uint32_t heap_s2nfg_max_work_w(bool placed_tight_ram, bool low_ram, const char *env_val) {
+    if (env_val && *env_val) {
+        char *end = NULL;
+        long v = strtol(env_val, &end, 10);
+        if (end != env_val) {
+            if (v <= 0) return 0u;
+            if (v < HEAP_S2NFG_MAX_WORK_W_MIN) v = HEAP_S2NFG_MAX_WORK_W_MIN;
+            if (v > HEAP_S2NFG_MAX_WORK_W_MAX) v = HEAP_S2NFG_MAX_WORK_W_MAX;
+            uint32_t w = (uint32_t)v & ~(uint32_t)(HEAP_S2NFG_WORK_ALIGN - 1);
+            return w < (uint32_t)HEAP_S2NFG_MAX_WORK_W_MIN ? (uint32_t)HEAP_S2NFG_MAX_WORK_W_MIN : w;
+        }
+    }
+    return (placed_tight_ram || low_ram) ? (uint32_t)HEAP_S2NFG_MAX_WORK_W_PLACED_8GB : 0u;
+}
+
+// Computes S2NFG internal motion/work grid dimensions from scene depth size (iw x ih) and max_work_w:
+//   - max_work_w == 0: preserves exact upstream behavior (fit inside 1280x544, 8-px aligned).
+//   - max_work_w > 0: fits inside min(1280, max_work_w) x 544 and aligns both width and height to 16 px
+//     (strictly <= cap_w and <= 544, >= 16), reducing 1X (1280x717) from 976x544 to 640x352 (~2.36x less GPU compute).
+static inline void heap_s2nfg_work_grid(uint32_t iw, uint32_t ih, uint32_t max_work_w,
+                                        uint32_t *out_w, uint32_t *out_h) {
+    if (!iw || !ih) {
+        if (out_w) *out_w = (uint32_t)HEAP_S2NFG_WORK_ALIGN;
+        if (out_h) *out_h = (uint32_t)HEAP_S2NFG_WORK_ALIGN;
+        return;
+    }
+    if (max_work_w == 0u) {
+        double k = fmin(1.0, fmin((double)HEAP_S2NFG_NATIVE_MAX_W / (double)iw,
+                                  (double)HEAP_S2NFG_NATIVE_MAX_H / (double)ih));
+        uint32_t ww = ((uint32_t)(iw * k) + 7u) & ~7u;
+        uint32_t wh = ((uint32_t)(ih * k) + 7u) & ~7u;
+        if (ww < 8u) ww = 8u;
+        if (wh < 8u) wh = 8u;
+        if (out_w) *out_w = ww;
+        if (out_h) *out_h = wh;
+        return;
+    }
+    uint32_t cap_w = max_work_w < (uint32_t)HEAP_S2NFG_NATIVE_MAX_W ? max_work_w : (uint32_t)HEAP_S2NFG_NATIVE_MAX_W;
+    cap_w &= ~(uint32_t)(HEAP_S2NFG_WORK_ALIGN - 1);
+    if (cap_w < (uint32_t)HEAP_S2NFG_WORK_ALIGN) cap_w = (uint32_t)HEAP_S2NFG_WORK_ALIGN;
+    double k = fmin(1.0, fmin((double)cap_w / (double)iw, (double)HEAP_S2NFG_NATIVE_MAX_H / (double)ih));
+    uint32_t rw = (uint32_t)(iw * k + 0.5);
+    uint32_t rh = (uint32_t)(ih * k + 0.5);
+    uint32_t ww = ((rw + (uint32_t)(HEAP_S2NFG_WORK_ALIGN / 2)) / (uint32_t)HEAP_S2NFG_WORK_ALIGN) *
+                  (uint32_t)HEAP_S2NFG_WORK_ALIGN;
+    uint32_t wh = ((rh + (uint32_t)(HEAP_S2NFG_WORK_ALIGN / 2)) / (uint32_t)HEAP_S2NFG_WORK_ALIGN) *
+                  (uint32_t)HEAP_S2NFG_WORK_ALIGN;
+    if (ww > cap_w) ww = cap_w;
+    if (ww < (uint32_t)HEAP_S2NFG_WORK_ALIGN) ww = (uint32_t)HEAP_S2NFG_WORK_ALIGN;
+    if (wh > (uint32_t)HEAP_S2NFG_NATIVE_MAX_H) wh = (uint32_t)HEAP_S2NFG_NATIVE_MAX_H;
+    if (wh < (uint32_t)HEAP_S2NFG_WORK_ALIGN) wh = (uint32_t)HEAP_S2NFG_WORK_ALIGN;
+    if (out_w) *out_w = ww;
+    if (out_h) *out_h = wh;
+}
 
 typedef struct {
     uint64_t last_present_ns;  // timestamp of most recent present (real game OR generated)
@@ -1408,4 +1474,239 @@ static inline int heap_huge_bands_coalesce_dirty(uint32_t dirty_mask, uint32_t n
         }
     }
     return n;
+}
+
+// ================================================================== Per-command-buffer redundant state filter
+// Tracks last-bound graphics/compute pipelines, descriptor sets (layout + dynamic offsets), index/vertex buffers
+// (buffer + offset + stride/type), and hot dynamic states on the active command buffer so duplicate vkCmdBind* /
+// vkCmdSet* calls are elided. Strictly reset on every vkBeginCommandBuffer and pass / external CB boundary.
+enum {
+    HEAP_CS_GPIPE   = 1u << 0,
+    HEAP_CS_DT      = 1u << 1,
+    HEAP_CS_DW      = 1u << 2,
+    HEAP_CS_DOP     = 1u << 3,
+    HEAP_CS_STEN    = 1u << 4,
+    HEAP_CS_SFACE0  = 1u << 5,
+    HEAP_CS_SFACE1  = 1u << 6,
+    HEAP_CS_BC      = 1u << 7,
+    HEAP_CS_CULL    = 1u << 8,
+    HEAP_CS_FF      = 1u << 9,
+    HEAP_CS_TOPO    = 1u << 10,
+    HEAP_CS_PRE     = 1u << 11,
+    HEAP_CS_DBE     = 1u << 12,
+    HEAP_CS_DB      = 1u << 13,
+    HEAP_CS_VP      = 1u << 14,
+    HEAP_CS_SC      = 1u << 15,
+    HEAP_CS_IB      = 1u << 16,
+    HEAP_CS_GSETS   = 1u << 17,
+    HEAP_CS_VI      = 1u << 18,
+    HEAP_CS_CPIPE   = 1u << 19,
+    HEAP_CS_CSET    = 1u << 20,
+    HEAP_CS_VB_SLOTS = 17,
+    HEAP_CS_DYN_MAX  = 64,
+};
+
+typedef struct {
+    uint32_t known;
+    uint32_t vb_known;
+    uint8_t set_known;
+    uint64_t gpipe, cpipe;
+    uint32_t dt, dw, dop, sten, cull, ff, topo, pre, dbe;
+    uint32_t sface[2][7];
+    float bc[4], db[3];
+    float vp[6];
+    int32_t sc_x, sc_y;
+    uint32_t sc_w, sc_h;
+    uint64_t ib_buf, ib_off;
+    uint32_t ib_type;
+    uint64_t vb_buf[HEAP_CS_VB_SLOTS];
+    uint64_t vb_off[HEAP_CS_VB_SLOTS];
+    uint32_t vb_stride[HEAP_CS_VB_SLOTS];
+    uint64_t glayout, gsets[2];
+    uint32_t ndyn[2];
+    uint32_t dyn[2][HEAP_CS_DYN_MAX];
+    uint64_t clayout, cset;
+    uint64_t vi_gen;
+    uint32_t vi_mask;
+} HeapCmdStateFilter;
+
+static inline void heap_cmd_state_reset(HeapCmdStateFilter *s) {
+    if (!s) return;
+    s->known = 0u;
+    s->vb_known = 0u;
+    s->set_known = 0u;
+}
+
+static inline void heap_cmd_state_invalidate_bits(HeapCmdStateFilter *s, uint32_t bits) {
+    if (s) s->known &= ~bits;
+}
+
+static inline bool heap_cmd_state_bind_gpipe(HeapCmdStateFilter *s, bool enabled, uint64_t pipe) {
+    if (enabled && (s->known & HEAP_CS_GPIPE) && s->gpipe == pipe) return false;
+    s->known |= HEAP_CS_GPIPE;
+    s->gpipe = pipe;
+    return true;
+}
+
+static inline bool heap_cmd_state_bind_cpipe(HeapCmdStateFilter *s, bool enabled, uint64_t pipe) {
+    if (enabled && (s->known & HEAP_CS_CPIPE) && s->cpipe == pipe) return false;
+    s->known |= HEAP_CS_CPIPE;
+    s->cpipe = pipe;
+    return true;
+}
+
+static inline bool heap_cmd_state_bind_ib(HeapCmdStateFilter *s, bool enabled,
+                                          uint64_t buf, uint64_t off, uint32_t itype) {
+    if (enabled && (s->known & HEAP_CS_IB) &&
+        s->ib_buf == buf && s->ib_off == off && s->ib_type == itype)
+        return false;
+    s->known |= HEAP_CS_IB;
+    s->ib_buf = buf;
+    s->ib_off = off;
+    s->ib_type = itype;
+    return true;
+}
+
+static inline bool heap_cmd_state_bind_vb(HeapCmdStateFilter *s, bool enabled, uint32_t slot,
+                                          uint64_t buf, uint64_t off, uint32_t stride) {
+    if (slot >= (uint32_t)HEAP_CS_VB_SLOTS) return true;
+    uint32_t bit = 1u << slot;
+    if (enabled && (s->vb_known & bit) &&
+        s->vb_buf[slot] == buf && s->vb_off[slot] == off && s->vb_stride[slot] == stride)
+        return false;
+    s->vb_known |= bit;
+    s->vb_buf[slot] = buf;
+    s->vb_off[slot] = off;
+    s->vb_stride[slot] = stride;
+    return true;
+}
+
+// Returns bitmask of graphics descriptor set slots that must be bound:
+//   0 = skip both, 1 = bind set 0 only, 2 = bind set 1 only, 3 = bind sets 0..1 together.
+static inline uint8_t heap_cmd_state_bind_gsets(HeapCmdStateFilter *s, bool enabled, uint64_t layout,
+                                                uint64_t set0, uint32_t ndyn0, const uint32_t *dyn0,
+                                                uint64_t set1, uint32_t ndyn1, const uint32_t *dyn1) {
+    if (!enabled) return 3u;
+    if (ndyn0 > (uint32_t)HEAP_CS_DYN_MAX || ndyn1 > (uint32_t)HEAP_CS_DYN_MAX) {
+        s->set_known = 0u;
+        return 3u;
+    }
+    if (!(s->known & HEAP_CS_GSETS) || s->glayout != layout) {
+        s->known |= HEAP_CS_GSETS;
+        s->glayout = layout;
+        s->set_known = 0u;
+    }
+    bool same0 = (s->set_known & 1u) != 0u && s->gsets[0] == set0 && s->ndyn[0] == ndyn0;
+    for (uint32_t i = 0; same0 && i < ndyn0; i++) same0 = (s->dyn[0][i] == dyn0[i]);
+    bool same1 = (s->set_known & 2u) != 0u && s->gsets[1] == set1 && s->ndyn[1] == ndyn1;
+    for (uint32_t i = 0; same1 && i < ndyn1; i++) same1 = (s->dyn[1][i] == dyn1[i]);
+    uint8_t dirty = (uint8_t)((same0 ? 0u : 1u) | (same1 ? 0u : 2u));
+    if (dirty & 1u) {
+        s->gsets[0] = set0;
+        s->ndyn[0] = ndyn0;
+        for (uint32_t i = 0; i < ndyn0; i++) s->dyn[0][i] = dyn0[i];
+        s->set_known |= 1u;
+    }
+    if (dirty & 2u) {
+        s->gsets[1] = set1;
+        s->ndyn[1] = ndyn1;
+        for (uint32_t i = 0; i < ndyn1; i++) s->dyn[1][i] = dyn1[i];
+        s->set_known |= 2u;
+    }
+    return dirty;
+}
+
+static inline bool heap_cmd_state_bind_cset(HeapCmdStateFilter *s, bool enabled, uint64_t layout, uint64_t set0) {
+    if (enabled && (s->known & HEAP_CS_CSET) && s->clayout == layout && s->cset == set0) return false;
+    s->known |= HEAP_CS_CSET;
+    s->clayout = layout;
+    s->cset = set0;
+    return true;
+}
+
+static inline bool heap_cmd_state_set_vp(HeapCmdStateFilter *s, bool enabled,
+                                         float x, float y, float w, float h, float min_d, float max_d) {
+    if (enabled && (s->known & HEAP_CS_VP) &&
+        s->vp[0] == x && s->vp[1] == y && s->vp[2] == w && s->vp[3] == h &&
+        s->vp[4] == min_d && s->vp[5] == max_d)
+        return false;
+    s->known |= HEAP_CS_VP;
+    s->vp[0] = x; s->vp[1] = y; s->vp[2] = w; s->vp[3] = h; s->vp[4] = min_d; s->vp[5] = max_d;
+    return true;
+}
+
+static inline bool heap_cmd_state_set_sc(HeapCmdStateFilter *s, bool enabled,
+                                         int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    if (enabled && (s->known & HEAP_CS_SC) &&
+        s->sc_x == x && s->sc_y == y && s->sc_w == w && s->sc_h == h)
+        return false;
+    s->known |= HEAP_CS_SC;
+    s->sc_x = x; s->sc_y = y; s->sc_w = w; s->sc_h = h;
+    return true;
+}
+
+static inline bool heap_cmd_state_need_u32(HeapCmdStateFilter *s, bool enabled, uint32_t bit,
+                                           uint32_t *field, uint32_t val) {
+    if (enabled && (s->known & bit) && *field == val) return false;
+    s->known |= bit;
+    *field = val;
+    return true;
+}
+
+// ================================================================== Low-FPS quick-press input latching
+// Latches physical button rising edges (bits 0..15: A..DOWN) between guest GetNpadState polls so rapid
+// dodge/parry/jump taps released before a 16-24 FPS frame finishes are still observed by the next guest poll.
+// Stale latched presses expire after 500 ms so freezes/stalls never replay old taps.
+enum {
+    HEAP_INPUT_LATCH_BITS = 16,
+    HEAP_INPUT_LATCH_EXPIRE_MS = 500,
+};
+#define HEAP_INPUT_LATCH_EXPIRE_NS 500000000ull
+
+typedef struct {
+    uint64_t prev_raw;
+    uint64_t latched_mask;
+    uint64_t latched_at_ns[HEAP_INPUT_LATCH_BITS];
+} HeapInputLatch;
+
+// LARECOMP_INPUT_LATCH (default 1): enables quick-press rising-edge input latching.
+static inline bool heap_input_latch_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+static inline void heap_input_latch_reset(HeapInputLatch *l, uint64_t cur_raw) {
+    if (!l) return;
+    l->prev_raw = cur_raw & ((1ull << HEAP_INPUT_LATCH_BITS) - 1ull);
+    l->latched_mask = 0ull;
+}
+
+static inline void heap_input_latch_update(HeapInputLatch *l, uint64_t raw_buttons, uint64_t now_ns) {
+    if (!l) return;
+    uint64_t cur = raw_buttons & ((1ull << HEAP_INPUT_LATCH_BITS) - 1ull);
+    uint64_t rising = cur & ~l->prev_raw;
+    l->prev_raw = cur;
+    while (rising) {
+        int bit = __builtin_ctzll(rising);
+        rising &= rising - 1ull;
+        l->latched_mask |= (1ull << bit);
+        l->latched_at_ns[bit] = now_ns;
+    }
+}
+
+// Consumes any non-expired (<= 500 ms) latched quick-presses into `live_buttons` for the current guest poll.
+static inline uint64_t heap_input_latch_consume(HeapInputLatch *l, uint64_t live_buttons, uint64_t now_ns) {
+    if (!l) return live_buttons;
+    heap_input_latch_update(l, live_buttons, now_ns);
+    uint64_t out = live_buttons;
+    uint64_t pending = l->latched_mask;
+    l->latched_mask = 0ull;
+    while (pending) {
+        int bit = __builtin_ctzll(pending);
+        pending &= pending - 1ull;
+        uint64_t t0 = l->latched_at_ns[bit];
+        if (now_ns >= t0 && (now_ns - t0) <= HEAP_INPUT_LATCH_EXPIRE_NS)
+            out |= (1ull << bit);
+    }
+    return out;
 }

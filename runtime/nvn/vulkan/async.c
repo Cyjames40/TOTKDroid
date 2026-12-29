@@ -61,6 +61,24 @@ void vk_execute_now(uint64_t handle);    // exec.c: translate and submit a comma
 void vk_present_now(NvnTexture *t);      // device.c: the window's half of backend_present
 void nvn_sync_set_seq(uint64_t guest, uint64_t seq);
 uint64_t renderer_fence_seq(void);
+bool vk_profile_on(void);
+void vk_profile_add_game_wait(uint64_t ns);
+
+// Render-thread peek: true when another REQ_EXEC is already queued immediately after the current request
+// (optionally separated only by REQ_TEXREG batches), allowing vk_execute_now() to coalesce consecutive
+// command lists into one Vulkan submission without delaying REQ_FENCE, REQ_PRESENT, or an empty queue.
+bool vk_async_next_is_exec(void) {
+    pthread_mutex_lock(&q_lock);
+    bool yes = false;
+    for (uint64_t idx = q_head + 1; idx < q_tail; idx++) {
+        int t = q[idx % QN].type;
+        if (t == REQ_EXEC) { yes = true; break; }
+        if (t == REQ_TEXREG) continue;
+        break;
+    }
+    pthread_mutex_unlock(&q_lock);
+    return yes;
+}
 
 bool vk_async_on(void) {
     if (on < 0) {
@@ -143,6 +161,7 @@ static uint64_t push(int type, uint64_t a, void *p) {
     }
     if (q_tail - q_head >= QN || (type == REQ_PRESENT && q_presents >= ahead)) {
         pthread_mutex_unlock(&q_lock);
+        uint64_t pw_t0 = vk_profile_on() ? plat_now_ns() : 0;
         WdMark wm = vk_wd_enter(WD_G_QUEUE_FULL, q_tail - q_head);  // (freeze watchdog)
         kernel_blocking_begin();
         pthread_mutex_lock(&q_lock);
@@ -150,6 +169,7 @@ static uint64_t push(int type, uint64_t a, void *p) {
         pthread_mutex_unlock(&q_lock);
         kernel_blocking_end();
         vk_wd_leave(wm);
+        if (pw_t0) vk_profile_add_game_wait(plat_now_ns() - pw_t0);
         pthread_mutex_lock(&q_lock);
     }
     uint64_t id = ++q_tail;  // (ids 1, 2, ...: the request at index id - 1)
@@ -189,6 +209,7 @@ void vk_async_wait_id(uint64_t id) {
     pthread_mutex_unlock(&q_lock);
     extern void vk_tl(const char *what, uint64_t a, uint64_t b);
     vk_tl("host: wait for request (id, guest thread)", id, kernel_current_thread() ? kernel_current_thread()->id : 0);
+    uint64_t pw_t0 = vk_profile_on() ? plat_now_ns() : 0;
     WdMark wm = vk_wd_enter(WD_G_WAIT_ID, id);  // (freeze watchdog)
     kernel_blocking_begin();
     pthread_mutex_lock(&q_lock);
@@ -196,6 +217,7 @@ void vk_async_wait_id(uint64_t id) {
     pthread_mutex_unlock(&q_lock);
     kernel_blocking_end();
     vk_wd_leave(wm);
+    if (pw_t0) vk_profile_add_game_wait(plat_now_ns() - pw_t0);
     vk_tl("host: wait for request end", id, 0);
 }
 
@@ -225,6 +247,7 @@ void vk_async_drain(void) {
         dladdr(ra, &di);  // (the caller as an offset in libmain.so, for llvm-symbolizer)
         vk_tl("host: drain wait (caller offset, guest thread)", (uint64_t)((uintptr_t)ra - (uintptr_t)di.dli_fbase),
               kernel_current_thread() ? kernel_current_thread()->id : 0);
+        uint64_t pw_t0 = vk_profile_on() ? plat_now_ns() : 0;
         WdMark wm = vk_wd_enter(WD_G_DRAIN, id);  // (freeze watchdog)
         kernel_blocking_begin();
         pthread_mutex_lock(&q_lock);
@@ -234,6 +257,7 @@ void vk_async_drain(void) {
         // Keep core 0 released while draining the replay thread's packets too.
         vk_rp_drain_at(ra);
         kernel_blocking_end();
+        if (pw_t0) vk_profile_add_game_wait(plat_now_ns() - pw_t0);
         vk_tl("host: drain wait end", id, 0);
         return;
     }

@@ -49,6 +49,7 @@ int nfp_reader_state(void);      // services/nfp.c: 1 while the game looks for a
 void menu_request_close(void);   // ui/menu.mm
 bool input_pad_present(void);    // hle/input.c: a controller with axes (not a fingerprint sensor, #477; from BOTWRecomp 0ea51bb)
 bool input_pad_usable(uint32_t id);
+void input_note_touch_buttons(uint64_t buttons);  // hle/input.c: rising-edge quick-press latching
 _Atomic uint64_t g_touch_buttons;  // (runtime/hle/input.c) Switch button bits held on the screen
 _Atomic int32_t g_touch_lx, g_touch_ly;  // left stick, -32767..32767, y up
 _Atomic int32_t g_touch_rx, g_touch_ry;  // right stick
@@ -420,6 +421,7 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     if (surf_a_at && now >= surf_a_at) pulse_until[TB_A] = now + PULSE_MS, surf_a_at = 0;  // (shield surfing: A in the air)
     for (int i = 0; i < 16; i++) if (pulse_until[i] > now) b |= 1ull << i;
     g_touch_buttons = b;
+    input_note_touch_buttons(b);
     if (!wheel_held && now < wheel_stick_until) {  // (the wheel closing: the stick still where the drag left it)
         g_touch_rx = wheel_rx, g_touch_ry = wheel_ry;
         aiming = true;
@@ -482,6 +484,7 @@ static void release_all(void) {
     memset(pulse_until, 0, sizeof pulse_until), surf_a_at = 0;
     aiming = false, wheel_pick = -1, wheel_stick_until = 0;
     g_touch_buttons = 0;
+    input_note_touch_buttons(0);
     pthread_mutex_unlock(&t_lock);
 }
 

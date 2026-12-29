@@ -311,11 +311,12 @@ int main(void) {
     assert(heap_alias_vcache_should_enable(true, true, false, true, true, 0) == false);
     assert(heap_alias_vcache_should_enable(true, true, false, false, false, 0) == false);
 
-    // Vertex cache budget: 8 GB placed heap caps at 128 MB (protects MemAvailable); 12 GB placed stays 768 MB; env overrides.
-    assert(heap_vc_budget_bytes(true, false, false, 7400ull << 20, 0) == (128ull << 20));
+    // Vertex cache budget: 8 GB placed heap caps at 96 MB (ref uploads run at 0.0 MB); 12 GB placed stays 768 MB; env overrides.
+    assert(heap_vc_budget_bytes(true, false, false, 7400ull << 20, 0) == (96ull << 20));
     assert(heap_vc_budget_bytes(true, false, false, 11500ull << 20, 0) == (768ull << 20));
     assert(heap_vc_budget_bytes(false, false, false, 7400ull << 20, 0) == (768ull << 20));
-    assert(heap_vc_budget_bytes(true, false, true, 1200ull << 20, 0) == (100ull << 20));
+    assert(heap_vc_budget_bytes(true, false, true, 960ull << 20, 0) == (80ull << 20));
+    assert(heap_vc_budget_bytes(true, false, true, 1200ull << 20, 0) == (96ull << 20));
     assert(heap_vc_budget_bytes(true, false, false, 7400ull << 20, 384) == (384ull << 20));
 
     // Non-blocking async skip for blended no-depth VFX draws (LARECOMP_ASYNC_SKIP_BLENDED).
@@ -484,11 +485,11 @@ int main(void) {
                                      true, false, true, 1, false) == HEAP_TEX_PAGEOUT_NONE);
     }
 
-    // --- 4d. Placed-heap 315 MB texture budget, 82% low-water, 45f emergency / 90f low-yield backoff, & stale RT trimmer ---
-    // General budget: default 315 MB on <10 GB placed-heap (1X + 512-shadow GameHub-safe headroom);
+    // --- 4d. Placed-heap 330 MB texture budget, 82% low-water, 45f emergency / 90f low-yield backoff, & stale RT trimmer ---
+    // General budget: default 330 MB on <10 GB placed-heap (+15 MB world textures vs 315 MB; combined VC+TEX -17 MB);
     // 0 (OFF) on >=10 GB or non-placed unless LARECOMP_TEX_BUDGET_MB opts in.
-    assert(heap_tex_budget_bytes(true, NULL) == (315ull << 20));
-    assert(heap_tex_budget_bytes(true, "") == (315ull << 20));
+    assert(heap_tex_budget_bytes(true, NULL) == (330ull << 20));
+    assert(heap_tex_budget_bytes(true, "") == (330ull << 20));
     assert(heap_tex_budget_bytes(false, NULL) == 0);
     assert(heap_tex_budget_bytes(true, "0") == 0);
     assert(heap_tex_budget_bytes(true, "-1") == 0);
@@ -1412,14 +1413,18 @@ int main(void) {
         double alpha = 0.0;
         uint64_t hold = 0;
         bool no_room = false;
-        // At target_fps=30, skip completely whenever real frame interval < 42.0 ms (24..30 FPS -> ZERO gen frames):
+        // At target_fps=30, skip completely whenever real frame interval < 38.0 ms (> 26.3 FPS -> ZERO gen frames):
         assert(heap_s2nfg_should_generate(33333333.0, vsync60, 30, true, &alpha, &hold, &no_room) == false);
         assert(no_room == true);
         assert(heap_s2nfg_should_generate(36400000.0, vsync60, 30, true, &alpha, &hold, &no_room) == false);
         assert(no_room == true);
-        assert(heap_s2nfg_should_generate(41900000.0, vsync60, 30, true, &alpha, &hold, &no_room) == false);
+        assert(heap_s2nfg_should_generate(37900000.0, vsync60, 30, true, &alpha, &hold, &no_room) == false);
         assert(no_room == true);
-        // During dips (>= 42.0 ms), emit at most 1 fill frame with clamped extrapolation alpha <= 0.50:
+        // During dips (>= 38.0 ms, <= ~26.3 FPS), emit at most 1 fill frame with clamped extrapolation alpha <= 0.50:
+        assert(heap_s2nfg_should_generate(38000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
+        assert(alpha <= 0.500001 && alpha >= 0.499999 && hold == (uint64_t)(38000000.0 * alpha));
+        assert(heap_s2nfg_should_generate(40000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
+        assert(alpha <= 0.500001 && alpha >= 0.499999 && hold == (uint64_t)(40000000.0 * alpha));
         assert(heap_s2nfg_should_generate(42000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
         assert(alpha <= 0.500001 && alpha >= 0.499999 && hold == (uint64_t)(42000000.0 * alpha));
         assert(heap_s2nfg_should_generate(50000000.0, vsync60, 30, true, &alpha, &hold, &no_room) == true);
@@ -1437,9 +1442,9 @@ int main(void) {
         assert(no_room == true);
 
         // Simulate 10 seconds of steady gameplay at various real FPS under target_fps=30:
-        //   - 24, 25, 27.5, 30 FPS: ZERO generated frames!
-        //   - 15, 16, 18, 20, 22, 23 FPS: fill frames inserted, total presents/sec ALWAYS <= 30.0 FPS!
-        const double test_fps[] = {15.0, 16.0, 18.0, 20.0, 22.0, 23.0, 24.0, 25.0, 27.5, 30.0};
+        //   - 27, 27.5, 30 FPS (< 38.0 ms): ZERO generated frames!
+        //   - 15, 16, 18, 20, 22, 24, 25, 26 FPS (>= 38.0 ms): fill frames inserted, total presents/sec ALWAYS <= 30.5 FPS!
+        const double test_fps[] = {15.0, 16.0, 18.0, 20.0, 22.0, 24.0, 25.0, 26.0, 27.0, 27.5, 30.0};
         for (size_t i = 0; i < sizeof(test_fps) / sizeof(test_fps[0]); i++) {
             double rfps = test_fps[i];
             uint64_t dt_u = (uint64_t)(1e9 / rfps);
@@ -1465,7 +1470,7 @@ int main(void) {
                 t += dt_u;
             }
             double total_fps = (double)(real_n + gen_n) / 10.0;
-            if (rfps >= 24.0) {
+            if ((double)dt_u < HEAP_S2NFG_FILL30_SKIP_DT_NS) {
                 assert(gen_n == 0);
             } else {
                 assert(gen_n > 0);
@@ -1514,6 +1519,149 @@ int main(void) {
         assert(n == 2 && y0[0] == 256u && rh[0] == 256u && y0[1] == 1024u && rh[1] == 128u);
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 128/315/1700/800 + font_full_upload + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_30fps_cadence + launcher_display_scale + huge_bands, snap_large)\n");
+    // --- 14. S22 4-part upgrade: S2NFG 640px 16-px work grid, cmdbuf state filter, & low-FPS input latching ---
+    // 14a. LARECOMP_S2NFG_MAX_WORK_W (default 640 on placed-8GB / low-RAM, 0 = uncapped upstream) & 16-px alignment:
+    {
+        assert(heap_s2nfg_max_work_w(true, false, NULL) == 640u);
+        assert(heap_s2nfg_max_work_w(true, false, "") == 640u);
+        assert(heap_s2nfg_max_work_w(false, true, NULL) == 640u);
+        assert(heap_s2nfg_max_work_w(false, false, NULL) == 0u);     // 12 GB+ uncapped by default
+        assert(heap_s2nfg_max_work_w(true, false, "0") == 0u);       // explicit 0 = uncapped upstream
+        assert(heap_s2nfg_max_work_w(true, false, "-640") == 0u);
+        assert(heap_s2nfg_max_work_w(true, false, "abc") == 640u);   // invalid falls back to default
+        assert(heap_s2nfg_max_work_w(false, false, "640") == 640u);
+        assert(heap_s2nfg_max_work_w(true, false, "645") == 640u);   // aligned down to 16 px
+        assert(heap_s2nfg_max_work_w(true, false, "64") == 128u);    // clamped >= 128
+        assert(heap_s2nfg_max_work_w(true, false, "4096") == 1280u); // clamped <= 1280
+
+        uint32_t ww = 0, wh = 0;
+        // Capped <= 640 at 1X (1280x717): 640x352 (both 16-px aligned, ~2.36x less compute than 976x544):
+        heap_s2nfg_work_grid(1280u, 717u, 640u, &ww, &wh);
+        assert(ww == 640u && wh == 352u && (ww % 16u) == 0u && (wh % 16u) == 0u);
+        // 1280x720 & 1920x1080 -> 640x368 (16-px aligned, <= 640):
+        heap_s2nfg_work_grid(1280u, 720u, 640u, &ww, &wh);
+        assert(ww == 640u && wh == 368u && (ww % 16u) == 0u && (wh % 16u) == 0u);
+        heap_s2nfg_work_grid(1920u, 1080u, 640u, &ww, &wh);
+        assert(ww == 640u && wh == 368u && (ww % 16u) == 0u && (wh % 16u) == 0u);
+        // Smaller than cap (512x288): does not upscale above depth size, stays 16-px aligned:
+        heap_s2nfg_work_grid(512u, 288u, 640u, &ww, &wh);
+        assert(ww == 512u && wh == 288u && (ww % 16u) == 0u && (wh % 16u) == 0u);
+        // Uncapped (max_work_w == 0) preserves exact upstream 1280x717 -> 976x544:
+        heap_s2nfg_work_grid(1280u, 717u, 0u, &ww, &wh);
+        assert(ww == 976u && wh == 544u);
+    }
+
+    // 14b. Per-command-buffer redundant state/binding filter (HeapCmdStateFilter):
+    {
+        HeapCmdStateFilter sf = {0};
+        heap_cmd_state_reset(&sf);
+
+        // Graphics & compute pipeline deduplication:
+        assert(heap_cmd_state_bind_gpipe(&sf, true, 0x1001ull) == true);
+        assert(heap_cmd_state_bind_gpipe(&sf, true, 0x1001ull) == false);  // duplicate skipped
+        assert(heap_cmd_state_bind_gpipe(&sf, true, 0x1002ull) == true);   // changed -> binds
+        assert(heap_cmd_state_bind_gpipe(&sf, false, 0x1002ull) == true);  // disabled filter -> always binds
+        assert(heap_cmd_state_bind_cpipe(&sf, true, 0x2001ull) == true);
+        assert(heap_cmd_state_bind_cpipe(&sf, true, 0x2001ull) == false);
+        assert(heap_cmd_state_bind_cpipe(&sf, true, 0x2002ull) == true);
+
+        // Index buffer (buf + offset + type):
+        assert(heap_cmd_state_bind_ib(&sf, true, 0xA000ull, 64ull, 1u) == true);
+        assert(heap_cmd_state_bind_ib(&sf, true, 0xA000ull, 64ull, 1u) == false);
+        assert(heap_cmd_state_bind_ib(&sf, true, 0xA000ull, 128ull, 1u) == true);  // offset changed
+        assert(heap_cmd_state_bind_ib(&sf, true, 0xA000ull, 128ull, 2u) == true);  // type changed
+
+        // Vertex buffer (slot + buf + offset + stride):
+        assert(heap_cmd_state_bind_vb(&sf, true, 0u, 0xB000ull, 0ull, 32u) == true);
+        assert(heap_cmd_state_bind_vb(&sf, true, 0u, 0xB000ull, 0ull, 32u) == false);
+        assert(heap_cmd_state_bind_vb(&sf, true, 0u, 0xB000ull, 0ull, 48u) == true);  // stride changed
+        assert(heap_cmd_state_bind_vb(&sf, true, 1u, 0xB000ull, 0ull, 48u) == true);  // different slot
+        assert(heap_cmd_state_bind_vb(&sf, true, 0u, 0xB000ull, 0ull, 48u) == false); // slot 0 still warm
+
+        // Graphics descriptor sets (per-slot dedup + dynamic offset tracking + layout invalidation):
+        uint32_t d0[2] = {256u, 512u}, d1[1] = {768u}, d1_chg[1] = {1024u};
+        assert(heap_cmd_state_bind_gsets(&sf, true, 0x3001ull, 0xD0ull, 2u, d0, 0xD1ull, 1u, d1) == 3u);
+        assert(heap_cmd_state_bind_gsets(&sf, true, 0x3001ull, 0xD0ull, 2u, d0, 0xD1ull, 1u, d1) == 0u);        // both skipped
+        assert(heap_cmd_state_bind_gsets(&sf, true, 0x3001ull, 0xD0ull, 2u, d0, 0xD1ull, 1u, d1_chg) == 2u);    // only set 1 dirty (dyn offset)
+        assert(heap_cmd_state_bind_gsets(&sf, true, 0x3001ull, 0xD2ull, 2u, d0, 0xD1ull, 1u, d1_chg) == 1u);    // only set 0 dirty
+        assert(heap_cmd_state_bind_gsets(&sf, true, 0x3002ull, 0xD2ull, 2u, d0, 0xD1ull, 1u, d1_chg) == 3u);    // layout changed -> both dirty
+        assert(heap_cmd_state_bind_cset(&sf, true, 0x4001ull, 0xE0ull) == true);
+        assert(heap_cmd_state_bind_cset(&sf, true, 0x4001ull, 0xE0ull) == false);
+        assert(heap_cmd_state_bind_cset(&sf, true, 0x4002ull, 0xE0ull) == true);
+
+        // Viewport, scissor, u32 dynamic state, partial invalidation, and full vkBeginCommandBuffer reset:
+        assert(heap_cmd_state_set_vp(&sf, true, 0.0f, 720.0f, 1280.0f, -720.0f, 0.0f, 1.0f) == true);
+        assert(heap_cmd_state_set_vp(&sf, true, 0.0f, 720.0f, 1280.0f, -720.0f, 0.0f, 1.0f) == false);
+        assert(heap_cmd_state_set_sc(&sf, true, 0, 0, 1280u, 720u) == true);
+        assert(heap_cmd_state_set_sc(&sf, true, 0, 0, 1280u, 720u) == false);
+        assert(heap_cmd_state_need_u32(&sf, true, HEAP_CS_DT, &sf.dt, 1u) == true);
+        assert(heap_cmd_state_need_u32(&sf, true, HEAP_CS_DT, &sf.dt, 1u) == false);
+        heap_cmd_state_invalidate_bits(&sf, HEAP_CS_DT);
+        assert(heap_cmd_state_need_u32(&sf, true, HEAP_CS_DT, &sf.dt, 1u) == true);
+
+        // Reset (vkBeginCommandBuffer / pass boundary) strictly invalidates ALL tracked state:
+        heap_cmd_state_reset(&sf);
+        assert(heap_cmd_state_bind_gpipe(&sf, true, 0x1002ull) == true);
+        assert(heap_cmd_state_bind_cpipe(&sf, true, 0x2002ull) == true);
+        assert(heap_cmd_state_bind_ib(&sf, true, 0xA000ull, 128ull, 2u) == true);
+        assert(heap_cmd_state_bind_vb(&sf, true, 0u, 0xB000ull, 0ull, 48u) == true);
+        assert(heap_cmd_state_bind_gsets(&sf, true, 0x3002ull, 0xD2ull, 2u, d0, 0xD1ull, 1u, d1_chg) == 3u);
+        assert(heap_cmd_state_bind_cset(&sf, true, 0x4002ull, 0xE0ull) == true);
+        assert(heap_cmd_state_set_vp(&sf, true, 0.0f, 720.0f, 1280.0f, -720.0f, 0.0f, 1.0f) == true);
+        assert(heap_cmd_state_set_sc(&sf, true, 0, 0, 1280u, 720u) == true);
+    }
+
+    // 14c. Low-FPS quick-press input latching (LARECOMP_INPUT_LATCH=1 default, rising-edge latch, 500 ms expiry):
+    {
+        assert(heap_input_latch_env_on(NULL) == true);
+        assert(heap_input_latch_env_on("") == true);
+        assert(heap_input_latch_env_on("1") == true);
+        assert(heap_input_latch_env_on("0") == false);
+
+        HeapInputLatch il = {0};
+        const uint64_t BTN_A_BIT = 1ull << 0;
+        const uint64_t BTN_B_BIT = 1ull << 1;
+        const uint64_t BTN_X_BIT = 1ull << 2;
+        const uint64_t MS_NS = 1000000ull;
+
+        // Quick tap (pressed at t=100 ms, released at t=120 ms) before guest poll at t=150 ms (50 ms 20-FPS frame):
+        heap_input_latch_update(&il, BTN_X_BIT, 100ull * MS_NS);
+        heap_input_latch_update(&il, 0ull, 120ull * MS_NS);
+        // Guest poll at t=150 ms STILL observes X, then next poll at t=200 ms observes released:
+        assert(heap_input_latch_consume(&il, 0ull, 150ull * MS_NS) == BTN_X_BIT);
+        assert(heap_input_latch_consume(&il, 0ull, 200ull * MS_NS) == 0ull);
+
+        // Simultaneous quick tap (A) + held button (B):
+        heap_input_latch_update(&il, BTN_A_BIT | BTN_B_BIT, 300ull * MS_NS);
+        heap_input_latch_update(&il, BTN_B_BIT, 315ull * MS_NS);  // A released, B still held
+        assert(heap_input_latch_consume(&il, BTN_B_BIT, 350ull * MS_NS) == (BTN_A_BIT | BTN_B_BIT));
+        assert(heap_input_latch_consume(&il, BTN_B_BIT, 400ull * MS_NS) == BTN_B_BIT); // B stays held, A cleared
+        heap_input_latch_update(&il, 0ull, 420ull * MS_NS);
+        assert(heap_input_latch_consume(&il, 0ull, 450ull * MS_NS) == 0ull);
+
+        // Exact 500 ms expiry boundary: dt == 500 ms observed, dt == 500 ms + 1 ns expired (never replays stale taps after freezes):
+        heap_input_latch_update(&il, BTN_A_BIT, 1000ull * MS_NS);
+        heap_input_latch_update(&il, 0ull, 1015ull * MS_NS);
+        assert(heap_input_latch_consume(&il, 0ull, 1500ull * MS_NS) == BTN_A_BIT);  // exactly 500 ms -> observed
+
+        heap_input_latch_update(&il, BTN_A_BIT, 2000ull * MS_NS);
+        heap_input_latch_update(&il, 0ull, 2015ull * MS_NS);
+        assert(heap_input_latch_consume(&il, 0ull, 2500ull * MS_NS + 1ull) == 0ull); // > 500 ms -> expired!
+
+        // Re-pressing refreshes timestamp so a fresh tap isn't poisoned by an old press:
+        heap_input_latch_update(&il, BTN_B_BIT, 3000ull * MS_NS);
+        heap_input_latch_update(&il, 0ull, 3010ull * MS_NS);
+        heap_input_latch_update(&il, BTN_B_BIT, 3400ull * MS_NS);
+        heap_input_latch_update(&il, 0ull, 3410ull * MS_NS);
+        assert(heap_input_latch_consume(&il, 0ull, 3700ull * MS_NS) == BTN_B_BIT);
+
+        // Reset clears pending latches cleanly (e.g. overlay menu open / reboot):
+        heap_input_latch_update(&il, BTN_X_BIT, 4000ull * MS_NS);
+        heap_input_latch_update(&il, 0ull, 4010ull * MS_NS);
+        heap_input_latch_reset(&il, 0ull);
+        assert(heap_input_latch_consume(&il, 0ull, 4050ull * MS_NS) == 0ull);
+    }
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/1700/800 + font_full_upload + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands, snap_large)\n");
     return 0;
 }

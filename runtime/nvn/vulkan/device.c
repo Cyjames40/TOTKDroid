@@ -1444,9 +1444,13 @@ static void create_swapchain(void) {
     }
 }
 
+#ifdef __ANDROID__
+static void late_discard_locked(void);
+#endif
 static void recreate_swapchain(void) {
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 0);  // (freeze watchdog: vkDeviceWaitIdle waits for all the GPU's work)
+    late_discard_locked();
 #endif
     vkDeviceWaitIdle(g_vk.dev);
     create_swapchain();
@@ -1526,6 +1530,7 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
     android_frame_rate(aw);
     if (aw == surface_aw && !surface_lost) return true;
     WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 1);  // (freeze watchdog)
+    late_discard_locked();
     vkDeviceWaitIdle(g_vk.dev);
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vk_rp_forget_view(g_vk.sc_views[i]), vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
     prerot_release();
@@ -1544,8 +1549,11 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
 
 // ================================================================== frames (start screen and game)
 // Acquire semaphores rotate per frame in flight; a slot is reused once the submission that waited on it is done.
-#define FRAMES 3
-static VkSemaphore acquire_sem[FRAMES], done_sem[VK_MAX_SWAP_IMAGES];
+// 6 slots (up from 3) so S2NFG presenting 2 frames per real frame still keeps 3 full real frames of semaphore headroom
+// and never stalls the render thread in vk_wait_seq(slot_seq[slot]).
+#define FRAMES 6
+static VkSemaphore acquire_sem[FRAMES], done_sem[VK_MAX_SWAP_IMAGES][2];
+static uint8_t done_sem_idx[VK_MAX_SWAP_IMAGES];
 static uint64_t slot_seq[FRAMES];
 static int slot;
 
@@ -1572,18 +1580,61 @@ typedef struct { uint32_t image; VkSemaphore acquired; bool ok; } Frame;
 static Frame cur_frame;
 #ifdef __ANDROID__
 static void late_flush(void);
+static bool late_take_canceled(uint32_t *out_img, VkSemaphore *out_sem);
+#endif
+
+static void vk_frame_start_render(const float clear[4]) {
+    VkCommandBuffer cb = vk_cmd();
+    image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_vk.sc_views[cur_frame.image],
+                                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                    .clearValue.color.float32 = {clear[0], clear[1], clear[2], clear[3]}};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
+                          .colorAttachmentCount = 1, .pColorAttachments = &ca};
+    vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+    VkViewport vp = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
+    VkRect2D sc = {{0, 0}, g_vk.sc_extent};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vk_state_forget();
+    cur_frame.ok = true;
+}
+
+#ifdef __ANDROID__
+// Non-blocking swapchain image acquisition for optional extrapolated S2NFG frames:
+// returns false immediately (without stalling the render thread or recreating the swapchain) if all acquire slots or
+// swapchain images are currently busy, allowing the caller to skip recording S2NFG compute passes altogether.
+static bool vk_frame_acquire_nonblock(void) {
+    cur_frame.ok = false;
+    if (!g_vk.swapchain || !android_surface_ready()) return false;
+    int next_slot = (slot + 1) % FRAMES;
+    if (slot_seq[next_slot] && vk_completed_seq() < slot_seq[next_slot]) return false;
+    if (!acquire_sem[next_slot]) acquire_sem[next_slot] = binary_semaphore();
+    uint32_t img = 0;
+    // Short 0.5 ms timeout avoids spurious VK_NOT_READY while keeping worst-case wait non-blocking.
+    VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, 500000ull, acquire_sem[next_slot], VK_NULL_HANDLE, &img);
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return false;
+    slot = next_slot;
+    cur_frame.image = img;
+    cur_frame.acquired = acquire_sem[slot];
+    slot_seq[slot] = vk_pending_seq();
+    return true;
+}
 #endif
 
 // Acquire the next window image and begin rendering into it (cleared to `clear`). Returns false when there is
 // nothing to draw into (minimised window).
 bool vk_frame_begin(const float clear[4]) {
     cur_frame.ok = false;
-#ifdef __ANDROID__
-    late_flush();
-#endif
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
-    if (!w || !h) return false;  // minimised
+    if (!w || !h) {
+#ifdef __ANDROID__
+        late_flush();
+#endif
+        return false;  // minimised
+    }
 #ifdef __ANDROID__
     if (!android_surface_ready()) return false;
 #endif
@@ -1597,12 +1648,26 @@ bool vk_frame_begin(const float clear[4]) {
     int sw = w, sh = h;
     bool b_flip = false;
 #endif
-    if (!g_vk.swapchain || b_flip || (uint32_t)sw != g_vk.sc_extent.width || (uint32_t)sh != g_vk.sc_extent.height)
+    if (!g_vk.swapchain || b_flip || (uint32_t)sw != g_vk.sc_extent.width || (uint32_t)sh != g_vk.sc_extent.height) {
+#ifdef __ANDROID__
+        late_flush();
+#endif
         recreate_swapchain();
+    }
     if (!g_vk.swapchain) return false;
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
     if (trace) LOG("[vk] frame begin %dx%d (swapchain %ux%u)\n", w, h, g_vk.sc_extent.width, g_vk.sc_extent.height);
+#ifdef __ANDROID__
+    // If an extrapolated S2NFG frame is still waiting to be presented when this real frame arrives, immediately cancel
+    // that pending generated frame and reuse its already-acquired swapchain image (zero present stall, zero acquire wait).
+    if (late_take_canceled(&cur_frame.image, &cur_frame.acquired)) {
+        vk_frame_start_render(clear);
+        return true;
+    }
+    late_flush();
+    if (!g_vk.swapchain) return false;
+#endif
     slot = (slot + 1) % FRAMES;
     if (!acquire_sem[slot]) acquire_sem[slot] = binary_semaphore();
 #ifdef __ANDROID__
@@ -1649,20 +1714,7 @@ bool vk_frame_begin(const float clear[4]) {
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { LOG("[vk] acquire failed: %d\n", r); return false; }
     cur_frame.acquired = acquire_sem[slot];
     slot_seq[slot] = vk_pending_seq();
-    VkCommandBuffer cb = vk_cmd();
-    image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_vk.sc_views[cur_frame.image],
-                                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                                    .clearValue.color.float32 = {clear[0], clear[1], clear[2], clear[3]}};
-    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
-                          .colorAttachmentCount = 1, .pColorAttachments = &ca};
-    vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
-    VkViewport vp = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
-    VkRect2D sc = {{0, 0}, g_vk.sc_extent};
-    vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdSetScissor(cb, 0, 1, &sc);
-    cur_frame.ok = true;
+    vk_frame_start_render(clear);
     return true;
 }
 
@@ -1684,6 +1736,7 @@ void vk_frame_resume(void) {
     VkRect2D sc = {{0, 0}, g_vk.sc_extent};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
+    vk_state_forget();
 }
 
 VkExtent2D vk_frame_extent(void) { return g_vk.sc_extent; }
@@ -1717,8 +1770,10 @@ static struct {
     pthread_cond_t cv;
     bool started, on;
     uint32_t img;
+    VkSwapchainKHR sc;
+    VkSemaphore sem;
     uint64_t hold, seq, n;  // hold: ns after the game's frame is done; seq: the game's frame; n: counts them
-    uint64_t given, early;  // when it was handed over; how many the render thread had to present itself, with no gap
+    uint64_t given, early;  // when it was handed over; how many were canceled because the game's next frame arrived first
     VkResult r;             // the last one's, for the render thread
 } late = {.m = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
 static uint64_t g_present_late;  // the next vk_frame_end's frame goes to it, this long after the game's
@@ -1726,9 +1781,25 @@ static uint64_t last_present_seq;
 
 void vk_queue_lock(bool lock) { lock ? pthread_mutex_lock(&late.m) : pthread_mutex_unlock(&late.m); }
 
+static void late_discard_locked(void) {
+    if (!late.started) return;
+    pthread_mutex_lock(&late.m);
+    if (late.on) {
+        late.on = false;
+        late.n++;
+    }
+    late.sc = VK_NULL_HANDLE;
+    late.sem = VK_NULL_HANDLE;
+    pthread_mutex_unlock(&late.m);
+}
+
 static void late_present(void) {  // (with late.m)
+    if (!late.on || !late.sc || late.sc != g_vk.swapchain || !late.sem) {
+        late.on = false;
+        return;
+    }
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
-                           .pWaitSemaphores = &done_sem[late.img], .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &late.img};
+                           .pWaitSemaphores = &late.sem, .swapchainCount = 1, .pSwapchains = &late.sc, .pImageIndices = &late.img};
     late.r = vkQueuePresentKHR(g_vk.queue, &pi);
     if (late.r == VK_SUCCESS || late.r == VK_SUBOPTIMAL_KHR) {
         g_presented_images++;
@@ -1765,7 +1836,25 @@ static void *late_main(void *arg) {
     return NULL;
 }
 
-// (render thread) the generated frame still waiting, now: before the swapchain is used again
+// (render thread) cancel any pending generated frame and hand its already-acquired swapchain image + completion
+// semaphore directly to the arriving real frame so the render thread never stalls behind a stale generated present.
+static bool late_take_canceled(uint32_t *out_img, VkSemaphore *out_sem) {
+    if (!late.started) return false;
+    pthread_mutex_lock(&late.m);
+    bool ok = late.on && late.sc == g_vk.swapchain && late.sem != VK_NULL_HANDLE &&
+              late.r != VK_ERROR_OUT_OF_DATE_KHR && late.r != VK_ERROR_SURFACE_LOST_KHR;
+    if (ok) {
+        *out_img = late.img;
+        *out_sem = late.sem;
+        late.on = false;
+        late.n++;
+        late.early++;
+    }
+    pthread_mutex_unlock(&late.m);
+    return ok;
+}
+
+// (render thread) drain any pending generated frame (only used on window resize/minimize/swapchain error)
 static void late_flush(void) {
     if (!late.started) return;
     pthread_mutex_lock(&late.m);
@@ -1777,7 +1866,7 @@ static void late_flush(void) {
     else if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost = true;
 }
 
-static bool late_give(uint32_t img, uint64_t hold) {
+static bool late_give(uint32_t img, uint64_t hold, VkSemaphore sem) {
     if (!late.started) {
         pthread_t th;
         if (pthread_create(&th, NULL, late_main, NULL)) return false;
@@ -1785,8 +1874,9 @@ static bool late_give(uint32_t img, uint64_t hold) {
         late.started = true;
     }
     pthread_mutex_lock(&late.m);
-    late.img = img, late.hold = hold, late.seq = last_present_seq, late.given = plat_now_ns(), late.n++, late.on = true;
-    if (late.n % 1800 == 0) LOG("[s2nfg] of the last 1800 generated frames, %llu had no time left before the game's next\n", (unsigned long long)late.early), late.early = 0;
+    late.img = img, late.sc = g_vk.swapchain, late.sem = sem;
+    late.hold = hold, late.seq = last_present_seq, late.given = plat_now_ns(), late.n++, late.on = true;
+    if (late.n % 1800 == 0) LOG("[s2nfg] of the last 1800 generated frames, %llu were canceled before the game's next\n", (unsigned long long)late.early), late.early = 0;
     pthread_cond_signal(&late.cv);
     pthread_mutex_unlock(&late.m);
     return true;
@@ -1828,16 +1918,19 @@ void vk_frame_end(const char *shot_path) {
     } else
 #endif
     image_barrier(cb, g_vk.sc_images[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-    if (!done_sem[img]) done_sem[img] = binary_semaphore();
+    vk_state_forget();
+    done_sem_idx[img] ^= 1u;
+    VkSemaphore sig_sem = done_sem[img][done_sem_idx[img]];
+    if (!sig_sem) sig_sem = done_sem[img][done_sem_idx[img]] = binary_semaphore();
     uint64_t seq = vk_pending_seq();
-    vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
+    vk_submit_extra(cur_frame.acquired, sig_sem, VK_NULL_HANDLE);
 #ifdef __ANDROID__
     uint64_t hold = g_present_late;
     g_present_late = 0;
-    if (hold && late_give(img, hold)) { cur_frame.ok = false; return; }
+    if (hold && late_give(img, hold, sig_sem)) { cur_frame.ok = false; return; }
     last_present_seq = seq;
 #endif
-    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img],
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &sig_sem,
                            .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
 #ifdef __ANDROID__
     uint64_t trace_start = vk_timing_trace_on() ? SDL_GetTicksNS() : 0;
@@ -1991,7 +2084,6 @@ void backend_present(NvnTexture *t) {
     // interval (FIFO shows each at least a refresh)
     TexBackend *after = NULL;
     uint64_t after_hold = 0;
-    late_flush();
     {
         extern int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]);
         extern double framegen_refresh_s(void);
@@ -2136,13 +2228,18 @@ void backend_present(NvnTexture *t) {
 #endif
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
 #ifdef __ANDROID__
-        if (after) vk_nfg_record();  // (its GPU work, behind the game's frame)
-        if (after && vk_frame_begin(black)) {  // S2NFG's frame, half the game's interval after the game's own
-            cb = vk_cmd();
-            vk_present_draw(cb, after, g_fg_layout[0], g_fg_layout[1], g_fg_layout[2], g_fg_layout[3], g_fg_pv);
-            menu_render_again((void *)cb);
-            g_present_late = after_hold ? after_hold : 1;
-            vk_frame_end(NULL);
+        if (after) {
+            if (vk_frame_acquire_nonblock()) {  // non-blocking acquire: never stall the render thread for a generated frame
+                vk_nfg_record();                // (its GPU work, behind the game's frame, outside any render pass)
+                vk_frame_start_render(black);
+                cb = vk_cmd();
+                vk_present_draw(cb, after, g_fg_layout[0], g_fg_layout[1], g_fg_layout[2], g_fg_layout[3], g_fg_pv);
+                menu_render_again((void *)cb);
+                g_present_late = after_hold ? after_hold : 1;
+                vk_frame_end(NULL);
+            } else {
+                vk_nfg_cancel();
+            }
         }
 #endif
     } else {

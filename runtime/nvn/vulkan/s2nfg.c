@@ -333,26 +333,30 @@ static bool ready(void) {
 }
 
 // The work size, and what is kept at it: for the scene whose depth is iw x ih. The network was made for 640x360, and the
-// training frames are at it; without them the depth is kept at its own size (at most NW x NH) and follows the Internal
-// resolution: at 640x360 the outlines of near things were steps of 4 pixels in a 2400x1080 picture (POCO, 2026-12-21)
+// training frames are at it; without them the depth is kept at its own size (at most cap_w x NH, where LARECOMP_S2NFG_MAX_WORK_W
+// defaults to 640 on placed-8GB / low-RAM devices for ~2.3x less compute and ~10-12 MB less VRAM, or 0 for uncapped 1280x544)
 static bool sized(uint32_t iw, uint32_t ih) {
-    enum { NW = 1280, NH = 544 };
     static bool native;
+    static uint32_t max_work_w = UINT32_MAX;
     uint32_t ww = S.ww, wh = S.wh;
+    if (max_work_w == UINT32_MAX) {
+        extern bool vk_low_ram(void);
+        max_work_w = heap_s2nfg_max_work_w(vk_placed_tight_ram(), vk_low_ram(), getenv("LARECOMP_S2NFG_MAX_WORK_W"));
+    }
     if (!S.a) {
         const char *e = getenv("LARECOMP_S2NFG_SIZE"), *w8 = getenv("LARECOMP_S2NFG_WEIGHTS"), *npu = getenv("LARECOMP_S2NFG_NPU");
         unsigned w = 0, h = 0;
         ww = 640, wh = 360;
         if (e && sscanf(e, "%ux%u", &w, &h) == 2 && w >= 64 && h >= 64 && w <= 1920 && h <= 1088) ww = (w + 7) & ~7u, wh = (h + 7) & ~7u;
         else native = !(w8 && *w8) && !(npu && atoi(npu)) && !S.dump_left;
-        VkDeviceSize px = native ? NW * NH : (VkDeviceSize)ww * wh;
+        uint32_t alloc_w = max_work_w ? max_work_w : (uint32_t)HEAP_S2NFG_NATIVE_MAX_W;
+        if (native && max_work_w > 0)
+            LOG("[s2nfg] work grid capped <= %upx (LARECOMP_S2NFG_MAX_WORK_W)\n", max_work_w);
+        VkDeviceSize px = native ? (VkDeviceSize)alloc_w * HEAP_S2NFG_NATIVE_MAX_H : (VkDeviceSize)ww * wh;
         if (!buffer_new(px * 8, &S.a, &S.amem) || !buffer_new(px * 4, &S.b, &S.bmem) || !buffer_new(256, &S.k, &S.kmem))
             return fail("out of memory for its buffers");
     }
-    if (native) {
-        double k = fmin(1, fmin((double)NW / iw, (double)NH / ih));
-        ww = ((uint32_t)(iw * k) + 7) & ~7u, wh = ((uint32_t)(ih * k) + 7) & ~7u;
-    }
+    if (native) heap_s2nfg_work_grid(iw, ih, max_work_w, &ww, &wh);
     if (ww != S.ww || wh != S.wh) {
         static int told;
         if (told++ < 20) LOG("[s2nfg] work size %ux%u (the scene's depth: %ux%u)\n", ww, wh, iw, ih);
@@ -466,6 +470,7 @@ bool vk_nfg_capture(void) {
     vkCmdPushConstants(cb, S.cpl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cb, S.ww / 8, S.wh / 8, 1);
     vk_full_barrier(cb);
+    vk_state_forget();
     c->view = s->view, c->vp = s->vp, c->zo = s->zero_one, c->yup = s->yup, c->cap = true, c->sep = false;
     return true;
 }
@@ -620,6 +625,7 @@ static void pass(VkCommandBuffer cb, VkPipeline p, const NfgPc *pc, Rec *n, Rec 
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, S.mpl, 0, 1, &ds, 0, NULL);
     vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
     vk_full_barrier(cb);
+    vk_state_forget();
 }
 
 static int none(int why) {
@@ -742,7 +748,7 @@ static int generate(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint6
 #endif
     // (one image a refresh: 30 fps on 60 Hz leaves room for one more, 45 doesn't; device.c asks for a faster refresh.
     // With LARECOMP_S2NFG_TARGET_FPS <= 30, enforce true output-rate cadence gate across real + generated presents:
-    // skip whenever dt < 42.0 ms or (now - last_present_ns) < (target_interval_ns - 2 ms) or over target FPS budget,
+    // skip whenever dt < 38.0 ms or (now - last_present_ns) < (target_interval_ns - 2 ms) or over target FPS budget,
     // emitting at most 1 fill frame per real frame with clamped extrapolation alpha <= 0.50.)
     if (!heap_s2nfg_should_generate_paced(dt, vsync_ns, tfps, after, now_ns, &cad, &alpha, &calc_hold, &no_room)) {
         if (no_room) S.no_room = 1;
@@ -781,6 +787,14 @@ static int generate(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint6
     S.generating = 1;
     S.gens++;
     return 1;
+}
+
+void vk_nfg_cancel(void) {
+    if (P.on) {
+        P.on = false;
+        if (S.gens > 0) S.gens--;
+        S.none[NG_ROOM]++;
+    }
 }
 
 // The generated frame's GPU work. In extrapolation it is recorded after the game's own frame was presented (device.c), so

@@ -14,6 +14,7 @@
 #include "../hle.h"
 #include "../nvn/nvn.h"
 #include "../nvn/renderer.h"
+#include "../nvn/vulkan/heap_vb_policy.h"
 #include "../settings.h"
 #include "../input_bind.h"
 
@@ -42,6 +43,9 @@ static bool host_test;  // (then a real controller is left out: the player's own
 
 static int held_key(int sc) { return sc > 0 && sc < SDL_SCANCODE_COUNT && (keys_down[sc] || test_keys[sc]); }
 
+static void input_latch_note(void);
+static void input_latch_clear(void);
+
 // Through the bindings (runtime/hle/bindings.c: g_bind_key), read on every key event, so a rebind applies at once.
 static void recompute_keyboard(void) {
     uint64_t b = 0;
@@ -52,6 +56,7 @@ static void recompute_keyboard(void) {
     key_ly = (held_key(g_bind_key[BIND_LS_UP]) - held_key(g_bind_key[BIND_LS_DOWN])) * 32767;
     key_rx = (held_key(g_bind_key[BIND_RS_RIGHT]) - held_key(g_bind_key[BIND_RS_LEFT])) * 32767;
     key_ry = (held_key(g_bind_key[BIND_RS_UP]) - held_key(g_bind_key[BIND_RS_DOWN])) * 32767;
+    input_latch_note();
 }
 
 // Controller buttons (and the triggers as buttons) -> Switch buttons through g_bind_pad; the sticks stay the sticks.
@@ -74,6 +79,7 @@ static void recompute_pad(void) {
         last_host = host;
     }
     pad_buttons = b;
+    input_latch_note();
     if (!npads || host_test) { pad_lx = test_lx, pad_ly = test_ly, pad_rx = pad_ry = 0; return; }
     int32_t ax[4] = {0};  // each stick axis: the controller holding it furthest
     for (int p = 0; p < npads; p++) {
@@ -107,6 +113,7 @@ static void recompute_pad(void) {
 void input_reset(void) {
     memset(keys_down, 0, sizeof keys_down);
     recompute_keyboard();
+    input_latch_clear();
 }
 
 volatile int g_debug_frame_request;  // F9: dump the next frame's passes (build/pass_*.png) + draw log
@@ -422,10 +429,10 @@ static void host_test_frame(uint64_t frame) {
     }
 }
 
-static void input_latch_frame(void);  // (below fill_state's TOUCH_* definitions)
+static bool input_latch_on(void);  // (below fill_state's TOUCH_* definitions)
 static uint64_t g_pad_obj;
 volatile int g_inject_plus;  // frames to hold Plus for the game (movie.c: A/B skip a skippable movie)
-RT_ON_RESET(input_reboot_reset) { g_pad_obj = 0; g_inject_plus = 0; }  // (reboot: the controller object was guest memory)
+RT_ON_RESET(input_reboot_reset) { g_pad_obj = 0; g_inject_plus = 0; input_latch_clear(); }  // (reboot: the controller object was guest memory)
 void input_frame(uint64_t frame) {
     if (g_pad_obj && getenv("LARECOMP_DUMP_PAD") && frame % 600 == 0) {
         const uint8_t *m = (const uint8_t *)(uintptr_t)(g_pad_obj - 0x98);
@@ -443,7 +450,7 @@ void input_frame(uint64_t frame) {
     extern void watch_arm(void);
     watch_arm();
     host_test_frame(frame);
-    input_latch_frame();
+    (void)input_latch_on();  // log once at startup when quick-press latching is active
     const char *spec = getenv("LARECOMP_INPUT");
     if (!spec) return;
     static const char *const names[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK", "L", "R", "ZL", "ZR", "PLUS",
@@ -506,23 +513,37 @@ static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -
 
 // NpadFullKeyState / NpadHandheldState / NpadJoy*State share this layout (0x28 bytes):
 // {int64 sampling, u64 buttons, AnalogStick L {x,y}, AnalogStick R {x,y}, u32 attributes}
-// The host's input (keys, controllers, the on-screen controls) as the game's polls see it: read once a presented frame
-// (input_frame), so every poll of a frame - TOTK polls several times a frame - sees the same buttons, as the scripted
-// input always was. Read live, a touch landing mid-frame was "no menu" to the part of the frame that draws the world and
-// "menu" to the part that captures it for the menu's blurred background: the weapon wheel opened over black (#76, only
-// with a player's touch, never with LARECOMP_INPUT) - or so it seemed: latched, 3 of 11 openings were still black
-// (2026-11-23), so it is off by default. LARECOMP_INPUT_LATCH=1: latched.
-static _Atomic uint64_t latch_b;
-static _Atomic int32_t latch_lx, latch_ly, latch_rx, latch_ry;
-static void input_latch_frame(void) {  // (input_frame: once a presented frame, on the game's thread)
-    latch_b = key_buttons | pad_buttons | TOUCH_BUTTONS;
-    latch_lx = key_lx + pad_lx + TOUCH_LX, latch_ly = key_ly + pad_ly + TOUCH_LY;
-    latch_rx = key_rx + pad_rx + TOUCH_RX, latch_ry = key_ry + pad_ry + TOUCH_RY;
-}
+// Low-FPS quick-press input latching (LARECOMP_INPUT_LATCH=1, default 1):
+// When a keyboard/gamepad/touch button transitions 0 -> 1 between two guest GetNpadState polls, latch that rising edge
+// so rapid dodge/parry/jump taps released before a 16-24 FPS frame finishes are still observed by the next guest poll.
+// Stale latched presses expire after 500 ms so freezes/compile stalls never replay old taps.
+static pthread_mutex_t latch_mu = PTHREAD_MUTEX_INITIALIZER;
+static HeapInputLatch g_input_latch;
 static bool input_latch_on(void) {
     static int on = -1;
-    if (on < 0) on = getenv("LARECOMP_INPUT_LATCH") && atoi(getenv("LARECOMP_INPUT_LATCH")) != 0;
-    return on;
+    if (on < 0) {
+        on = heap_input_latch_env_on(getenv("LARECOMP_INPUT_LATCH")) ? 1 : 0;
+        if (on) LOG("[input] quick-press input latching enabled (500 ms expiry, LARECOMP_INPUT_LATCH=1)\n");
+    }
+    return on != 0;
+}
+static void input_latch_note(void) {
+    if (!input_latch_on()) return;
+    uint64_t live = menu_input_captured() ? 0ull : (key_buttons | pad_buttons | TOUCH_BUTTONS);
+    uint64_t now = SDL_GetTicksNS();
+    pthread_mutex_lock(&latch_mu);
+    heap_input_latch_update(&g_input_latch, live, now);
+    pthread_mutex_unlock(&latch_mu);
+}
+static void input_latch_clear(void) {
+    uint64_t live = menu_input_captured() ? 0ull : (key_buttons | pad_buttons | TOUCH_BUTTONS);
+    pthread_mutex_lock(&latch_mu);
+    heap_input_latch_reset(&g_input_latch, live);
+    pthread_mutex_unlock(&latch_mu);
+}
+void input_note_touch_buttons(uint64_t buttons) {
+    (void)buttons;
+    input_latch_note();
 }
 static void fill_state(Cpu *c) {
     uint8_t *s = (uint8_t *)(uintptr_t)c->x[0];
@@ -542,18 +563,26 @@ static void fill_state(Cpu *c) {
         LOG("[input] watching controller object %llx\n", c->x[1] - 8);
     }
     bool menu = menu_input_captured();  // the overlay menu / name entry has the controls (typing there isn't for the game)
-    bool latch = input_latch_on();
-    uint64_t b = menu ? script_buttons : (latch ? latch_b : key_buttons | pad_buttons | TOUCH_BUTTONS) | script_buttons;
+    uint64_t live_b = menu ? 0ull : (key_buttons | pad_buttons | TOUCH_BUTTONS);
+    uint64_t b = live_b;
+    if (input_latch_on()) {
+        uint64_t now = SDL_GetTicksNS();
+        pthread_mutex_lock(&latch_mu);
+        if (menu) heap_input_latch_reset(&g_input_latch, 0ull);
+        else b = heap_input_latch_consume(&g_input_latch, live_b, now);
+        pthread_mutex_unlock(&latch_mu);
+    }
+    b |= script_buttons;
     {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
         extern uint64_t renderer_present_count(void);
         static uint64_t until;
         if (g_inject_plus > 0) { until = renderer_present_count() + 10; g_inject_plus = 0; }
         if (renderer_present_count() < until) b |= 1ull << BTN_PLUS;
     }
-    int32_t lx = clamp_axis((menu ? 0 : latch ? latch_lx : key_lx + pad_lx + TOUCH_LX) + script_lx);
-    int32_t ly = clamp_axis((menu ? 0 : latch ? latch_ly : key_ly + pad_ly + TOUCH_LY) + script_ly);
-    int32_t rx = clamp_axis((menu ? 0 : latch ? latch_rx : key_rx + pad_rx + TOUCH_RX) + script_rx);
-    int32_t ry = clamp_axis((menu ? 0 : latch ? latch_ry : key_ry + pad_ry + TOUCH_RY) + script_ry);
+    int32_t lx = clamp_axis((menu ? 0 : key_lx + pad_lx + TOUCH_LX) + script_lx);
+    int32_t ly = clamp_axis((menu ? 0 : key_ly + pad_ly + TOUCH_LY) + script_ly);
+    int32_t rx = clamp_axis((menu ? 0 : key_rx + pad_rx + TOUCH_RX) + script_rx);
+    int32_t ry = clamp_axis((menu ? 0 : key_ry + pad_ry + TOUCH_RY) + script_ry);
     // stick directions also appear as buttons (bits 16-23)
     if (lx < -16000) b |= 1ull << 16;
     if (ly > 16000) b |= 1ull << 17;
