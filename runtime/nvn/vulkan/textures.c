@@ -679,7 +679,7 @@ static pthread_mutex_t dead_lock = PTHREAD_MUTEX_INITIALIZER;
 #define DEAD_UNLOCK() ((void)0)
 #endif
 
-static _Atomic uint32_t g_ds_inval_gen = 1;
+static uint32_t g_ds_inval_gen = 1;
 uint32_t vk_ds_inval_gen(void) { return __atomic_load_n(&g_ds_inval_gen, __ATOMIC_ACQUIRE); }
 
 void vk_collect_dead(void) {
