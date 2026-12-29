@@ -30,7 +30,7 @@
 #include "watchdog.h"
 #include "heap_vb_policy.h"
 
-enum { REQ_EXEC, REQ_PRESENT, REQ_FENCE, REQ_TEXREG };
+enum { REQ_EXEC, REQ_PRESENT, REQ_FENCE, REQ_TEXREG, REQ_TEXFLUSH };
 static void snap_buf_put(uint8_t *b);  // (below: a list copy's buffer back to the pool)
 typedef struct { int type; uint64_t a; void *p; uint64_t id; } Req;
 
@@ -97,7 +97,7 @@ bool vk_async_next_is_exec(void) {
     for (uint64_t idx = q_head + 1; idx < q_tail; idx++) {
         int t = q[idx % QN].type;
         if (t == REQ_EXEC) { yes = true; break; }
-        if (t == REQ_TEXREG || t == REQ_FENCE) continue;
+        if (t == REQ_TEXREG || t == REQ_FENCE || t == REQ_TEXFLUSH) continue;
         break;
     }
     pthread_mutex_unlock(&q_lock);
@@ -156,7 +156,9 @@ static void *render_main(void *arg) {
         uint64_t t0 = plat_now_ns(), cpu0 = cpu_timing ? render_cpu_ns() : 0;
         extern void vk_tl(const char *what, uint64_t a, uint64_t b);  // (exec.c: LARECOMP_FRAME_TIMELINE)
         extern void nvn_texreg_apply(void *batch);  // (objects.c)
+        extern void vk_font_atlas_apply_flush(void *pkt);  // (textures.c)
         if (r.type == REQ_TEXREG) nvn_texreg_apply(r.p);
+        else if (r.type == REQ_TEXFLUSH) vk_font_atlas_apply_flush(r.p);
         else {
             vk_tl(r.type == REQ_EXEC ? "render: list start" : r.type == REQ_PRESENT ? "render: present start" : "render: fence", r.id, 0);
             if (r.type == REQ_EXEC) { vk_execute_now(r.a); snap_buf_put(r.p); }  // (r.p: the list copy, vk_async_execute)
@@ -536,6 +538,14 @@ uint64_t vk_async_fence(uint64_t guest_sync) {
     uint64_t id = push(REQ_FENCE, guest_sync, NULL);
     pthread_mutex_unlock(&p_lock);
     return id;
+}
+
+void vk_async_texflush(void *pkt) {
+    if (!pkt) return;
+    pthread_mutex_lock(&p_lock);
+    push_texregs();
+    push(REQ_TEXFLUSH, 0, pkt);
+    pthread_mutex_unlock(&p_lock);
 }
 #else
 typedef int vk_async_unused;  // (Android only)

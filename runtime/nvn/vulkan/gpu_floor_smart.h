@@ -91,10 +91,15 @@ static inline bool gpufloor_smart_update(GpuFloorSmart *s, uint64_t now_ns, uint
         int therm3_cap_mc = max_temp_mc < GPUFLOOR_THERM3_MAX_BATT_MC ? max_temp_mc : GPUFLOOR_THERM3_MAX_BATT_MC;
         bool hard_temp = batt_temp_mc >= max_temp_mc;
         bool hard_pm = therm_status >= GPUFLOOR_THERM_STATUS_HOT;
-        // At thermal 3 (SEVERE), allow gentle floor recovery while battery temp < 42.5 C (so Adreno 730 does not
-        // lock at 285-317 MHz at 39.5 C); hard-disable at thermal >= 4, batt >= 43.0 C, or thermal 3 with batt >= 42.5 C.
-        bool soft_pm = therm_status >= GPUFLOOR_THERM_STATUS_SOFT || headroom_milli >= GPUFLOOR_HEADROOM_HOT_MILLI;
-        bool soft_hot = soft_pm && (batt_temp_mc < 0 || batt_temp_mc >= therm3_cap_mc);
+        // When real battery temperature is available (batt_temp_mc >= 0), headroom_milli (which S22 PowerManager
+        // reports as 1.00 even at 39.6 C) must NEVER override the batt < 42.5 C && thermal <= 3 recovery rule:
+        //   - Hard-disable at thermal >= 4 (CRITICAL) or batt >= max_temp_mc (43.0 C).
+        //   - At thermal 3 (SEVERE), allow floor recovery while batt < 42.5 C; gate off once batt >= 42.5 C.
+        //   - Only fall back to headroom_milli >= 1000 when battery temperature is unavailable (batt_temp_mc < 0).
+        bool soft_hot = batt_temp_mc >= 0
+                            ? (therm_status >= GPUFLOOR_THERM_STATUS_SOFT && batt_temp_mc >= therm3_cap_mc)
+                            : (therm_status >= GPUFLOOR_THERM_STATUS_SOFT ||
+                               headroom_milli >= GPUFLOOR_HEADROOM_HOT_MILLI);
         if (!s->temp_hot) {
             if (hard_temp || hard_pm || soft_hot) s->temp_hot = true;
         } else {
@@ -102,8 +107,10 @@ static inline bool gpufloor_smart_update(GpuFloorSmart *s, uint64_t now_ns, uint
             int therm3_cool_mc = therm3_cap_mc > GPUFLOOR_TEMP_HYST_MC ? therm3_cap_mc - GPUFLOOR_TEMP_HYST_MC : 0;
             bool cool_hard = (batt_temp_mc < 0 || batt_temp_mc <= cool_mc) &&
                              (therm_status < 0 || therm_status < GPUFLOOR_THERM_STATUS_HOT);
-            bool cool_soft = (!soft_pm && (headroom_milli < 0 || headroom_milli <= GPUFLOOR_HEADROOM_COOL_MILLI)) ||
-                             (batt_temp_mc >= 0 && batt_temp_mc <= therm3_cool_mc);
+            bool cool_soft = batt_temp_mc >= 0
+                                 ? (therm_status < GPUFLOOR_THERM_STATUS_SOFT || batt_temp_mc <= therm3_cool_mc)
+                                 : (therm_status < GPUFLOOR_THERM_STATUS_SOFT &&
+                                    (headroom_milli < 0 || headroom_milli <= GPUFLOOR_HEADROOM_COOL_MILLI));
             if (cool_hard && cool_soft) s->temp_hot = false;
         }
     }

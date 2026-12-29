@@ -182,19 +182,30 @@ typedef struct TexBackend {
     uint64_t last_seq;       // last pending submission sequence that referenced this texture (fence-safe eviction)
     uint64_t validated_frame; // per-frame validation epoch (vk_tex_validation_epoch(); 0 = invalidated by write/RT/copy/resize)
     uint64_t font_slice_hash[16]; // 16-slice hashes for non-linear dynamic CPU-written font glyph atlases
-    uint64_t font_band_hash[64];  // 64-band even-row NEON hashes for guarded linear glyph atlases
-    uint64_t *font_band_odd_hash; // 64-band odd-row NEON hashes (512 B, allocated on guarded linear glyph atlases)
-    uint64_t font_band_odd_frame; // last frame the 60-frame odd-row parity check ran
+    uint64_t font_band_hash[64];  // legacy 64-band even-row hashes (retained for compatibility)
+    uint64_t (*font_band_phase_hash)[64]; // 8x64 rotating-phase NEON hashes (4 KB, allocated only on guarded linear glyph atlases)
+    uint64_t *font_band_odd_hash; // unused when font_band_phase_hash active (freed on destroy)
+    uint64_t font_band_odd_frame; // last frame the 60-frame flush-hooked safety check ran
+    uint64_t font_checked_list;   // last exec command-list generation that validated this glyph atlas
+    uint32_t font_scan_phase;     // rotating 0..7 phase for 8-row-stride fallback scan
     uint8_t font_band_count;      // active band count (1..64) when font_band_valid is true
     uint8_t font_slice_cursor;    // reserved / reset to 0 after full 16-slice pass
-    uint8_t cpu_texels_dirty;     // atomic flag: nvnTextureWriteTexels wrote into an uploaded !gpu_owned texture
+    uint8_t cpu_texels_dirty;     // atomic flag: nvnTextureWriteTexels/FlushTexels wrote into an uploaded !gpu_owned texture
+    uint8_t font_flush_hooked;    // atomic flag: 1 once FlushMappedRange/FlushTexels/WriteTexels delivered a flush on this atlas
+    uint8_t font_atlas_registered;// 1 while registered in textures.c's active glyph-atlas flush table
     bool font_slice_valid;        // true once font_slice_hash[0..15] have been seeded from guest memory
-    bool font_band_valid;         // true once font_band_hash[0..font_band_count-1] have been seeded
+    bool font_band_valid;         // true once font_band_phase_hash[0..7][0..font_band_count-1] have been seeded
     bool font_atlas_logged;       // true once "[vk] glyph atlas guarded: ..." has been logged for this atlas
     bool cw_partial_managed;      // true on >=8MB textures synced via partial WriteTexels uploads (skips full 17MB re-hash)
 } TexBackend;
 
 uint32_t vk_ds_inval_gen(void);                       // bumped when vk_collect_dead() destroys a view or image (textures.c)
+void vk_font_atlas_on_list_begin(uint64_t list_gen);  // notes command-list boundary for mid-frame glyph atlas checks
+bool vk_font_atlas_has_active(void);                  // true when >= 1 guarded linear glyph atlas is registered
+void vk_font_atlas_prepare_draw(NvnTexture *t);       // pre-pass glyph atlas check/upload with WAR/RAW barriers
+void vk_font_atlas_apply_flush(void *pkt);            // render-thread handler for async REQ_TEXFLUSH snapshots
+bool vk_tex_flush_texels(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_t nlayers,
+                         uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, const char *src_tag);
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)
 uint64_t vk_tex_validation_epoch(void);               // current per-frame + scale texture validation epoch (textures.c)

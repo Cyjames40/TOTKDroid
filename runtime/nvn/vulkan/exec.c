@@ -1924,7 +1924,20 @@ static uint64_t ring_chunk_gen = 1;   // unique monotonic generation per chunk a
 static uint32_t g_ring_inval_gen = 1; // bumped whenever a ring chunk is destroyed (guards cross-submit ds_set_cache)
 static uint64_t g_rt_frame;           // render-thread cached vk_frame_counter() (refreshed per list & frame end)
 static uint64_t g_rt_tex_epoch;       // render-thread cached vk_tex_validation_epoch()
+static uint64_t g_exec_list_gen = 1;  // bumped at every vk_execute_now() for mid-frame glyph atlas checks
 static void vc_collect_dead_if_any(void);
+
+static inline uint64_t ubo_ring_align(void) {
+    static uint64_t cached;
+    if (__builtin_expect(!cached, 0)) {
+        uint64_t a = g_vk.props.limits.minUniformBufferOffsetAlignment;
+        if (a < 16ull) a = 16ull;
+        if (a > 256ull) a = 256ull;
+        if ((a & (a - 1ull)) != 0ull) a = 256ull;
+        cached = a;
+    }
+    return cached;
+}
 
 static inline void rt_frame_refresh(void) {
     g_rt_frame = vk_frame_counter();
@@ -2264,6 +2277,28 @@ static HeapGcopyBlockIndex g_gcopy_idx;
 static HeapUboL0Cache g_ubo_l0;
 static HeapUboRecentRing g_ubo_recent;
 static HeapUboStreamTracker g_ubo_stream;
+// Tiny 4-entry ring of recent CMD_UPDATE_UNIFORM_BUFFER ranges in the current frame: routes immediately following
+// draws straight through guest_copy_ubo_ephemeral() so inline-updated UBOs never churn gcopy[8192] or g_gcopy_idx.
+enum { UBO_INLINE_RING_N = 4 };
+static struct { uint64_t lo, hi; } g_inline_upd_ring[UBO_INLINE_RING_N];
+static uint8_t g_inline_upd_n, g_inline_upd_rr;
+static inline void inline_upd_reset(void) { g_inline_upd_n = g_inline_upd_rr = 0; }
+static inline void inline_upd_note(uint64_t lo, uint64_t hi) {
+    uint8_t idx = g_inline_upd_rr & (UBO_INLINE_RING_N - 1);
+    g_inline_upd_rr = (uint8_t)((idx + 1u) & (UBO_INLINE_RING_N - 1));
+    g_inline_upd_ring[idx].lo = lo;
+    g_inline_upd_ring[idx].hi = hi;
+    if (g_inline_upd_n < UBO_INLINE_RING_N) g_inline_upd_n++;
+}
+static inline bool inline_upd_overlaps(uint64_t addr, uint64_t size) {
+    uint8_t n = g_inline_upd_n;
+    if (!n || size > 4096ull) return false;
+    for (uint8_t i = 0; i < n; i++) {
+        if (heap_ubo_range_overlaps(addr, size, g_inline_upd_ring[i].lo, g_inline_upd_ring[i].hi))
+            return true;
+    }
+    return false;
+}
 static uint64_t g_sbuf_gen[6];
 #ifdef __ANDROID__
 static bool g_ubo_l0_last_sync_lag;
@@ -2339,6 +2374,7 @@ static void guest_copy_flush(void) {
     heap_ubo_l0_reset(&g_ubo_l0);
     heap_ubo_recent_reset(&g_ubo_recent);
     heap_ubo_stream_reset(&g_ubo_stream);
+    inline_upd_reset();
     heap_stage_dirty_mark_all(&g_stage_dirty);
     cbwin_cache_drop();
 }
@@ -2354,6 +2390,7 @@ void vk_gcopy_frame_end(void) {
     heap_ubo_l0_reset(&g_ubo_l0);
     heap_ubo_recent_reset(&g_ubo_recent);
     heap_ubo_stream_reset(&g_ubo_stream);
+    inline_upd_reset();
     heap_stage_dirty_mark_all(&g_stage_dirty);
 }
 
@@ -2454,9 +2491,9 @@ uint64_t prof_gcopy_bytes, prof_gcopy_reused;  // (LARECOMP_VK_PROF: bytes copie
 // the heap, the physical memory alias region, elsewhere)
 enum { GC_CONST, GC_UBO, GC_VTX };
 static uint64_t prof_gcopy_kind[3], prof_gcopy_where[3], prof_gcopy_alias[16];  // (alias: by 256 MB from its base)
-// Fast-path for ephemeral/streaming per-draw small UBOs (<= 512 B): skips the 384 KB gcopy[] table,
-// 32-entry gcopy_big[] scan, victim scoring, and g_gcopy_idx bucket insertion, while deduplicating
-// immediate same-draw VS+FS or adjacent-draw sharing in a 256-byte L1 recent-copy ring.
+// Fast-path for ephemeral/streaming & inline-updated per-draw UBOs (<= 2 KB streaming / <= 4 KB inline-updated):
+// skips the 384 KB gcopy[] table, 32-entry gcopy_big[] scan, victim scoring, and g_gcopy_idx bucket insertion,
+// while deduplicating immediate same-draw VS+FS or adjacent-draw sharing in a 256-byte L1 recent-copy ring.
 static VkSpan guest_copy_ubo_ephemeral(uint64_t addr, uint64_t size, bool fdedup,
                                        uint64_t cur_frame, uint64_t pending, uint64_t active_key) {
     if (__builtin_expect(bcopy_npend != 0, 0) && bcopy_pending(addr, addr + size)) {
@@ -2470,7 +2507,7 @@ static VkSpan guest_copy_ubo_ephemeral(uint64_t addr, uint64_t size, bool fdedup
     bool allow_larger = AB("gcreuse") != 0;
     uint64_t rbuf = 0;
     uint32_t roff = 0;
-    if (heap_ubo_recent_lookup(&g_ubo_recent, active_key, pending32, addr, size, allow_larger, &rbuf, &roff)) {
+    if (heap_ubo_recent_lookup_ex(&g_ubo_recent, fdedup, active_key, pending32, addr, size, allow_larger, &rbuf, &roff)) {
         prof_gcopy_reused += size;
         return (VkSpan){(VkBuffer)(uintptr_t)rbuf, (VkDeviceSize)roff, NULL};
     }
@@ -2478,7 +2515,7 @@ static VkSpan guest_copy_ubo_ephemeral(uint64_t addr, uint64_t size, bool fdedup
     prof_gcopy_kind[GC_UBO] += size;
     prof_gcopy_where[addr >= HEAP_BASE && addr < HEAP_BASE + HEAP_MAX ? 0 : addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE ? 1 : 2] += size;
     if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) prof_gcopy_alias[(addr - ALIAS_BASE) >> 28] += size;
-    VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+    VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, ubo_ring_align());
     if (fdedup && active >= 0) chunks[active].frame_pin = cur_frame;
     stat_ubo_ring_bytes += size;
     stat_cb_copied += size;
@@ -2529,7 +2566,7 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     if (is_small_ubo) {
         uint64_t rbuf = 0;
         uint32_t roff = 0;
-        if (heap_ubo_recent_lookup(&g_ubo_recent, active_key, pending32, addr, size, allow_larger, &rbuf, &roff)) {
+        if (heap_ubo_recent_lookup_ex(&g_ubo_recent, fdedup, active_key, pending32, addr, size, allow_larger, &rbuf, &roff)) {
             prof_gcopy_reused += size;
             return (VkSpan){(VkBuffer)(uintptr_t)rbuf, (VkDeviceSize)roff, NULL};
         }
@@ -2628,7 +2665,7 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     prof_gcopy_kind[kind] += size;
     prof_gcopy_where[addr >= HEAP_BASE && addr < HEAP_BASE + HEAP_MAX ? 0 : addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE ? 1 : 2] += size;
     if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) prof_gcopy_alias[(addr - ALIAS_BASE) >> 28] += size;
-    VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+    VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, is_vtx ? 16 : ubo_ring_align());
     uint64_t cgen = active >= 0 ? chunks[active].gen : 0;
     if (fdedup && !is_vtx && active >= 0) chunks[active].frame_pin = cur_frame;
     if (kind == GC_VTX) stat_vb_ring_bytes += size;
@@ -5204,19 +5241,38 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
 #ifdef __ANDROID__
 // Reflection is immutable once a program is published. Partition its bindings once, rather than scanning both
 // stages twice per draw. Only metadata is reused: live buffers, texture views and UBO contents are still resolved.
-typedef struct { uint8_t regular[MAX_BIND], deferred[MAX_BIND]; int nregular, ndeferred; } DescriptorPlan;
+typedef struct {
+    uint8_t regular[MAX_BIND], deferred[MAX_BIND];
+    int nregular, ndeferred;
+    uint32_t used_ubo_mask;   // bit (k - 3) set for each game UBO binding k in [3..20] declared by this stage
+    uint8_t ubo_val_idx[18];  // maps game UBO slot (k - 3) -> index in StageVal val[] (0xFF if unused)
+    bool has_cb0;
+} DescriptorPlan;
 static void descriptor_plan(const VkBindingInfo *binds, int count, uint32_t set, DescriptorPlan *plan) {
     plan->nregular = plan->ndeferred = 0;
+    plan->used_ubo_mask = 0u;
+    plan->has_cb0 = false;
+    memset(plan->ubo_val_idx, 0xFF, sizeof plan->ubo_val_idx);
     for (int i = 0; i < count; i++) {
         const VkBindingInfo *b = &binds[i];
         if (b->set != set) continue;
         int ubo = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         if (((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) && b->binding >= 32) ||
-            (ubo && b->binding < 17) || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            plan->regular[plan->nregular++] = (uint8_t)i;
-        else if (ubo &&
-                 (b->binding == 18 || b->binding == 19 || b->binding == GMAP_BUFFER_INDEX || b->binding == CBPATCH_BUFFER_INDEX))
+            (ubo && b->binding < 17) || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+            int pos = plan->nregular++;
+            plan->regular[pos] = (uint8_t)i;
+            if (ubo) {
+                if (b->binding == 0) plan->has_cb0 = true;
+                else if (b->binding >= 3 && b->binding < 21) {
+                    uint32_t slot = b->binding - 3u;
+                    plan->used_ubo_mask |= 1u << slot;
+                    plan->ubo_val_idx[slot] = (uint8_t)pos;
+                }
+            }
+        } else if (ubo &&
+                   (b->binding == 18 || b->binding == 19 || b->binding == GMAP_BUFFER_INDEX || b->binding == CBPATCH_BUFFER_INDEX)) {
             plan->deferred[plan->ndeferred++] = (uint8_t)i;
+        }
     }
 }
 #endif
@@ -8078,8 +8134,27 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         if (size < si->cbuf_size[1]) size = si->cbuf_size[1];
         uint64_t caddr = ss->code_addr + ss->const_offset;
 #ifdef __ANDROID__
-        VkDescriptorBufferInfo cd;
-        if (ubo_direct(caddr, size, true, &cd)) return cd;
+        // 32-entry L1 direct-mapped cache for immutable k==1 placed-heap compiler constant banks:
+        // avoids repeated ubo_direct()/heap_at()/limit checks on every shader bind (~100k calls / 2 s).
+        static struct { uint64_t caddr, size; VkBuffer gmem; VkDescriptorBufferInfo desc; } k1_cache[32];
+        if (__builtin_expect(gmem_buf != VK_NULL_HANDLE, 1)) {
+            uint32_t ks = (uint32_t)(((caddr >> 6) ^ (size >> 4) ^ (caddr >> 13)) & 31u);
+            if (k1_cache[ks].gmem == gmem_buf && k1_cache[ks].caddr == caddr && k1_cache[ks].size == size) {
+                stat_ubo_direct_bytes += size;
+                return k1_cache[ks].desc;
+            }
+            VkDescriptorBufferInfo cd;
+            if (ubo_direct(caddr, size, true, &cd)) {
+                k1_cache[ks].caddr = caddr;
+                k1_cache[ks].size = size;
+                k1_cache[ks].gmem = gmem_buf;
+                k1_cache[ks].desc = cd;
+                return cd;
+            }
+        } else {
+            VkDescriptorBufferInfo cd;
+            if (ubo_direct(caddr, size, true, &cd)) return cd;
+        }
 #endif
         return ubo_span(guest_copy(caddr, size, GC_CONST), size);  // (constant: shared per submission & active chunk)
     }
@@ -8129,7 +8204,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         l0_frame = ring_cur_frame_id();
         l0_active_key = heap_ubo_dedup_key(l0_fdedup, l0_frame, l0_pending, gcopy_gen);
         uint64_t lb = 0, lo = 0, lr = 0;
-        if (heap_ubo_l0_lookup(&g_ubo_l0, stage, idx, l0_active_key, l0_pending, r.addr, size, &lb, &lo, &lr)) {
+        if (heap_ubo_l0_lookup_ex(&g_ubo_l0, stage, idx, l0_fdedup, l0_active_key, l0_pending, r.addr, size, &lb, &lo, &lr)) {
             prof_gcopy_reused += size;
             return (VkDescriptorBufferInfo){(VkBuffer)(uintptr_t)lb, (VkDeviceSize)lo, (VkDeviceSize)lr};
         }
@@ -8462,12 +8537,19 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     }
 #ifdef __ANDROID__
     {
-        VkDescriptorBufferInfo d;
-        if (ubo_direct(r.addr, size, false, &d)) {
-            if (l0_eligible)
-                heap_ubo_l0_store(&g_ubo_l0, stage, idx, l0_active_key, l0_pending, r.addr, size,
-                                  (uint64_t)(uintptr_t)d.buffer, (uint64_t)d.offset, (uint64_t)d.range);
-            return d;
+        static int ubo_force_env = -1;
+        if (__builtin_expect(ubo_force_env < 0, 0)) {
+            const char *e = getenv("LARECOMP_UBO_DIRECT");
+            ubo_force_env = (e && *e && atoi(e) != 0) ? 1 : 0;
+        }
+        if (!cur_sync_lag || ubo_force_env || AB("ubo") == 1) {
+            VkDescriptorBufferInfo d;
+            if (ubo_direct(r.addr, size, false, &d)) {
+                if (l0_eligible)
+                    heap_ubo_l0_store(&g_ubo_l0, stage, idx, l0_active_key, l0_pending, r.addr, size,
+                                      (uint64_t)(uintptr_t)d.buffer, (uint64_t)d.offset, (uint64_t)d.range);
+                return d;
+            }
         }
     }
     if (si->cbwin_mask >> k & 1u) {
@@ -8491,10 +8573,16 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     stat_cb_n[dk]++, stat_cb_bytes[dk] += size;
     if (dk && ct_on()) LOG("[ct] dyncbuf stage %d k %d addr %llx size %llx (bound %llx) fs %016llx\n", stage, k, (unsigned long long)r.addr,
                            (unsigned long long)size, (unsigned long long)r.size, (unsigned long long)g_cur_fs_hash);
-    bool is_streaming_small = l0_eligible &&
-                              heap_ubo_stream_observe(&g_ubo_stream, stage, idx, r.addr, size);
-    if (is_streaming_small) {
-        return ubo_span(guest_copy_ubo_ephemeral(r.addr, size, l0_fdedup, l0_frame, l0_pending, l0_active_key), size);
+    bool is_ephemeral = l0_eligible &&
+                        (heap_ubo_stream_observe_ex(&g_ubo_stream, stage, idx, r.addr, size,
+                                                    (uint64_t)HEAP_UBO_EPHEMERAL_MAX_BYTES,
+                                                    (uint64_t)HEAP_UBO_EPHEMERAL_MAX_STEP) ||
+                         inline_upd_overlaps(r.addr, size));
+    if (is_ephemeral) {
+        VkDescriptorBufferInfo out = ubo_span(guest_copy_ubo_ephemeral(r.addr, size, l0_fdedup, l0_frame, l0_pending, l0_active_key), size);
+        heap_ubo_l0_store(&g_ubo_l0, stage, idx, l0_active_key, l0_pending, r.addr, size,
+                          (uint64_t)(uintptr_t)out.buffer, (uint64_t)out.offset, (uint64_t)out.range);
+        return out;
     }
     VkDescriptorBufferInfo out = ubo_span(guest_copy(r.addr, size, GC_UBO), size);
     if (l0_eligible)
@@ -11934,6 +12022,7 @@ static void texture_info_ex(int stage, ShaderInfo *si, int i, uint64_t pre_h, Nv
                                        ? &((const NvnSamplerDesc *)st.spool->entries)[tsc] : NULL;
         if (mb && mb->image && __atomic_load_n(&mb->validated_frame, __ATOMIC_ACQUIRE) == cur_epoch &&
             !mb->pending_rgba && !mb->cw &&
+            (!mb->font_atlas_registered || mb->font_checked_list == g_exec_list_gen) &&
             !__atomic_load_n(&mb->cpu_texels_dirty, __ATOMIC_RELAXED) &&
             (!sd || sd->backend != NULL)) {
             uint32_t fset = (uint32_t)((((uintptr_t)tx >> 4) ^ ((uint64_t)tsc * 0x9E3779B97F4A7C15ull) ^
@@ -11970,6 +12059,7 @@ static void texture_info_ex(int stage, ShaderInfo *si, int i, uint64_t pre_h, Nv
             bool mb_valid = !special_tx && mb0 && mb0->image &&
                             __atomic_load_n(&mb0->validated_frame, __ATOMIC_ACQUIRE) == cur_epoch &&
                             !mb0->pending_rgba && !mb0->cw &&
+                            (!mb0->font_atlas_registered || mb0->font_checked_list == g_exec_list_gen) &&
                             !__atomic_load_n(&mb0->cpu_texels_dirty, __ATOMIC_RELAXED);
             if (!nomemo && mb_valid && memo[ms].tex == e->tex && memo[ms].img == mb0->image && memo[ms].vh == vh &&
                 memo[ms].gen == vk_view_gen && memo[ms].type == st_->type && memo[ms].has_view == e->has_view) {
@@ -12266,6 +12356,7 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
                        !up_fix.sx && !tint && !bcopy_npend && !cbwin_wanted() && !is_rs_out_vs &&
                        !gcopy_mode && !gwin_mode && !g_debug_frame;
     bool can_reuse = false;
+    bool r0_matches = false;
     uint32_t dirty_ubo_mask = HEAP_STAGE_DIRTY_UBO_ALL;
     bool dirty_tex = true, dirty_sbuf = true;
     if (is_gfx) {
@@ -12275,18 +12366,63 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
             sn->frame_id == cur_frame_id && sn->seq == seq && sn->inval_gen == cur_inval &&
             sn->gcopy_gen == gcopy_gen && sn->sync_lag == cur_sync_lag) {
             can_reuse = true;
-            dirty_ubo_mask = g_stage_dirty.ubo_mask[stage];
+            // Filter dirty UBO bits against slots actually declared by this stage (ignores unbound/unused slots).
+            uint32_t relevant_mask = plan->used_ubo_mask | (plan->has_cb0 ? (uint32_t)HEAP_STAGE_DIRTY_CB0_BIT : 0u);
+            dirty_ubo_mask = g_stage_dirty.ubo_mask[stage] & relevant_mask;
             dirty_tex = g_stage_dirty.tex_dirty[stage];
             dirty_sbuf = (dirty_ubo_mask & HEAP_STAGE_DIRTY_CB0_BIT) != 0;
+            r0_matches = sn->mirror_w == g_mirror_w &&
+                         ((!rscale_row0 && !sn->has_r0) || (rscale_row0 && sn->has_r0 && !memcmp(sn->r0, rscale_row0, 16)));
             // O(1) completely-clean fast return: zero UBO/texture resolution, zero hashing, zero cache lookup.
-            if (!dirty_ubo_mask && !dirty_tex && sn->last_ds != VK_NULL_HANDLE &&
-                sn->mirror_w == g_mirror_w &&
-                ((!rscale_row0 && !sn->has_r0) || (rscale_row0 && sn->has_r0 && !memcmp(sn->r0, rscale_row0, 16)))) {
+            if (!dirty_ubo_mask && !dirty_tex && sn->last_ds != VK_NULL_HANDLE && r0_matches) {
                 uint32_t nd = p->desc_ndyn[set];
                 if (dyn && nd) memcpy(dyn, sn->dyn, nd * sizeof(uint32_t));
                 if (ndyn) *ndyn = nd;
+                heap_stage_dirty_clear(&g_stage_dirty, stage);
                 prof_set_hits++;
                 return sn->last_ds;
+            }
+            // O(1) dynamic-offset-only fast path: when only game UBO slot(s) changed on the same program and
+            // every resolved UBO still lands in the same (VkBuffer, offset_after_dyn, range) as sn->val[],
+            // the VkDescriptorSet handle is guaranteed identical -> zero DS_MIX2 hashing, zero rscale check,
+            // zero 512 KB ds_set_cache probe, and zero sn->val copyback!
+            if (!dirty_tex && !dirty_sbuf && dirty_ubo_mask && sn->last_ds != VK_NULL_HANDLE && r0_matches) {
+                uint32_t m = dirty_ubo_mask & plan->used_ubo_mask;
+                uint32_t nd = p->desc_ndyn[set];
+                uint32_t tmp_dyn[MAX_BIND];
+                if (nd) memcpy(tmp_dyn, sn->dyn, nd * sizeof(uint32_t));
+                bool same_ds = true;
+                while (m) {
+                    int idx = __builtin_ctz(m);
+                    m &= m - 1u;
+                    uint8_t vi = plan->ubo_val_idx[idx];
+                    if (vi == 0xFFu) continue;
+                    const VkBindingInfo *b = &p->binds[plan->regular[vi]];
+                    uint64_t tc_ = prof > 0 ? plat_now_ns() : 0;
+                    uint64_t p2c_ = __builtin_expect(vk_profile_on(), 0) ? p2_ticks() : 0;
+                    VkDescriptorBufferInfo nb = cbuf_info(stage, si, idx + 3, gx, gy, gz);
+                    if (tc_) prof_cbuf += plat_now_ns() - tc_;
+                    if (__builtin_expect(p2c_ != 0, 0)) p2_ubo_ticks += p2_ticks() - p2c_;
+                    if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                        tmp_dyn[dyn_slots[vi]] = (uint32_t)nb.offset;
+                        nb.offset = 0;
+                    }
+                    if (nb.buffer != sn->val[vi].b.buffer || nb.offset != sn->val[vi].b.offset ||
+                        nb.range != sn->val[vi].b.range) {
+                        same_ds = false;
+                        break;
+                    }
+                }
+                if (same_ds) {
+                    if (nd) {
+                        memcpy(sn->dyn, tmp_dyn, nd * sizeof(uint32_t));
+                        if (dyn) memcpy(dyn, tmp_dyn, nd * sizeof(uint32_t));
+                    }
+                    if (ndyn) *ndyn = nd;
+                    heap_stage_dirty_clear(&g_stage_dirty, stage);
+                    prof_set_hits++;
+                    return sn->last_ds;
+                }
             }
         }
     }
@@ -12376,6 +12512,14 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
         } else if (b->binding == GMAP_BUFFER_INDEX) {
             val[n].b = ubo_span(gmap_copy(), sizeof gmap_tab);
         } else if (b->binding == 18) {
+            if (can_reuse && !dirty_tex && r0_matches) {
+                val[n].b = sn->val[n].b;
+                if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC && dyn)
+                    dyn[dyn_slots[n]] = loc_dyn[dyn_slots[n]];
+                DS_MIX2((uintptr_t)val[n].b.buffer, (uint64_t)val[n].b.offset ^ ((uint64_t)val[n].b.range << 32) ^ ((uint64_t)val[n].b.range >> 32));
+                n++;
+                continue;
+            }
             static struct { uint64_t seq; int nt; bool all_one; float r0[4], mw; float sc[64][2]; VkSpan span; } rl[2][2];
             static uint8_t rl_rr[2];
             int nt = si->ntex < 64 ? si->ntex : 64;
@@ -13537,6 +13681,14 @@ static void draw_(CmdRec *r, bool indexed) {
     Prog *pr_before_fb = pr;
     resolve_feedback(&pr, draw_w, cur_rt_bloom, pre_fh, pre_fe, &pre_fn);  // (pr: possibly the input attachment variant)
     if (pr != pr_before_fb) pre_fn = 0;
+    if (vk_font_atlas_has_active()) {
+        for (int i = 0; i < pre_fn; i++) {
+            NvnTexture *ft = pre_fe[i] ? pre_fe[i]->tex : NULL;
+            TexBackend *fb = ft ? (TexBackend *)ft->backend : NULL;
+            if (__builtin_expect(fb && fb->font_atlas_registered && fb->font_checked_list != g_exec_list_gen, 0))
+                vk_font_atlas_prepare_draw(ft);
+        }
+    }
     resolve_band(pr);
     if (nfg_composite) vk_end_pass(), nfg_composite = 0;  // (S2NFG copies the final image between the composite and what is drawn after it)
     scene_upscale(pr, r);
@@ -15807,31 +15959,50 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         case CMD_BIND_UNIFORM_BUFFERS:
             if (r->x[0] < 6 && r->x[1] < 18 && r->x[2]) {
-                uint64_t n = r->x[2] < 18 - r->x[1] ? r->x[2] : 18 - r->x[1];
-                memcpy(&st.ubuf[r->x[0]][r->x[1]], x, (size_t)(n * 16));
-                if (r->x[0] < 2) heap_stage_dirty_bind_ubos(&g_stage_dirty, (int)r->x[0], (uint32_t)r->x[1], (uint32_t)n);
+                uint64_t sg = r->x[0], first = r->x[1];
+                uint64_t n = r->x[2] < 18 - first ? r->x[2] : 18 - first;
+                uint32_t diff = 0u;
+                for (uint64_t i = 0; i < n; i++) {
+                    Range nr;
+                    memcpy(&nr, (const uint8_t *)x + i * sizeof(Range), sizeof(Range));
+                    if (st.ubuf[sg][first + i].addr != nr.addr || st.ubuf[sg][first + i].size != nr.size) {
+                        st.ubuf[sg][first + i] = nr;
+                        diff |= 1u << (first + i);
+                    }
+                }
+                if (diff && sg < 2) g_stage_dirty.ubo_mask[sg] |= diff;
             }
             break;
         case CMD_BIND_STORAGE_BUFFERS:
             if (r->x[0] < 6 && r->x[1] < 16 && r->x[2]) {
                 uint64_t n = r->x[2] < 16 - r->x[1] ? r->x[2] : 16 - r->x[1];
-                memcpy(&st.sbuf[r->x[0]][r->x[1]], x, (size_t)(n * 16));
-                g_sbuf_gen[r->x[0]]++;
-                if (r->x[0] < 2) heap_stage_dirty_bind_sbufs(&g_stage_dirty, (int)r->x[0]);
+                size_t bytes = (size_t)(n * 16);
+                if (memcmp(&st.sbuf[r->x[0]][r->x[1]], x, bytes) != 0) {
+                    memcpy(&st.sbuf[r->x[0]][r->x[1]], x, bytes);
+                    g_sbuf_gen[r->x[0]]++;
+                    if (r->x[0] < 2) heap_stage_dirty_bind_sbufs(&g_stage_dirty, (int)r->x[0]);
+                }
             }
             break;
         case CMD_BIND_TEXTURES:
             if (r->x[0] < 6 && r->x[1] < 32 && r->x[2]) {
                 uint64_t n = r->x[2] < 32 - r->x[1] ? r->x[2] : 32 - r->x[1];
-                memcpy(&st.tex[r->x[0]][r->x[1]], x, (size_t)(n * 8));
-                if (r->x[0] < 2) heap_stage_dirty_bind_tex(&g_stage_dirty, (int)r->x[0]);
+                size_t bytes = (size_t)(n * 8);
+                if (memcmp(&st.tex[r->x[0]][r->x[1]], x, bytes) != 0) {
+                    memcpy(&st.tex[r->x[0]][r->x[1]], x, bytes);
+                    if (r->x[0] < 2) heap_stage_dirty_bind_tex(&g_stage_dirty, (int)r->x[0]);
+                }
             }
             break;
         case CMD_BIND_TEXTURES_DEFERRED:  // (stage, first, count, handles): the handles as they are now
             if (r->x[0] < 6 && r->x[1] < 32 && r->x[2] && r->x[3] >= GUEST_LO && r->x[3] + r->x[2] * 8 <= GUEST_HI) {
                 uint64_t n = r->x[2] < 32 - r->x[1] ? r->x[2] : 32 - r->x[1];
-                memcpy(&st.tex[r->x[0]][r->x[1]], (const uint8_t *)(uintptr_t)r->x[3], (size_t)(n * 8));
-                if (r->x[0] < 2) heap_stage_dirty_bind_tex(&g_stage_dirty, (int)r->x[0]);
+                size_t bytes = (size_t)(n * 8);
+                const uint8_t *src = (const uint8_t *)(uintptr_t)r->x[3];
+                if (memcmp(&st.tex[r->x[0]][r->x[1]], src, bytes) != 0) {
+                    memcpy(&st.tex[r->x[0]][r->x[1]], src, bytes);
+                    if (r->x[0] < 2) heap_stage_dirty_bind_tex(&g_stage_dirty, (int)r->x[0]);
+                }
             }
             break;
         case CMD_BIND_IMAGES:
@@ -16059,10 +16230,13 @@ static void exec_list(uint64_t handle, int depth) {
             if (sz && memcmp((const void *)(uintptr_t)dst, x, sz)) {
                 memcpy((void *)(uintptr_t)dst, x, sz);
                 guest_copy_invalidate(dst, dst + sz);
+                inline_upd_note(dst, dst + sz);
                 for (int sg = 0; sg < 2; sg++) {
-                    uint64_t uaddr[18], usize[18];
-                    for (int ui = 0; ui < 18; ui++) { uaddr[ui] = st.ubuf[sg][ui].addr; usize[ui] = st.ubuf[sg][ui].size; }
-                    heap_stage_dirty_update_ubo_range(&g_stage_dirty, sg, uaddr, usize, 18, dst, dst + sz);
+                    for (uint32_t ui = 0; ui < 18u; ui++) {
+                        uint64_t ua = st.ubuf[sg][ui].addr, us = st.ubuf[sg][ui].size;
+                        if (ua && us && heap_ubo_range_overlaps(ua, us, dst, dst + sz))
+                            g_stage_dirty.ubo_mask[sg] |= (1u << ui);
+                    }
                 }
 #ifdef __ANDROID__
                 if (cbwin_wanted())
@@ -16259,6 +16433,8 @@ void backend_execute(uint64_t handle) {
     P2_T0();
     PROF_T0();
     rt_frame_refresh();
+    g_exec_list_gen++;
+    vk_font_atlas_on_list_begin(g_exec_list_gen);
     heap_stage_dirty_mark_all(&g_stage_dirty);
     gcopy_drain_wb_inv();
 #ifdef __ANDROID__

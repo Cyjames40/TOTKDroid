@@ -1145,7 +1145,27 @@ NVN(nvnTextureCompare) {  // (each object's own description: two of another swiz
     NvnTexture *t0 = HOST(NvnTexture, A(0)), *t1 = HOST(NvnTexture, A(1));
     RET(s0 && s1 ? texture_same_storage(t0, t1) && !memcmp(s0, s1, 4) : texture_same_desc(t0, t1));
 }
-NVN(nvnTextureFlushTexels) { (void)c; }
+extern bool vk_tex_flush_texels(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_t nlayers,
+                                uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, const char *src_tag) __attribute__((weak));
+NVN(nvnTextureFlushTexels) {
+    NvnTexture *t = HOST(NvnTexture, A(0));
+    if (!t || !vk_tex_flush_texels) return;
+    const NvnTextureView *v = AP(1);
+    const int32_t *r = AP(2);
+    uint32_t level = v && (v->setmask & 1) ? v->base_level : 0u;
+    uint32_t layer0 = v && (v->setmask & 2) ? v->min_layer : 0u;
+    uint32_t x0 = 0u, y0 = 0u, w = t->width, h = t->height, nlayers = 1u;
+    if (r) {
+        if (r[3] <= 0 || r[4] <= 0) return;
+        x0 = r[0] > 0 ? (uint32_t)r[0] : 0u;
+        y0 = r[1] > 0 ? (uint32_t)r[1] : 0u;
+        w = (uint32_t)r[3];
+        h = (uint32_t)r[4];
+        if (r[2] > 0) layer0 += (uint32_t)r[2];
+        nlayers = r[5] > 0 ? (uint32_t)r[5] : 1u;
+    }
+    vk_tex_flush_texels(t, level, layer0, nlayers, x0, y0, w, h, "FlushTexels");
+}
 NVN(nvnTextureInvalidateTexels) { (void)c; }
 
 // Texture views: an NvnTextureView (nvn.h) packed into the guest's 16-byte NVNtextureView. Clearing NVN 53's 0x28
@@ -1204,11 +1224,17 @@ static void texels_region(Cpu *c, bool to_linear, bool strided) {
         tegra_copy_region(base + at + l.offset, lin + k * img, row, img, &l, fi->bpb, x0, y0, layers ? 0 : (uint32_t)r[2],
                           wb, hb, layers ? 1 : d, to_linear);
     }
-    if (!to_linear) backend_pool_written(t->addr, tegra_total_size(&t->layout));
-    if (!to_linear) {  // (into a texture the GPU drew in: its image gets the rectangle on its next use - vulkan/textures.c)
-        extern void renderer_texels_written(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_t nlayers, uint32_t xb,
-                                            uint32_t yb, uint32_t wb, uint32_t hb);
-        renderer_texels_written(t, level, layers ? layer0 + (uint32_t)r[2] : 0, layers ? d : 1, x0, y0, wb, hb);
+    if (!to_linear) {
+        bool snap_queued = vk_tex_flush_texels &&
+                           vk_tex_flush_texels(t, level, layers ? layer0 + (uint32_t)r[2] : 0u, layers ? d : 1u,
+                                               x0 * fi->bw, y0 * fi->bh, wb * fi->bw, hb * fi->bh, "WriteTexels");
+        if (!snap_queued) {
+            backend_pool_written(t->addr, tegra_total_size(&t->layout));
+            // (into a texture the GPU drew in: its image gets the rectangle on its next use - vulkan/textures.c)
+            extern void renderer_texels_written(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_t nlayers, uint32_t xb,
+                                                uint32_t yb, uint32_t wb, uint32_t hb);
+            renderer_texels_written(t, level, layers ? layer0 + (uint32_t)r[2] : 0, layers ? d : 1, x0, y0, wb, hb);
+        }
     }
     if (nvn_watch_texaddr() && t->addr <= nvn_watch_texaddr() && nvn_watch_texaddr() < t->addr + tegra_total_size(&t->layout))
         LOG("[watch] %s %ux%u fmt %#x level %u region %d,%d,%d %dx%dx%d, first bytes %02x %02x %02x %02x\n",

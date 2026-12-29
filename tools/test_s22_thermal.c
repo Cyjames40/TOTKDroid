@@ -2093,6 +2093,160 @@ int main(void) {
         assert((bmask & heap_gcopy_big_blk_bit(0x34050F000ull >> 16)) != 0ull);
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/1700/800 + font_neon_64band + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_neon_stream_l1 + ds_cache_valid + stage_dirty + pipe_mru, snap_large)\n");
+    // 18. S22 p7 4-part pass tests:
+    //     (1) 8-row rotating NEON glyph atlas hash + scratch all-phase bit-identity + FlushMappedRange row mapping
+    //     (2) UBO L0 cross-submit/prefix hits, RecentRing cross-submit, 2 KB streaming detector, pow2 alignment
+    //     (3) Progressive low-yield eviction backoff (90/180/300f), prealloc_v2, orphaned mipmapped RS_SCENE RT trim
+    //     (4) gpufloor headroom==1.00 non-blocking when batt < 42.5 C && thermal <= 3 (Stage 2 minute-6 fix)
+    {
+        // 18a. Part 1: 8-row rotating NEON hash vs scalar + scratch all-phase bit-identity + FlushMappedRange mapping:
+        const uint32_t W = 2048u, H = 4096u;
+        uint8_t *fa = (uint8_t *)calloc(1, (size_t)W * H);
+        assert(fa != NULL);
+        for (uint32_t y = 0; y < H; y += 3) fa[(size_t)y * W + ((y * 37u) % W)] = (uint8_t)((y * 13u + 7u) & 0xFFu);
+
+        // Bit-identical scalar vs NEON across all 8 phases and non-64B-aligned widths:
+        for (uint32_t ph = 0u; ph < 8u; ph++) {
+            uint64_t h_s = heap_font_atlas_hash_band_strided_scalar(fa, W, W, 192u, 256u, ph, 8u, 3u);
+            uint64_t h_n = heap_font_atlas_hash_band_strided(fa, W, W, 192u, 256u, ph, 8u, 3u);
+            assert(h_s == h_n);
+            uint64_t h_s2 = heap_font_atlas_hash_band_strided_scalar(fa, 77u, 128u, 0u, 64u, ph, 8u, 0u);
+            uint64_t h_n2 = heap_font_atlas_hash_band_strided(fa, 77u, 128u, 0u, 64u, ph, 8u, 0u);
+            assert(h_s2 == h_n2);
+        }
+
+        // Seed all 8 phases for all 64 bands, then verify ANY 8x8 glyph at ANY column/band is caught on phase 0 immediately:
+        uint64_t ph_base[8][HEAP_FONT_ATLAS_BANDS], ph_cur[HEAP_FONT_ATLAS_BANDS];
+        for (uint32_t ph = 0u; ph < 8u; ph++)
+            assert(heap_font_atlas_hash_bands_8row(fa, W, W, H, ph, ph_base[ph]) == 64u);
+
+        const uint32_t test_cols[] = {0u, 63u, 64u, 513u, 1024u, 2040u};
+        for (size_t ci = 0; ci < sizeof test_cols / sizeof test_cols[0]; ci++) {
+            uint32_t x = test_cols[ci];
+            uint32_t band = 17u;
+            uint32_t y0 = band * 64u + 13u;  // 8px glyph spans rows [y0..y0+7] -> intersects EVERY phase 0..7!
+            for (uint32_t dy = 0u; dy < 8u; dy++) fa[(size_t)(y0 + dy) * W + x] ^= 0x5Au;
+            for (uint32_t ph = 0u; ph < 8u; ph++) {
+                heap_font_atlas_hash_bands_8row(fa, W, W, H, ph, ph_cur);
+                assert(heap_font_atlas_band_dirty_mask(ph_base[ph], ph_cur, 64u) == (1ull << band));
+            }
+            // Verify scratch-buffer all-phase rehash (buf_y0 = band*64 > 0) is BIT-IDENTICAL to full-atlas hashes:
+            uint64_t scratch_h[8];
+            const uint8_t *band_ptr = fa + (size_t)(band * 64u) * W;
+            heap_font_atlas_hash_band_all_phases(band_ptr, band * 64u, W, W, band * 64u, (band + 1u) * 64u, band, scratch_h);
+            for (uint32_t ph = 0u; ph < 8u; ph++) {
+                heap_font_atlas_hash_bands_8row(fa, W, W, H, ph, ph_cur);
+                assert(scratch_h[ph] == ph_cur[band]);
+            }
+            for (uint32_t dy = 0u; dy < 8u; dy++) fa[(size_t)(y0 + dy) * W + x] ^= 0x5Au;
+        }
+        // Single 1-px change on row y = 1024 + 5 (band 16, phase 5) caught by phase 5:
+        fa[(size_t)1029u * W + 1999u] ^= 0x80u;
+        heap_font_atlas_hash_bands_8row(fa, W, W, H, 5u, ph_cur);
+        assert(heap_font_atlas_band_dirty_mask(ph_base[5], ph_cur, 64u) == (1ull << 16));
+        free(fa);
+
+        // FlushMappedRange -> linear atlas row-span intersection:
+        uint32_t fy0 = 0, fh = 0;
+        uint64_t fa_addr = 0x350000000ull;
+        assert(heap_font_atlas_flush_row_span(fa_addr, 0ull, 2048ull, 4096u, fa_addr - 4096ull, 4096ull, &fy0, &fh) == false);
+        assert(heap_font_atlas_flush_row_span(fa_addr, 0ull, 2048ull, 4096u, fa_addr + 8388608ull, 4096ull, &fy0, &fh) == false);
+        assert(heap_font_atlas_flush_row_span(fa_addr, 0ull, 2048ull, 4096u, fa_addr + 2048ull * 100u + 512u, 4096ull, &fy0, &fh) == true);
+        assert(fy0 == 100u && fh == 3u);  // [100*2048+512, 102*2048+512) spans rows 100, 101, 102
+        assert(heap_font_atlas_flush_row_span(fa_addr, 0ull, 2048ull, 4096u, fa_addr - 1024ull, 5120ull, &fy0, &fh) == true);
+        assert(fy0 == 0u && fh == 2u);    // clamped to [0, 4096) -> rows 0..1
+
+        // 18b. Part 2: UBO L0 cross-submit + prefix hits, RecentRing cross-submit, 2 KB streaming detector:
+        HeapUboL0Cache l0 = {0};
+        uint64_t ob = 0, oo = 0, orng = 0;
+        heap_ubo_l0_store(&l0, 0, 1, 999ull, 10ull, 0x340800000ull, 1024ull, 0xBEEFull, 4096ull, 1024ull);
+        // Same submission, smaller declared cbuf_size (prefix hit returns requested size 512):
+        assert(heap_ubo_l0_lookup_ex(&l0, 0, 1, true, 999ull, 10ull, 0x340800000ull, 512ull, &ob, &oo, &orng) == true);
+        assert(ob == 0xBEEFull && oo == 4096ull && orng == 512ull);
+        // Cross-submission hit when fdedup==true (pending_seq 11 != 10):
+        assert(heap_ubo_l0_lookup_ex(&l0, 0, 1, true, 999ull, 11ull, 0x340800000ull, 1024ull, &ob, &oo, &orng) == true);
+        assert(ob == 0xBEEFull && oo == 4096ull && orng == 1024ull);
+        // Cross-submission rejected when fdedup==false:
+        assert(heap_ubo_l0_lookup_ex(&l0, 0, 1, false, 999ull, 11ull, 0x340800000ull, 1024ull, &ob, &oo, &orng) == false);
+        // Larger size request misses cleanly:
+        assert(heap_ubo_l0_lookup_ex(&l0, 0, 1, true, 999ull, 10ull, 0x340800000ull, 2048ull, &ob, &oo, &orng) == false);
+
+        HeapUboRecentRing rr2 = {0};
+        uint64_t rb2 = 0; uint32_t ro2 = 0;
+        heap_ubo_recent_store(&rr2, 88ull, 5u, 0x340900000ull, 1024u, 0xCAFEull, 64u);
+        assert(heap_ubo_recent_lookup_ex(&rr2, true, 88ull, 9u, 0x340900000ull, 1024u, true, &rb2, &ro2) == true);
+        assert(rb2 == 0xCAFEull && ro2 == 64u);
+        assert(heap_ubo_recent_lookup_ex(&rr2, false, 88ull, 9u, 0x340900000ull, 1024u, true, &rb2, &ro2) == false);
+
+        HeapUboStreamTracker st2 = {0};
+        assert(heap_ubo_stream_observe_ex(&st2, 1, 2, 0x340A00000ull, 1536u, HEAP_UBO_EPHEMERAL_MAX_BYTES, HEAP_UBO_EPHEMERAL_MAX_STEP) == false);
+        assert(heap_ubo_stream_observe_ex(&st2, 1, 2, 0x340A00800ull, 1536u, HEAP_UBO_EPHEMERAL_MAX_BYTES, HEAP_UBO_EPHEMERAL_MAX_STEP) == false);
+        assert(heap_ubo_stream_observe_ex(&st2, 1, 2, 0x340A01000ull, 1536u, HEAP_UBO_EPHEMERAL_MAX_BYTES, HEAP_UBO_EPHEMERAL_MAX_STEP) == true);
+        // 64B pow2 direct alignment:
+        assert(heap_ubo_direct_eligible(true, true, 0x340000040ull, 256ull, 0x340000000ull, 0x80000000ull, 64ull, 65536ull, false, false, false, false, false, false) == true);
+        assert(heap_ubo_direct_eligible(true, true, 0x340000020ull, 256ull, 0x340000000ull, 0x80000000ull, 64ull, 65536ull, false, false, false, false, false, false) == false);
+
+        // 18c. Part 3: Progressive low-yield backoff, prealloc_v2, orphaned mipmapped RS_SCENE RT trim:
+        assert(heap_tex_low_yield_backoff_frames(0u) == 0ull);
+        assert(heap_tex_low_yield_backoff_frames(1u) == 90ull);
+        assert(heap_tex_low_yield_backoff_frames(2u) == 180ull);
+        assert(heap_tex_low_yield_backoff_frames(3u) == 300ull);
+        assert(heap_tex_evict_cooldown_frames_ex(false, 2u) == 180ull);
+        assert(heap_tex_evict_cooldown_frames_ex(false, 3u) == 300ull);
+        assert(heap_tex_evict_cooldown_frames_ex(true, 3u) == 90ull);  // emergency caps backoff at 90f
+
+        const uint64_t bud330 = 330ull << 20;
+        // faux123 working set at 325/330 MB + 6 MB alloc (projected 331 MB <= 346 MB emergency ceiling): NO churn!
+        assert(heap_tex_prealloc_should_evict_v2(325ull << 20, bud330, 6ull << 20, 500ull, 0ull, 0u) == false);
+        // Projected > 346 MB emergency ceiling -> triggers immediately!
+        assert(heap_tex_prealloc_should_evict_v2(325ull << 20, bud330, 22ull << 20, 500ull, 0ull, 0u) == true);
+        // Already over budget (332 MB) + 6 MB alloc -> triggers after cooldown:
+        assert(heap_tex_prealloc_should_evict_v2(332ull << 20, bud330, 6ull << 20, 500ull, 100ull, 1u) == true);
+        assert(heap_tex_prealloc_should_evict_v2(332ull << 20, bud330, 6ull << 20, 500ull, 450ull, 1u) == false);
+
+        // Orphaned dynamic-resolution mipmapped RS_SCENE RT (levels=6, layers=1, target=1, rs_group=1):
+        HeapTexEvictInfo mip_rt = {
+            .alloc_bytes = 12ull << 20, .last_seq = 10, .last_frame = 100, .width = 1600, .height = 900,
+            .levels = 6, .layers = 1, .target = 1, .rs_group = 1, .has_image = true, .gpu_owned = true, .in_world = true,
+        };
+        assert(heap_stale_rt_evict_eligible(&mip_rt, 20, 240, 60) == false);  // idle 140 < 150 -> protected
+        assert(heap_stale_rt_evict_eligible(&mip_rt, 20, 250, 60) == true);   // idle 150 >= 150 -> evicted!
+        mip_rt.rs_group = 0;  // RS_NONE mipmapped RT (persistent terrain/shadow) stays strictly protected!
+        assert(heap_stale_rt_evict_eligible(&mip_rt, 20, 1000, 60) == false);
+        mip_rt.rs_group = 2;  // RS_OUT mipmapped RT stays protected!
+        assert(heap_stale_rt_evict_eligible(&mip_rt, 20, 1000, 60) == false);
+
+        // 18d. Part 4: gpufloor headroom==1.00 must NOT block batt < 42.5 C && thermal <= 3:
+        GpuFloorSmart gfs = {0};
+        gpufloor_smart_update(&gfs, 1000000000ull, 0ull, 39600, 3, 1000, GPUFLOOR_DEFAULT_MAX_TEMP_MC);
+        gpufloor_smart_update(&gfs, 1500000000ull, 95000000ull, 39600, 3, 1000, GPUFLOOR_DEFAULT_MAX_TEMP_MC);  // 19% gpuwait
+        assert(gfs.gpu_bound == true);
+        assert(gfs.temp_hot == false);
+        assert(gpufloor_smart_allow_auto(&gfs) == true);
+
+        // Even after latching temp_hot (e.g. startup batt=-1 + headroom=1000 or brief 42.5 C excursion),
+        // headroom==1.00 must NOT keep temp_hot latched once thermal <= 2 (at 41.0 C) or batt <= 40.5 C at thermal 3:
+        GpuFloorSmart gfs2 = {0};
+        gpufloor_smart_update(&gfs2, 1000000000ull, 0ull, -1, 3, 1000, GPUFLOOR_DEFAULT_MAX_TEMP_MC);
+        assert(gfs2.temp_hot == true);  // batt unavailable -> headroom/thermal fallback latches
+        // Real batt arrives at 41.0 C with thermal=2 and S22 headroom still 1.00 -> MUST clear!
+        gpufloor_smart_update(&gfs2, 1500000000ull, 95000000ull, 41000, 2, 1000, GPUFLOOR_DEFAULT_MAX_TEMP_MC);
+        assert(gfs2.temp_hot == false);
+        assert(gpufloor_smart_allow_auto(&gfs2) == true);
+
+        // Latch at batt=42.5 C + thermal=3, then cool to 39.6 C + thermal=3 with headroom=1.00 -> MUST clear!
+        gpufloor_smart_update(&gfs2, 2000000000ull, 190000000ull, 42500, 3, 1000, GPUFLOOR_DEFAULT_MAX_TEMP_MC);
+        assert(gfs2.temp_hot == true);
+        gpufloor_smart_update(&gfs2, 2500000000ull, 285000000ull, 39600, 3, 1000, GPUFLOOR_DEFAULT_MAX_TEMP_MC);
+        assert(gfs2.temp_hot == false);
+        assert(gpufloor_smart_allow_auto(&gfs2) == true);
+
+        // Thermal 4 (CRITICAL) and batt >= 43.0 C STILL hard-disable:
+        gpufloor_smart_update(&gfs2, 3000000000ull, 380000000ull, 39600, 4, 1000, GPUFLOOR_DEFAULT_MAX_TEMP_MC);
+        assert(gfs2.temp_hot == true);
+        assert(gpufloor_smart_allow_auto(&gfs2) == false);
+    }
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/1700/800 + font_neon_8row_flush + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff, snap_large)\n");
     return 0;
 }

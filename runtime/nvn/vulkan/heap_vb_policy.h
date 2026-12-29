@@ -165,7 +165,13 @@ static inline bool heap_ubo_direct_eligible(bool direct_ubo_on, bool gmem_placed
     if (inline_marked || bcopy_pend || needs_cpu_patch) return false;
     if (addr < heap_base || addr - heap_base > gmem_size || size > gmem_size - (addr - heap_base)) return false;
     uint64_t off = addr - heap_base;
-    if (min_ubo_align > 1 && (off % min_ubo_align) != 0) return false;
+    if (min_ubo_align > 1) {
+        if ((min_ubo_align & (min_ubo_align - 1ull)) == 0ull) {
+            if ((off & (min_ubo_align - 1ull)) != 0ull) return false;
+        } else if ((off % min_ubo_align) != 0ull) {
+            return false;
+        }
+    }
     if (!is_const_bank && sync_lag_active && !force_all_direct) return false;
     return true;
 }
@@ -472,14 +478,33 @@ static inline uint64_t heap_tex_emergency_ceiling_bytes(uint64_t budget_bytes) {
     return budget_bytes ? budget_bytes + ((uint64_t)HEAP_TEX_EMERGENCY_OVER_MB << 20) : 0ull;
 }
 
+// Progressive low-yield backoff: 1st low-yield pass -> 90f (~3 s), 2nd -> 180f (~6 s), 3rd+ -> 300f (~10 s).
+// Prevents repeated 1-5 MB eviction churn on drivers (e.g. faux123) where active working set sits right at budget.
+static inline uint64_t heap_tex_low_yield_backoff_frames(uint32_t low_yield_streak) {
+    if (low_yield_streak == 0u) return 0ull;
+    if (low_yield_streak == 1u) return (uint64_t)HEAP_TEX_LOW_YIELD_BACKOFF_FRAMES;
+    if (low_yield_streak == 2u) return (uint64_t)HEAP_TEX_LOW_YIELD_BACKOFF_FRAMES * 2ull;
+    return 300ull;
+}
+
 // Cooldown in frames required before the next general/emergency texture budget eviction pass:
-//   - 90 frames whenever the previous pass freed < 4 MB (low-yield backoff; prevents per-frame 0 MB microdip storms).
+//   - Progressive low-yield backoff (90f -> 180f -> 300f) for normal passes; capped at 90f for emergency (> +16 MB)
+//     so real memory climbs still trigger promptly.
 //   - 45 frames minimum between emergency (> budget + 16 MB) evictions.
 //   - 90 frames between normal (> budget) evictions.
-static inline uint64_t heap_tex_evict_cooldown_frames(bool emergency, bool prev_low_yield) {
-    if (prev_low_yield) return (uint64_t)HEAP_TEX_LOW_YIELD_BACKOFF_FRAMES;
+static inline uint64_t heap_tex_evict_cooldown_frames_ex(bool emergency, uint32_t low_yield_streak) {
+    if (low_yield_streak > 0u) {
+        uint64_t b = heap_tex_low_yield_backoff_frames(low_yield_streak);
+        if (emergency && b > (uint64_t)HEAP_TEX_LOW_YIELD_BACKOFF_FRAMES)
+            b = (uint64_t)HEAP_TEX_LOW_YIELD_BACKOFF_FRAMES;
+        return b;
+    }
     return emergency ? (uint64_t)HEAP_TEX_EMERGENCY_COOLDOWN_FRAMES
                      : (uint64_t)HEAP_TEX_EVICT_COOLDOWN_FRAMES;
+}
+
+static inline uint64_t heap_tex_evict_cooldown_frames(bool emergency, bool prev_low_yield) {
+    return heap_tex_evict_cooldown_frames_ex(emergency, prev_low_yield ? 1u : 0u);
 }
 
 // True when general texture budget eviction should run, respecting both the 45-frame emergency cooldown and the
@@ -537,17 +562,17 @@ static inline bool heap_tex_evict_slice_should_stop(bool emergency, int evicted,
 //     16-MB slice per frame across consecutive frames until live_bytes <= target_bytes.
 //   - New normal trigger (!draining): requires live_bytes > budget_bytes, outside 45-frame post-menu settle window,
 //     and 90-frame cooldown elapsed.
-static inline bool heap_tex_budget_should_evict_slice(uint64_t live_bytes, uint64_t budget_bytes, uint64_t target_bytes,
-                                                      uint64_t now_frame, uint64_t last_evict_frame,
-                                                      uint64_t last_slice_frame, uint64_t menu_exit_frame,
-                                                      bool prev_low_yield, bool draining,
-                                                      bool *out_emergency, bool *out_continue_drain) {
+static inline bool heap_tex_budget_should_evict_slice_ex(uint64_t live_bytes, uint64_t budget_bytes, uint64_t target_bytes,
+                                                         uint64_t now_frame, uint64_t last_evict_frame,
+                                                         uint64_t last_slice_frame, uint64_t menu_exit_frame,
+                                                         uint32_t low_yield_streak, bool draining,
+                                                         bool *out_emergency, bool *out_continue_drain) {
     if (out_emergency) *out_emergency = false;
     if (out_continue_drain) *out_continue_drain = false;
     if (!budget_bytes) return false;
     bool emergency = live_bytes > heap_tex_emergency_ceiling_bytes(budget_bytes);
     if (emergency) {
-        uint64_t ecd = heap_tex_evict_cooldown_frames(true, prev_low_yield);
+        uint64_t ecd = heap_tex_evict_cooldown_frames_ex(true, low_yield_streak);
         bool ecd_ok = !last_evict_frame || now_frame < last_evict_frame || now_frame - last_evict_frame >= ecd;
         if (ecd_ok) {
             if (out_emergency) *out_emergency = true;
@@ -564,8 +589,40 @@ static inline bool heap_tex_budget_should_evict_slice(uint64_t live_bytes, uint6
     }
     if (live_bytes <= budget_bytes) return false;
     if (heap_tex_in_post_menu_settle(now_frame, menu_exit_frame)) return false;
-    uint64_t ncd = heap_tex_evict_cooldown_frames(false, prev_low_yield);
+    uint64_t ncd = heap_tex_evict_cooldown_frames_ex(false, low_yield_streak);
     if (last_evict_frame && now_frame >= last_evict_frame && now_frame - last_evict_frame < ncd)
+        return false;
+    return true;
+}
+
+static inline bool heap_tex_budget_should_evict_slice(uint64_t live_bytes, uint64_t budget_bytes, uint64_t target_bytes,
+                                                      uint64_t now_frame, uint64_t last_evict_frame,
+                                                      uint64_t last_slice_frame, uint64_t menu_exit_frame,
+                                                      bool prev_low_yield, bool draining,
+                                                      bool *out_emergency, bool *out_continue_drain) {
+    return heap_tex_budget_should_evict_slice_ex(live_bytes, budget_bytes, target_bytes, now_frame, last_evict_frame,
+                                                 last_slice_frame, menu_exit_frame, prev_low_yield ? 1u : 0u, draining,
+                                                 out_emergency, out_continue_drain);
+}
+
+// Pre-allocation emergency guard for >= 4 MB textures/RTs:
+//   - Only triggers when live_bytes is ALREADY over budget OR projected exceeds the emergency ceiling (budget + 16 MB),
+//     so an active working set sitting just under budget (e.g. 325/330 MB on faux123) doesn't trigger emergency churn
+//     every time a single 4-8 MB texture is allocated.
+static inline bool heap_tex_prealloc_should_evict_v2(uint64_t live_bytes, uint64_t budget_bytes,
+                                                     uint64_t req_bytes, uint64_t now_frame,
+                                                     uint64_t last_evict_frame, uint32_t low_yield_streak) {
+    if (!budget_bytes || req_bytes < (uint64_t)HEAP_TEX_PREALLOC_EVICT_MIN_BYTES)
+        return false;
+    uint64_t projected = (UINT64_MAX - live_bytes < req_bytes) ? UINT64_MAX : (live_bytes + req_bytes);
+    uint64_t emerg_ceil = heap_tex_emergency_ceiling_bytes(budget_bytes);
+    if (live_bytes <= budget_bytes && projected <= emerg_ceil) return false;
+    if (projected <= budget_bytes) return false;
+    if (last_evict_frame && now_frame == last_evict_frame) return false;
+    if (low_yield_streak == 0u && projected > emerg_ceil)
+        return true;
+    uint64_t cooldown = heap_tex_evict_cooldown_frames_ex(projected > emerg_ceil, low_yield_streak);
+    if (last_evict_frame && now_frame >= last_evict_frame && now_frame - last_evict_frame < cooldown)
         return false;
     return true;
 }
@@ -913,8 +970,16 @@ static inline bool heap_stale_rt_evict_eligible(const HeapTexEvictInfo *t, uint6
     if (t->pinned || heap_tex_recently_presented(t, now_frame) || t->has_pending_cpu || t->is_font_atlas) return false;
     if (t->last_seq > done_seq) return false;
     uint64_t req_idle = heap_stale_rt_effective_idle(t->alloc_bytes, t->is_depth, idle_frames);
+    if (t->target != 1 || t->layers > 1) return false;
+    // Orphaned dynamic-resolution mipmapped RS_SCENE chains (e.g. 1600x900/1280x720 bloom/Hi-Z pyramids) may be
+    // evicted during in-world gameplay after >= 150 frames (~5 s) of complete non-use; non-world and persistent
+    // RS_NONE/RS_OUT mipmapped targets stay strictly protected.
+    if (t->levels > 1) {
+        if (t->rs_group != 1 || !t->in_world) return false;
+        if (req_idle < (uint64_t)HEAP_TEX_EVICT_IDLE_FRAMES_DEFAULT)
+            req_idle = (uint64_t)HEAP_TEX_EVICT_IDLE_FRAMES_DEFAULT;
+    }
     if (now_frame >= t->last_frame && now_frame - t->last_frame < req_idle) return false;
-    if (t->target != 1 || t->levels > 1 || t->layers > 1) return false;
     if (t->rs_group == 2 && !t->in_world) return false;  // protect RS_OUT loading/title backdrops while !in_world
     if (t->rs_group == 0 && !t->is_depth) return false;
     if (t->width <= HEAP_TEX_SMALL_ICON_MAX_DIM && t->height <= HEAP_TEX_SMALL_ICON_MAX_DIM) return false;
@@ -1963,7 +2028,9 @@ static inline uint64_t heap_ubo_fast_hash(const void *data, uint64_t size) {
 // still deduplicating immediate same-draw VS+FS or adjacent-draw sharing in a 256-byte L1 ring.
 enum {
     HEAP_UBO_SMALL_MAX_BYTES = 512,
+    HEAP_UBO_EPHEMERAL_MAX_BYTES = 2048,
     HEAP_UBO_STREAM_MAX_STEP = 2048,
+    HEAP_UBO_EPHEMERAL_MAX_STEP = 8192,
     HEAP_UBO_STREAM_STREAK_TRIG = 2,
     HEAP_UBO_RECENT_SLOTS = 8,
 };
@@ -1983,26 +2050,29 @@ static inline void heap_ubo_stream_reset(HeapUboStreamTracker *t) {
     }
 }
 
-// Returns true when (stage, slot) exhibits streaming per-draw ring-buffer UBO behavior for <= 512 B UBOs.
-static inline bool heap_ubo_stream_observe(HeapUboStreamTracker *t, int stage, int slot, uint64_t addr, uint64_t size) {
-    if (!t || (unsigned)stage >= 2u || (unsigned)slot >= 18u || size == 0ull || size > (uint64_t)HEAP_UBO_SMALL_MAX_BYTES)
+// Returns true when (stage, slot) exhibits streaming per-draw ring-buffer UBO behavior up to max_bytes.
+static inline bool heap_ubo_stream_observe_ex(HeapUboStreamTracker *t, int stage, int slot, uint64_t addr,
+                                              uint64_t size, uint64_t max_bytes, uint64_t max_step) {
+    if (!t || (unsigned)stage >= 2u || (unsigned)slot >= 18u || size == 0ull || size > max_bytes)
         return false;
     uint64_t prev = t->last_addr[stage][slot];
     t->last_addr[stage][slot] = addr;
-    if (!prev) {
+    if (!prev || addr == prev) {
         t->streak[stage][slot] = 0u;
         return false;
     }
-    if (addr == prev) {
-        t->streak[stage][slot] = 0u;
-        return false;
-    }
-    if (addr > prev && (addr - prev) <= (uint64_t)HEAP_UBO_STREAM_MAX_STEP) {
+    if (addr > prev && (addr - prev) <= max_step) {
         if (t->streak[stage][slot] < 255u) t->streak[stage][slot]++;
     } else {
         t->streak[stage][slot] >>= 1;
     }
     return t->streak[stage][slot] >= (uint8_t)HEAP_UBO_STREAM_STREAK_TRIG;
+}
+
+// Returns true when (stage, slot) exhibits streaming per-draw ring-buffer UBO behavior for <= 512 B UBOs.
+static inline bool heap_ubo_stream_observe(HeapUboStreamTracker *t, int stage, int slot, uint64_t addr, uint64_t size) {
+    return heap_ubo_stream_observe_ex(t, stage, slot, addr, size, (uint64_t)HEAP_UBO_SMALL_MAX_BYTES,
+                                      (uint64_t)HEAP_UBO_STREAM_MAX_STEP);
 }
 
 typedef struct {
@@ -2027,16 +2097,16 @@ static inline void heap_ubo_recent_reset(HeapUboRecentRing *r) {
     r->key = 0ull;
 }
 
-static inline bool heap_ubo_recent_lookup(const HeapUboRecentRing *r, uint64_t active_key, uint32_t pending_seq,
-                                          uint64_t addr, uint64_t size, bool allow_larger,
-                                          uint64_t *out_buf, uint32_t *out_off) {
+static inline bool heap_ubo_recent_lookup_ex(const HeapUboRecentRing *r, bool fdedup, uint64_t active_key,
+                                             uint32_t pending_seq, uint64_t addr, uint64_t size, bool allow_larger,
+                                             uint64_t *out_buf, uint32_t *out_off) {
     if (!r || r->key != active_key || !r->valid_mask) return false;
     uint8_t m = r->valid_mask;
     while (m) {
         int i = __builtin_ctz((unsigned)m);
         m &= (uint8_t)(m - 1u);
         const HeapUboRecentEnt *e = &r->ent[i];
-        if (e->sub_seq == pending_seq && e->addr == addr &&
+        if ((fdedup || e->sub_seq == pending_seq) && e->addr == addr &&
             (e->size == size || (allow_larger && e->size > size))) {
             if (out_buf) *out_buf = e->buf_handle;
             if (out_off) *out_off = e->off;
@@ -2044,6 +2114,12 @@ static inline bool heap_ubo_recent_lookup(const HeapUboRecentRing *r, uint64_t a
         }
     }
     return false;
+}
+
+static inline bool heap_ubo_recent_lookup(const HeapUboRecentRing *r, uint64_t active_key, uint32_t pending_seq,
+                                          uint64_t addr, uint64_t size, bool allow_larger,
+                                          uint64_t *out_buf, uint32_t *out_off) {
+    return heap_ubo_recent_lookup_ex(r, false, active_key, pending_seq, addr, size, allow_larger, out_buf, out_off);
 }
 
 static inline void heap_ubo_recent_store(HeapUboRecentRing *r, uint64_t active_key, uint32_t pending_seq,
@@ -2097,6 +2173,24 @@ static inline void heap_ubo_l0_reset(HeapUboL0Cache *c) {
     if (!c) return;
     c->active_mask = 0ull;
     c->epoch_key = 0ull;
+}
+
+static inline bool heap_ubo_l0_lookup_ex(const HeapUboL0Cache *c, int stage, int slot, bool fdedup,
+                                         uint64_t active_key, uint64_t pending_seq,
+                                         uint64_t addr, uint64_t size,
+                                         uint64_t *out_buf, uint64_t *out_off, uint64_t *out_range) {
+    if (!c || (unsigned)stage >= (unsigned)HEAP_UBO_L0_STAGES || (unsigned)slot >= (unsigned)HEAP_UBO_L0_SLOTS)
+        return false;
+    if (c->epoch_key != active_key) return false;
+    unsigned idx = (unsigned)stage * (unsigned)HEAP_UBO_L0_SLOTS + (unsigned)slot;
+    if (!(c->active_mask & (1ull << idx))) return false;
+    const HeapUboL0Ent *e = &c->ent[idx];
+    if (e->key != active_key || (!fdedup && e->sub_seq != pending_seq) || e->addr != addr || e->size < size)
+        return false;
+    if (out_buf) *out_buf = e->buf_handle;
+    if (out_off) *out_off = e->buf_off;
+    if (out_range) *out_range = size <= e->buf_range ? size : e->buf_range;
+    return true;
 }
 
 static inline bool heap_ubo_l0_lookup(const HeapUboL0Cache *c, int stage, int slot,
@@ -2175,6 +2269,8 @@ enum {
     HEAP_FONT_ATLAS_BANDS = 64,
     HEAP_FONT_ATLAS_BAND_PARTIAL_MAX = 16,
     HEAP_FONT_ATLAS_ODD_CHECK_FRAMES = 60,
+    HEAP_FONT_ATLAS_STRIDE_ROWS = 8,
+    HEAP_FONT_ATLAS_FLUSH_SAFETY_FRAMES = 60,
     HEAP_FONT_ATLAS_SAMPLE_PAGE = 4096,
     HEAP_FONT_ATLAS_SAMPLE_CHUNK = 64,
     HEAP_FONT_ATLAS_SAFETY_FRAMES = 30,
@@ -2411,6 +2507,302 @@ static inline int heap_font_atlas_band_dirty_spans(uint64_t dirty_mask, uint32_t
         }
     }
     return n;
+}
+
+// General strided full-width band hash: hashes rows [y0 + (phase % step), y1) stepping by `step` rows across
+// ALL horizontal columns [0, row_bytes). step=8 (rotating phase 0..7) reads only 1 MB per check on a 2048x4096
+// R8 linear atlas (4x less DRAM traffic / L3 thrash than step=2) while catching every >= 8 px glyph immediately.
+static inline uint64_t heap_font_atlas_hash_band_strided_scalar(const uint8_t *src, uint32_t row_bytes,
+                                                                uint64_t stride_bytes, uint32_t y0, uint32_t y1,
+                                                                uint32_t phase, uint32_t step, uint32_t band_idx) {
+    if (!src || !row_bytes || stride_bytes < (uint64_t)row_bytes || y0 >= y1 || !step) return 0ull;
+    uint32_t ph = phase % step;
+    uint64_t seed = ((uint64_t)band_idx * 0x9E3779B97F4A7C15ull) ^
+                    ((uint64_t)ph * 0xBF58476D1CE4E5B9ull) ^
+                    ((uint64_t)step * 0x94D049BB133111EBull) ^
+                    (uint64_t)row_bytes;
+    uint64_t a0_0 = 0x9E3779B97F4A7C15ull ^ seed, a0_1 = 0x94D049BB133111EBull + seed;
+    uint64_t a1_0 = 0xBF58476D1CE4E5B9ull + seed, a1_1 = 0xC2B2AE3D27D4EB4Full ^ seed;
+    uint64_t a2_0 = 0xD6E8FEB86659FD93ull ^ seed, a2_1 = 0xA0761D6478BD642Full + seed;
+    uint64_t a3_0 = 0xE7037ED1A0B428DBull + seed, a3_1 = 0x8EBC6AF09C88C6E3ull ^ seed;
+    for (uint32_t y = y0 + ph; y < y1; y += step) {
+        const uint8_t *p = src + (uint64_t)y * stride_bytes;
+        uint64_t rseed = ((uint64_t)y * 0x9E3779B97F4A7C15ull) ^ 0xBF58476D1CE4E5B9ull;
+        uint64_t pos_0 = rseed, pos_1 = rseed ^ 0x94D049BB133111EBull;
+        uint32_t x = 0u;
+        for (; x + 64u <= row_bytes; x += 64u) {
+            uint64_t v0_0, v0_1, v1_0, v1_1, v2_0, v2_1, v3_0, v3_1;
+            __builtin_memcpy(&v0_0, p + x + 0u, 8);
+            __builtin_memcpy(&v0_1, p + x + 8u, 8);
+            __builtin_memcpy(&v1_0, p + x + 16u, 8);
+            __builtin_memcpy(&v1_1, p + x + 24u, 8);
+            __builtin_memcpy(&v2_0, p + x + 32u, 8);
+            __builtin_memcpy(&v2_1, p + x + 40u, 8);
+            __builtin_memcpy(&v3_0, p + x + 48u, 8);
+            __builtin_memcpy(&v3_1, p + x + 56u, 8);
+            a0_0 = (a0_0 ^ v0_0) + pos_0; a0_1 = (a0_1 ^ v0_1) + pos_1;
+            a1_0 = (a1_0 ^ v1_0) + pos_0; a1_1 = (a1_1 ^ v1_1) + pos_1;
+            a2_0 = (a2_0 ^ v2_0) + pos_0; a2_1 = (a2_1 ^ v2_1) + pos_1;
+            a3_0 = (a3_0 ^ v3_0) + pos_0; a3_1 = (a3_1 ^ v3_1) + pos_1;
+            pos_0 += 0x9E3779B97F4A7C15ull;
+            pos_1 += 0xBF58476D1CE4E5B9ull;
+        }
+        while (x + 8u <= row_bytes) {
+            uint64_t w = 0ull;
+            __builtin_memcpy(&w, p + x, 8);
+            a0_0 = (a0_0 ^ w) + pos_0;
+            a1_0 = (a1_0 + w) ^ pos_1;
+            pos_0 += 0x9E3779B97F4A7C15ull;
+            x += 8u;
+        }
+        if (x < row_bytes) {
+            uint64_t tail = 0ull;
+            uint32_t sh = 0u;
+            while (x < row_bytes) {
+                tail |= (uint64_t)p[x++] << sh;
+                sh += 8u;
+            }
+            a2_0 = (a2_0 ^ tail) + pos_0;
+            a3_0 = (a3_0 + tail) ^ pos_1;
+        }
+        uint64_t t0_0 = a0_0 ^ (a0_0 >> 29), t0_1 = a0_1 ^ (a0_1 >> 29);
+        uint64_t na0_0 = a1_1 + pos_0, na0_1 = a1_0 + pos_1;
+        uint64_t na1_0 = a2_0 + t0_0, na1_1 = a2_1 + t0_1;
+        uint64_t na2_0 = a3_1 ^ (t0_0 << 13), na2_1 = a3_0 ^ (t0_1 << 13);
+        uint64_t na3_0 = t0_0 + na0_0, na3_1 = t0_1 + na0_1;
+        a0_0 = na0_0; a0_1 = na0_1;
+        a1_0 = na1_0; a1_1 = na1_1;
+        a2_0 = na2_0; a2_1 = na2_1;
+        a3_0 = na3_0; a3_1 = na3_1;
+    }
+    uint64_t h = heap_mix64(a0_0 ^ 0x9E3779B97F4A7C15ull) ^
+                 heap_mix64(a0_1 + 0xBF58476D1CE4E5B9ull) ^
+                 heap_mix64(a1_0 ^ 0x94D049BB133111EBull) ^
+                 heap_mix64(a1_1 + 0xC2B2AE3D27D4EB4Full) ^
+                 heap_mix64(a2_0 ^ 0xD6E8FEB86659FD93ull) ^
+                 heap_mix64(a2_1 + 0xA0761D6478BD642Full) ^
+                 heap_mix64(a3_0 ^ 0xE7037ED1A0B428DBull) ^
+                 heap_mix64(a3_1 + 0x8EBC6AF09C88C6E3ull);
+    return heap_mix64(h ^ (uint64_t)band_idx);
+}
+
+static inline uint64_t heap_font_atlas_hash_band_strided(const uint8_t *src, uint32_t row_bytes,
+                                                         uint64_t stride_bytes, uint32_t y0, uint32_t y1,
+                                                         uint32_t phase, uint32_t step, uint32_t band_idx) {
+#if defined(__aarch64__)
+    if (!src || !row_bytes || stride_bytes < (uint64_t)row_bytes || y0 >= y1 || !step) return 0ull;
+    uint32_t ph = phase % step;
+    uint64_t seed = ((uint64_t)band_idx * 0x9E3779B97F4A7C15ull) ^
+                    ((uint64_t)ph * 0xBF58476D1CE4E5B9ull) ^
+                    ((uint64_t)step * 0x94D049BB133111EBull) ^
+                    (uint64_t)row_bytes;
+    uint64x2_t a0 = {0x9E3779B97F4A7C15ull ^ seed, 0x94D049BB133111EBull + seed};
+    uint64x2_t a1 = {0xBF58476D1CE4E5B9ull + seed, 0xC2B2AE3D27D4EB4Full ^ seed};
+    uint64x2_t a2 = {0xD6E8FEB86659FD93ull ^ seed, 0xA0761D6478BD642Full + seed};
+    uint64x2_t a3 = {0xE7037ED1A0B428DBull + seed, 0x8EBC6AF09C88C6E3ull ^ seed};
+    const uint64x2_t vstep = {0x9E3779B97F4A7C15ull, 0xBF58476D1CE4E5B9ull};
+    for (uint32_t y = y0 + ph; y < y1; y += step) {
+        const uint8_t *p = src + (uint64_t)y * stride_bytes;
+        uint64_t rseed = ((uint64_t)y * 0x9E3779B97F4A7C15ull) ^ 0xBF58476D1CE4E5B9ull;
+        uint64x2_t pos = {rseed, rseed ^ 0x94D049BB133111EBull};
+        uint32_t x = 0u;
+        for (; x + 64u <= row_bytes; x += 64u) {
+            uint64x2_t v0 = vld1q_u64((const uint64_t *)(p + x + 0u));
+            uint64x2_t v1 = vld1q_u64((const uint64_t *)(p + x + 16u));
+            uint64x2_t v2 = vld1q_u64((const uint64_t *)(p + x + 32u));
+            uint64x2_t v3 = vld1q_u64((const uint64_t *)(p + x + 48u));
+            a0 = vaddq_u64(veorq_u64(a0, v0), pos);
+            a1 = vaddq_u64(veorq_u64(a1, v1), pos);
+            a2 = vaddq_u64(veorq_u64(a2, v2), pos);
+            a3 = vaddq_u64(veorq_u64(a3, v3), pos);
+            pos = vaddq_u64(pos, vstep);
+        }
+        if (x < row_bytes) {
+            uint64_t a0_0 = vgetq_lane_u64(a0, 0), a0_1 = vgetq_lane_u64(a0, 1);
+            uint64_t a1_0 = vgetq_lane_u64(a1, 0), a1_1 = vgetq_lane_u64(a1, 1);
+            uint64_t a2_0 = vgetq_lane_u64(a2, 0), a2_1 = vgetq_lane_u64(a2, 1);
+            uint64_t a3_0 = vgetq_lane_u64(a3, 0), a3_1 = vgetq_lane_u64(a3, 1);
+            uint64_t pos_0 = vgetq_lane_u64(pos, 0), pos_1 = vgetq_lane_u64(pos, 1);
+            while (x + 8u <= row_bytes) {
+                uint64_t w = 0ull;
+                __builtin_memcpy(&w, p + x, 8);
+                a0_0 = (a0_0 ^ w) + pos_0;
+                a1_0 = (a1_0 + w) ^ pos_1;
+                pos_0 += 0x9E3779B97F4A7C15ull;
+                x += 8u;
+            }
+            if (x < row_bytes) {
+                uint64_t tail = 0ull;
+                uint32_t sh = 0u;
+                while (x < row_bytes) {
+                    tail |= (uint64_t)p[x++] << sh;
+                    sh += 8u;
+                }
+                a2_0 = (a2_0 ^ tail) + pos_0;
+                a3_0 = (a3_0 + tail) ^ pos_1;
+            }
+            a0 = (uint64x2_t){a0_0, a0_1};
+            a1 = (uint64x2_t){a1_0, a1_1};
+            a2 = (uint64x2_t){a2_0, a2_1};
+            a3 = (uint64x2_t){a3_0, a3_1};
+            pos = (uint64x2_t){pos_0, pos_1};
+        }
+        uint64x2_t t0 = veorq_u64(a0, vshrq_n_u64(a0, 29));
+        uint64x2_t na0 = vaddq_u64(vextq_u64(a1, a1, 1), pos);
+        uint64x2_t na1 = vaddq_u64(a2, t0);
+        uint64x2_t na2 = veorq_u64(vextq_u64(a3, a3, 1), vshlq_n_u64(t0, 13));
+        uint64x2_t na3 = vaddq_u64(t0, na0);
+        a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+    }
+    uint64_t a0_0 = vgetq_lane_u64(a0, 0), a0_1 = vgetq_lane_u64(a0, 1);
+    uint64_t a1_0 = vgetq_lane_u64(a1, 0), a1_1 = vgetq_lane_u64(a1, 1);
+    uint64_t a2_0 = vgetq_lane_u64(a2, 0), a2_1 = vgetq_lane_u64(a2, 1);
+    uint64_t a3_0 = vgetq_lane_u64(a3, 0), a3_1 = vgetq_lane_u64(a3, 1);
+    uint64_t h = heap_mix64(a0_0 ^ 0x9E3779B97F4A7C15ull) ^
+                 heap_mix64(a0_1 + 0xBF58476D1CE4E5B9ull) ^
+                 heap_mix64(a1_0 ^ 0x94D049BB133111EBull) ^
+                 heap_mix64(a1_1 + 0xC2B2AE3D27D4EB4Full) ^
+                 heap_mix64(a2_0 ^ 0xD6E8FEB86659FD93ull) ^
+                 heap_mix64(a2_1 + 0xA0761D6478BD642Full) ^
+                 heap_mix64(a3_0 ^ 0xE7037ED1A0B428DBull) ^
+                 heap_mix64(a3_1 + 0x8EBC6AF09C88C6E3ull);
+    return heap_mix64(h ^ (uint64_t)band_idx);
+#else
+    return heap_font_atlas_hash_band_strided_scalar(src, row_bytes, stride_bytes, y0, y1, phase, step, band_idx);
+#endif
+}
+
+static inline uint32_t heap_font_atlas_hash_bands_8row(const uint8_t *src, uint32_t row_bytes,
+                                                       uint64_t stride_bytes, uint32_t height,
+                                                       uint32_t phase,
+                                                       uint64_t out_hashes[HEAP_FONT_ATLAS_BANDS]) {
+    uint32_t nbands = heap_font_atlas_band_count(height);
+    if (!src || !row_bytes || stride_bytes < (uint64_t)row_bytes || !nbands || !out_hashes) return 0u;
+    uint32_t ph = phase & 7u;
+    for (uint32_t b = 0u; b < nbands; b++) {
+        uint32_t y0 = 0u, y1 = 0u;
+        heap_font_atlas_band_rows(b, nbands, height, &y0, &y1);
+        out_hashes[b] = heap_font_atlas_hash_band_strided(src, row_bytes, stride_bytes, y0, y1, ph,
+                                                          (uint32_t)HEAP_FONT_ATLAS_STRIDE_ROWS, b);
+    }
+    return nbands;
+}
+
+// Re-hashes all 8 row phases of a single band [y0, y1) from packed/strided buffer `band_src` whose row 0 corresponds
+// to atlas row `buf_y0` (so hashing directly from the cached upload scratch buffer keeps hashes 100% locked to the
+// exact bytes uploaded to the GPU even under concurrent game-CPU writes).
+static inline void heap_font_atlas_hash_band_all_phases(const uint8_t *buf_src, uint32_t buf_y0,
+                                                        uint32_t row_bytes, uint64_t stride_bytes,
+                                                        uint32_t y0, uint32_t y1, uint32_t band_idx,
+                                                        uint64_t out_phase_h[HEAP_FONT_ATLAS_STRIDE_ROWS]) {
+    if (!buf_src || !out_phase_h || y0 < buf_y0 || y0 >= y1) return;
+    // Pointer shifted back by buf_y0 rows is virtual-only; pass offset-adjusted row range directly instead of UB ptr sub.
+    uint32_t rel_y0 = y0 - buf_y0;
+    uint32_t rel_y1 = y1 - buf_y0;
+    for (uint32_t ph = 0u; ph < (uint32_t)HEAP_FONT_ATLAS_STRIDE_ROWS; ph++) {
+        // Map atlas row (y0 + ph) onto relative row (rel_y0 + ph), using the exact same row-y seed via a thin loop:
+        // Since buf_y0 == y0 for per-band or span_y0 <= y0, keep phase seed identical by passing y0..y1 on virtual base
+        // only when buf_y0 == 0, else hash using absolute y coordinates via direct pointer offset.
+        const uint8_t *p0 = buf_src + (uint64_t)rel_y0 * stride_bytes;
+        // Note: compute with exact same absolute row y as heap_font_atlas_hash_band_strided(atlas_base, ..., y0, y1, ph, 8, band_idx).
+        uint32_t nrows = rel_y1 - rel_y0;
+        if (buf_y0 == 0u) {
+            out_phase_h[ph] = heap_font_atlas_hash_band_strided(buf_src, row_bytes, stride_bytes, y0, y1, ph,
+                                                                (uint32_t)HEAP_FONT_ATLAS_STRIDE_ROWS, band_idx);
+        } else {
+            uint64_t seed = ((uint64_t)band_idx * 0x9E3779B97F4A7C15ull) ^
+                            ((uint64_t)ph * 0xBF58476D1CE4E5B9ull) ^
+                            ((uint64_t)HEAP_FONT_ATLAS_STRIDE_ROWS * 0x94D049BB133111EBull) ^
+                            (uint64_t)row_bytes;
+            uint64_t a0_0 = 0x9E3779B97F4A7C15ull ^ seed, a0_1 = 0x94D049BB133111EBull + seed;
+            uint64_t a1_0 = 0xBF58476D1CE4E5B9ull + seed, a1_1 = 0xC2B2AE3D27D4EB4Full ^ seed;
+            uint64_t a2_0 = 0xD6E8FEB86659FD93ull ^ seed, a2_1 = 0xA0761D6478BD642Full + seed;
+            uint64_t a3_0 = 0xE7037ED1A0B428DBull + seed, a3_1 = 0x8EBC6AF09C88C6E3ull ^ seed;
+            for (uint32_t dy = ph; dy < nrows; dy += (uint32_t)HEAP_FONT_ATLAS_STRIDE_ROWS) {
+                uint32_t y = y0 + dy;
+                const uint8_t *p = p0 + (uint64_t)dy * stride_bytes;
+                uint64_t rseed = ((uint64_t)y * 0x9E3779B97F4A7C15ull) ^ 0xBF58476D1CE4E5B9ull;
+                uint64_t pos_0 = rseed, pos_1 = rseed ^ 0x94D049BB133111EBull;
+                uint32_t x = 0u;
+                for (; x + 64u <= row_bytes; x += 64u) {
+                    uint64_t v0_0, v0_1, v1_0, v1_1, v2_0, v2_1, v3_0, v3_1;
+                    __builtin_memcpy(&v0_0, p + x + 0u, 8);
+                    __builtin_memcpy(&v0_1, p + x + 8u, 8);
+                    __builtin_memcpy(&v1_0, p + x + 16u, 8);
+                    __builtin_memcpy(&v1_1, p + x + 24u, 8);
+                    __builtin_memcpy(&v2_0, p + x + 32u, 8);
+                    __builtin_memcpy(&v2_1, p + x + 40u, 8);
+                    __builtin_memcpy(&v3_0, p + x + 48u, 8);
+                    __builtin_memcpy(&v3_1, p + x + 56u, 8);
+                    a0_0 = (a0_0 ^ v0_0) + pos_0; a0_1 = (a0_1 ^ v0_1) + pos_1;
+                    a1_0 = (a1_0 ^ v1_0) + pos_0; a1_1 = (a1_1 ^ v1_1) + pos_1;
+                    a2_0 = (a2_0 ^ v2_0) + pos_0; a2_1 = (a2_1 ^ v2_1) + pos_1;
+                    a3_0 = (a3_0 ^ v3_0) + pos_0; a3_1 = (a3_1 ^ v3_1) + pos_1;
+                    pos_0 += 0x9E3779B97F4A7C15ull;
+                    pos_1 += 0xBF58476D1CE4E5B9ull;
+                }
+                while (x + 8u <= row_bytes) {
+                    uint64_t w = 0ull;
+                    __builtin_memcpy(&w, p + x, 8);
+                    a0_0 = (a0_0 ^ w) + pos_0;
+                    a1_0 = (a1_0 + w) ^ pos_1;
+                    pos_0 += 0x9E3779B97F4A7C15ull;
+                    x += 8u;
+                }
+                if (x < row_bytes) {
+                    uint64_t tail = 0ull;
+                    uint32_t sh = 0u;
+                    while (x < row_bytes) {
+                        tail |= (uint64_t)p[x++] << sh;
+                        sh += 8u;
+                    }
+                    a2_0 = (a2_0 ^ tail) + pos_0;
+                    a3_0 = (a3_0 + tail) ^ pos_1;
+                }
+                uint64_t t0_0 = a0_0 ^ (a0_0 >> 29), t0_1 = a0_1 ^ (a0_1 >> 29);
+                uint64_t na0_0 = a1_1 + pos_0, na0_1 = a1_0 + pos_1;
+                uint64_t na1_0 = a2_0 + t0_0, na1_1 = a2_1 + t0_1;
+                uint64_t na2_0 = a3_1 ^ (t0_0 << 13), na2_1 = a3_0 ^ (t0_1 << 13);
+                uint64_t na3_0 = t0_0 + na0_0, na3_1 = t0_1 + na0_1;
+                a0_0 = na0_0; a0_1 = na0_1;
+                a1_0 = na1_0; a1_1 = na1_1;
+                a2_0 = na2_0; a2_1 = na2_1;
+                a3_0 = na3_0; a3_1 = na3_1;
+            }
+            uint64_t h = heap_mix64(a0_0 ^ 0x9E3779B97F4A7C15ull) ^
+                         heap_mix64(a0_1 + 0xBF58476D1CE4E5B9ull) ^
+                         heap_mix64(a1_0 ^ 0x94D049BB133111EBull) ^
+                         heap_mix64(a1_1 + 0xC2B2AE3D27D4EB4Full) ^
+                         heap_mix64(a2_0 ^ 0xD6E8FEB86659FD93ull) ^
+                         heap_mix64(a2_1 + 0xA0761D6478BD642Full) ^
+                         heap_mix64(a3_0 ^ 0xE7037ED1A0B428DBull) ^
+                         heap_mix64(a3_1 + 0x8EBC6AF09C88C6E3ull);
+            out_phase_h[ph] = heap_mix64(h ^ (uint64_t)band_idx);
+        }
+    }
+}
+
+// Maps an NVN FlushMappedRange byte range [flush_addr, flush_addr + flush_size) onto overlapping linear glyph
+// atlas rows [out_y0, out_y0 + out_h). Returns false if disjoint or invalid.
+static inline bool heap_font_atlas_flush_row_span(uint64_t tex_addr, uint64_t l0_offset, uint64_t stride,
+                                                  uint32_t height, uint64_t flush_addr, uint64_t flush_size,
+                                                  uint32_t *out_y0, uint32_t *out_h) {
+    if (!tex_addr || !stride || !height || !flush_size) return false;
+    uint64_t base = tex_addr + l0_offset;
+    uint64_t span = (uint64_t)height * stride;
+    if (UINT64_MAX - base < span) return false;
+    uint64_t end = base + span;
+    uint64_t fend = (UINT64_MAX - flush_addr < flush_size) ? UINT64_MAX : (flush_addr + flush_size);
+    if (fend <= base || flush_addr >= end) return false;
+    uint64_t lo = flush_addr > base ? flush_addr - base : 0ull;
+    uint64_t hi = fend < end ? fend - base : span;
+    uint32_t y0 = (uint32_t)(lo / stride);
+    uint32_t y1 = (uint32_t)((hi + stride - 1ull) / stride);
+    if (y1 > height) y1 = height;
+    if (y0 >= y1) return false;
+    if (out_y0) *out_y0 = y0;
+    if (out_h) *out_h = y1 - y0;
+    return true;
 }
 
 static inline bool heap_font_atlas_need_odd_check(bool texels_dirty, bool page_written,
