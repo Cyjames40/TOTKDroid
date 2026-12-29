@@ -30,6 +30,24 @@ static bool near_f(float a, float b) {
     return d > -1e-5f && d < 1e-5f;
 }
 
+typedef struct {
+    uint64_t addr[64];
+    uint64_t size[64];
+    bool live[64];
+    int visits;
+} MockGcopyTable;
+
+static bool mock_gcopy_drop(uint16_t slot, uint64_t lo, uint64_t hi, void *ctx) {
+    MockGcopyTable *m = (MockGcopyTable *)ctx;
+    m->visits++;
+    if (!m->live[slot]) return true;
+    if (heap_ubo_range_overlaps(m->addr[slot], m->size[slot], lo, hi)) {
+        m->live[slot] = false;
+        return true;
+    }
+    return false;
+}
+
 int main(void) {
     // --- 1. vc_coalesce.h (LARECOMP_VC_SMART_COALESCE) ---
     assert(vc_smart_coalesce_env_on(NULL) == true);
@@ -1662,6 +1680,247 @@ int main(void) {
         assert(heap_input_latch_consume(&il, 0ull, 4050ull * MS_NS) == 0ull);
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/1700/800 + font_full_upload + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands, snap_large)\n");
+    // 15. Render-thread CPU throughput helpers (O(1) gcopy block index, per-slot L0 UBO cache, RT bloom, pass keep-state, desc template):
+    {
+        static HeapGcopyBlockIndex idx;
+        MockGcopyTable tbl = {0};
+        heap_gcopy_idx_reset(&idx);
+
+        // Slot 1: single 64 KB block [0x340010000, +0x400)
+        tbl.addr[1] = 0x340010000ull; tbl.size[1] = 0x400ull; tbl.live[1] = true;
+        heap_gcopy_idx_insert(&idx, 1u, tbl.addr[1], tbl.size[1]);
+        // Slot 2: crosses 64 KB boundary [0x34002FF00, +0x400) -> blocks 0x34002 and 0x34003
+        tbl.addr[2] = 0x34002FF00ull; tbl.size[2] = 0x400ull; tbl.live[2] = true;
+        heap_gcopy_idx_insert(&idx, 2u, tbl.addr[2], tbl.size[2]);
+        // Slot 3: unrelated block [0x340500000, +0x1000)
+        tbl.addr[3] = 0x340500000ull; tbl.size[3] = 0x1000ull; tbl.live[3] = true;
+        heap_gcopy_idx_insert(&idx, 3u, tbl.addr[3], tbl.size[3]);
+        // Slot 4: huge > 2-block range [0x341000000, +0x40000) (256 KB)
+        tbl.addr[4] = 0x341000000ull; tbl.size[4] = 0x40000ull; tbl.live[4] = true;
+        heap_gcopy_idx_insert(&idx, 4u, tbl.addr[4], tbl.size[4]);
+
+        // Invalidate inside slot 1's block: only visits slot 1 + huge slot 4 (never touches slot 2 or slot 3!)
+        tbl.visits = 0;
+        assert(heap_gcopy_idx_invalidate(&idx, 0x340010100ull, 0x340010140ull, mock_gcopy_drop, &tbl) == true);
+        assert(tbl.live[1] == false && tbl.live[2] == true && tbl.live[3] == true && tbl.live[4] == true);
+        assert(tbl.visits == 2);  // slot 1 + huge slot 4 only!
+
+        // Repeat invalidation in slot 1's block: slot 1 was unlinked, so visits drops to 1 (huge slot 4 only)!
+        tbl.visits = 0;
+        assert(heap_gcopy_idx_invalidate(&idx, 0x340010100ull, 0x340010140ull, mock_gcopy_drop, &tbl) == true);
+        assert(tbl.visits == 1);
+
+        // Invalidate second half of cross-boundary slot 2 (in block 0x34003): invalidates slot 2 cleanly!
+        assert(heap_gcopy_idx_invalidate(&idx, 0x340030000ull, 0x340030080ull, mock_gcopy_drop, &tbl) == true);
+        assert(tbl.live[2] == false && tbl.live[3] == true && tbl.live[4] == true);
+
+        // Invalidate inside huge slot 4: invalidates & removes it from huge[]!
+        assert(heap_gcopy_idx_invalidate(&idx, 0x341020000ull, 0x341020100ull, mock_gcopy_drop, &tbl) == true);
+        assert(tbl.live[4] == false && tbl.live[3] == true);
+        assert(idx.nhuge == 0u);
+
+        // Wide invalidation (> 4 aligned 64 KB blocks) returns false so caller safely runs linear fallback:
+        assert(heap_gcopy_idx_invalidate(&idx, 0x340500000ull, 0x340560000ull, mock_gcopy_drop, &tbl) == false);
+        assert(tbl.live[3] == true);
+
+        // Overflowed index returns false so caller safely runs linear fallback:
+        idx.overflow = true;
+        assert(heap_gcopy_idx_invalidate(&idx, 0x340500000ull, 0x340500100ull, mock_gcopy_drop, &tbl) == false);
+        heap_gcopy_idx_reset(&idx);
+        assert(idx.overflow == false && idx.nnodes == 0u && idx.nhuge == 0u);
+
+        // Per-(stage, slot) L0 UBO cache: multiple slots stay hot simultaneously, targeted range invalidation only evicts overlapping slot!
+        HeapUboL0Cache l0 = {0};
+        heap_ubo_l0_reset(&l0);
+        uint64_t b = 0, o = 0, r = 0;
+        const uint64_t AKEY = 0xAA0001ull, PSEQ = 42ull;
+        heap_ubo_l0_store(&l0, 0, 0, AKEY, PSEQ, 0x340100000ull, 0x200ull, 0xB1ull, 0x100ull, 0x200ull); // VS cb3
+        heap_ubo_l0_store(&l0, 0, 1, AKEY, PSEQ, 0x340200000ull, 0x400ull, 0xB1ull, 0x400ull, 0x400ull); // VS cb4
+        heap_ubo_l0_store(&l0, 1, 0, AKEY, PSEQ, 0x340300000ull, 0x100ull, 0xB2ull, 0x800ull, 0x100ull); // FS cb3
+        assert(heap_ubo_l0_lookup(&l0, 0, 0, AKEY, PSEQ, 0x340100000ull, 0x200ull, &b, &o, &r) && b == 0xB1ull && o == 0x100ull && r == 0x200ull);
+        assert(heap_ubo_l0_lookup(&l0, 0, 1, AKEY, PSEQ, 0x340200000ull, 0x400ull, &b, &o, &r) && b == 0xB1ull && o == 0x400ull && r == 0x400ull);
+        assert(heap_ubo_l0_lookup(&l0, 1, 0, AKEY, PSEQ, 0x340300000ull, 0x100ull, &b, &o, &r) && b == 0xB2ull && o == 0x800ull && r == 0x100ull);
+        // UpdateUniformBuffer on VS cb3 invalidates ONLY VS cb3; VS cb4 & FS cb3 remain hot!
+        heap_ubo_l0_invalidate_range(&l0, 0x340100080ull, 0x3401000C0ull);
+        assert(!heap_ubo_l0_lookup(&l0, 0, 0, AKEY, PSEQ, 0x340100000ull, 0x200ull, &b, &o, &r));
+        assert(heap_ubo_l0_lookup(&l0, 0, 1, AKEY, PSEQ, 0x340200000ull, 0x400ull, &b, &o, &r));
+        assert(heap_ubo_l0_lookup(&l0, 1, 0, AKEY, PSEQ, 0x340300000ull, 0x100ull, &b, &o, &r));
+        // Wrong pending_seq or active_key misses cleanly:
+        assert(!heap_ubo_l0_lookup(&l0, 0, 1, AKEY, PSEQ + 1ull, 0x340200000ull, 0x400ull, &b, &o, &r));
+        assert(!heap_ubo_l0_lookup(&l0, 0, 1, AKEY + 1ull, PSEQ, 0x340200000ull, 0x400ull, &b, &o, &r));
+
+        // RT pointer bloom filter: zero false negatives!
+        uint64_t rt0 = 0x7a12340000ull, rt1 = 0x7a12340280ull, depth = 0x7a12340500ull;
+        uint64_t bloom = heap_rt_bloom_bit(rt0) | heap_rt_bloom_bit(rt1) | heap_rt_bloom_bit(depth);
+        assert((bloom & heap_rt_bloom_bit(rt0)) != 0ull);
+        assert((bloom & heap_rt_bloom_bit(rt1)) != 0ull);
+        assert((bloom & heap_rt_bloom_bit(depth)) != 0ull);
+
+        // Dynamic-rendering pass-boundary state preservation policy:
+        assert(heap_pass_keep_state_should_enable(true, false, NULL) == true);   // Turnip dyn_render: on
+        assert(heap_pass_keep_state_should_enable(true, true, NULL) == false);   // Mali: off by default
+        assert(heap_pass_keep_state_should_enable(false, false, NULL) == false); // classic render pass: off
+        assert(heap_pass_keep_state_should_enable(false, false, "1") == false);  // classic render pass: never forced on
+        assert(heap_pass_keep_state_should_enable(true, false, "0") == false);   // explicit opt-out
+        assert(heap_pass_keep_state_should_enable(true, true, "1") == true);     // explicit opt-in on Mali dyn_render
+
+        // Vulkan 1.1 descriptor update template env toggle:
+        assert(heap_desc_template_env_on(NULL) == true);
+        assert(heap_desc_template_env_on("") == true);
+        assert(heap_desc_template_env_on("1") == true);
+        assert(heap_desc_template_env_on("0") == false);
+    }
+
+    // 16. Fast 8 MB font-atlas stride-sample + 30f safety, cross-submit ds_set_cache, per-stage dirty mask,
+    //     coalesced submit chunk/split windows, and HeapPipeMru cache:
+    {
+        // 16a. 8 MB (2048x4096 R8 linear) font-atlas fast-check:
+        const uint64_t ATLAS_SZ = 8ull << 20;
+        uint8_t *atlas = (uint8_t *)calloc(1, (size_t)ATLAS_SZ);
+        assert(atlas != NULL);
+        for (uint64_t i = 0; i < ATLAS_SZ; i += 257) atlas[i] = (uint8_t)((i * 31u + 7u) & 0xFFu);
+        uint64_t h0 = heap_font_atlas_stride_sample(atlas, ATLAS_SZ);
+        assert(h0 == heap_font_atlas_stride_sample(atlas, ATLAS_SZ));
+
+        // Unchanged frames skip full 8 MB hash for 29 frames, then trigger safety full check on frame +30:
+        for (uint64_t dt = 0; dt < HEAP_FONT_ATLAS_SAFETY_FRAMES; dt++)
+            assert(heap_font_atlas_need_full_check(false, false, false, 100ull + dt, 100ull) == false);
+        assert(heap_font_atlas_need_full_check(false, false, false, 100ull + HEAP_FONT_ATLAS_SAFETY_FRAMES, 100ull) == true);
+        // WriteTexels, page-write tracker, or sample change triggers immediate same-frame full check:
+        assert(heap_font_atlas_need_full_check(true, false, false, 101ull, 100ull) == true);
+        assert(heap_font_atlas_need_full_check(false, true, false, 101ull, 100ull) == true);
+        assert(heap_font_atlas_need_full_check(false, false, true, 101ull, 100ull) == true);
+
+        // Staggered 64B/4KB column sampling catches single-byte edits across EVERY horizontal 64-byte band
+        // (all 32 columns x 64 px = full 2048 px row width) on the exact same frame:
+        const uint64_t test_pages[] = {0, 1, 7, 15, 31, 32, 513, 1024, 1535, 2047};
+        for (size_t pi = 0; pi < sizeof test_pages / sizeof test_pages[0]; pi++) {
+            uint64_t p = test_pages[pi];
+            uint64_t col = (p * 64ull) & 4095ull;
+            uint64_t off_first = p * 4096ull + col;
+            uint64_t off_last = p * 4096ull + col + 63ull;
+            atlas[off_first] ^= 0x01u;
+            uint64_t hf = heap_font_atlas_stride_sample(atlas, ATLAS_SZ);
+            assert(hf != h0);
+            assert(heap_font_atlas_need_full_check(false, false, hf != h0, 101ull, 100ull) == true);
+            atlas[off_first] ^= 0x01u;
+            assert(heap_font_atlas_stride_sample(atlas, ATLAS_SZ) == h0);
+
+            atlas[off_last] ^= 0x80u;
+            uint64_t hl = heap_font_atlas_stride_sample(atlas, ATLAS_SZ);
+            assert(hl != h0);
+            atlas[off_last] ^= 0x80u;
+            assert(heap_font_atlas_stride_sample(atlas, ATLAS_SZ) == h0);
+        }
+
+        // Single-byte edit at a NON-sampled byte inside an 8 MB atlas (guaranteed outside page 1234's 64B window):
+        // even if WriteTexels & page-tracker didn't fire, the 30-frame exhaustive full-check STILL catches it!
+        uint64_t p_ns = 1234ull;
+        uint64_t col_ns = ((p_ns * 64ull) + 512ull) & 4095ull;  // outside [col, col+63]
+        uint64_t off_ns = p_ns * 4096ull + col_ns;
+        uint64_t sl_off = 0, sl_len = 0;
+        uint32_t sl_idx = (uint32_t)(off_ns * HEAP_FONT_ATLAS_SLICES / ATLAS_SZ);
+        heap_font_atlas_slice_range(ATLAS_SZ, sl_idx, &sl_off, &sl_len);
+        uint64_t full_before = 1469598103934665603ull;
+        for (uint64_t i = 0; i < sl_len; i++) full_before = (full_before ^ atlas[sl_off + i]) * 1099511628211ull;
+        atlas[off_ns] ^= 0x5Au;
+        uint64_t full_after = 1469598103934665603ull;
+        for (uint64_t i = 0; i < sl_len; i++) full_after = (full_after ^ atlas[sl_off + i]) * 1099511628211ull;
+        assert(full_after != full_before);
+        bool caught_by_30f = false;
+        for (uint64_t f = 101ull; f <= 100ull + HEAP_FONT_ATLAS_SAFETY_FRAMES; f++) {
+            bool sc = heap_font_atlas_stride_sample(atlas, ATLAS_SZ) != h0;
+            if (heap_font_atlas_need_full_check(false, false, sc, f, 100ull)) {
+                uint64_t fh = 1469598103934665603ull;
+                for (uint64_t i = 0; i < sl_len; i++) fh = (fh ^ atlas[sl_off + i]) * 1099511628211ull;
+                if (fh != full_before) {
+                    caught_by_30f = true;
+                    break;
+                }
+            }
+        }
+        assert(caught_by_30f == true);
+        // Tiny / edge buffer sizes:
+        uint8_t tiny[37] = {1, 2, 3, 4, 5};
+        uint64_t th0 = heap_font_atlas_stride_sample(tiny, sizeof tiny);
+        tiny[36] ^= 1u;
+        assert(heap_font_atlas_stride_sample(tiny, sizeof tiny) != th0);
+        assert(heap_font_atlas_stride_sample(NULL, 0) == 0ull);
+        free(atlas);
+
+        // 16b. Cross-submit same-frame ds_set_cache validation:
+        assert(heap_ds_cache_entry_valid(50ull, 50ull, 3ull, 3ull, 9u, 9u) == true);   // cross-submit same-frame hit!
+        assert(heap_ds_cache_entry_valid(50ull, 51ull, 3ull, 3ull, 9u, 9u) == false);  // frame changed
+        assert(heap_ds_cache_entry_valid(50ull, 50ull, 3ull, 4ull, 9u, 9u) == false);  // descriptor pool reset
+        assert(heap_ds_cache_entry_valid(50ull, 50ull, 3ull, 3ull, 9u, 10u) == false); // view/image/ring invalidated
+        assert(heap_ds_cache_entry_valid(0ull, 0ull, 3ull, 3ull, 9u, 9u) == false);    // uninitialized frame_id
+        assert(heap_ds_cache_entry_valid(50ull, 50ull, 0ull, 0ull, 9u, 9u) == false);  // uninitialized pool_gen
+
+        // 16c. Per-stage dirty-binding mask + bindless cbuf propagation:
+        HeapStageDirty sd = {0};
+        heap_stage_dirty_mark_all(&sd);
+        assert(sd.all_dirty[0] && sd.all_dirty[1]);
+        heap_stage_dirty_clear(&sd, 0);
+        heap_stage_dirty_clear(&sd, 1);
+        assert(!sd.all_dirty[0] && sd.ubo_mask[0] == 0u && !sd.tex_dirty[0]);
+        // Binding only VS UBO slot 2 (e.g. object transform) leaves FS completely clean and VS textures clean:
+        heap_stage_dirty_bind_ubos(&sd, 0, 2u, 1u);
+        assert(sd.ubo_mask[0] == (1u << 2) && !sd.tex_dirty[0] && !(sd.ubo_mask[0] & HEAP_STAGE_DIRTY_CB0_BIT));
+        assert(sd.ubo_mask[1] == 0u && !sd.tex_dirty[1]);
+        // If shader reads bindless textures from slot 5 (not slot 2), tex_dirty stays false!
+        heap_stage_dirty_apply_bindless(&sd, 0, 1u << 5);
+        assert(!sd.tex_dirty[0]);
+        // If shader reads bindless textures from slot 2, tex_dirty flips to true!
+        heap_stage_dirty_apply_bindless(&sd, 0, 1u << 2);
+        assert(sd.tex_dirty[0]);
+        heap_stage_dirty_clear(&sd, 0);
+        // CMD_UPDATE_UNIFORM_BUFFER targeted range invalidation:
+        uint64_t uaddr[18] = {0}, usize[18] = {0};
+        uaddr[0] = 0x340100000ull; usize[0] = 0x400ull;
+        uaddr[4] = 0x340200000ull; usize[4] = 0x800ull;
+        heap_stage_dirty_update_ubo_range(&sd, 1, uaddr, usize, 18, 0x340200100ull, 0x340200140ull);
+        assert(sd.ubo_mask[1] == (1u << 4));  // only slot 4 dirty; slot 0 stays clean!
+        heap_stage_dirty_bind_sbufs(&sd, 1);
+        assert((sd.ubo_mask[1] & HEAP_STAGE_DIRTY_CB0_BIT) != 0u && sd.all_dirty[1]);
+        heap_stage_dirty_bind_tex(&sd, 0);
+        assert(sd.tex_dirty[0]);
+        // Out-of-range stage index is safely ignored:
+        heap_stage_dirty_bind_ubos(&sd, 5, 0u, 4u);
+        heap_stage_dirty_clear(&sd, 5);
+
+        // 16d. Coalesced submit chunk/split windows (Turnip = is_qualcomm=false, S22 tight RAM):
+        assert(heap_vk_coalesce_chunk_us(false, false, true, true, NULL) == 12000L);   // S22 tight RAM + coalesce -> 12 ms
+        assert(heap_vk_coalesce_split_us(false, false, true, true, NULL) == 16000L);   // S22 tight RAM + coalesce -> 16 ms
+        assert(heap_vk_coalesce_chunk_us(false, false, true, false, NULL) == 4500L);   // coalesce=0 -> legacy 4.5 ms
+        assert(heap_vk_coalesce_split_us(false, false, true, false, NULL) == 7500L);   // coalesce=0 -> legacy 7.5 ms
+        assert(heap_vk_coalesce_chunk_us(true, false, true, true, NULL) == 0L);        // Qualcomm proprietary -> 0
+        assert(heap_vk_coalesce_split_us(true, false, true, true, NULL) == 0L);
+        assert(heap_vk_coalesce_chunk_us(false, false, true, true, "9000") == 9000L);  // explicit env override wins
+        assert(heap_vk_coalesce_split_us(false, false, true, true, "11000") == 11000L);
+
+        // 16e. Pipeline MRU cache hit/miss/invalidation rules:
+        HeapPipeMru mru = {0};
+        int dummy_pipe_a = 1, dummy_pipe_b = 2;
+        assert(heap_pipe_mru_hit(&mru, true, 7ull, 2u, 0u, false) == NULL);
+        heap_pipe_mru_store(&mru, &dummy_pipe_a, 7ull, 2u, 0u);
+        assert(heap_pipe_mru_hit(&mru, true, 7ull, 2u, 0u, false) == &dummy_pipe_a);
+        assert(heap_pipe_mru_hit(&mru, false, 7ull, 2u, 0u, false) == NULL);           // disabled -> miss
+        assert(heap_pipe_mru_hit(&mru, true, 7ull, 2u, 0u, true) == NULL);             // evicted -> miss
+        assert(heap_pipe_mru_hit(&mru, true, 8ull, 2u, 0u, false) == NULL);            // state_gen changed -> miss
+        assert(heap_pipe_mru_hit(&mru, true, 7ull, 1u, 0u, false) == NULL);            // topo_class changed -> miss
+        assert(heap_pipe_mru_hit(&mru, true, 7ull, 2u, 1u, false) == NULL);            // pre_key changed -> miss
+        // Evicting unrelated pipe B does NOT invalidate pipe A:
+        heap_pipe_mru_invalidate(&mru, &dummy_pipe_b);
+        assert(heap_pipe_mru_hit(&mru, true, 7ull, 2u, 0u, false) == &dummy_pipe_a);
+        // Evicting pipe A invalidates it:
+        heap_pipe_mru_invalidate(&mru, &dummy_pipe_a);
+        assert(heap_pipe_mru_hit(&mru, true, 7ull, 2u, 0u, false) == NULL);
+        // NULL clears unconditionally:
+        heap_pipe_mru_store(&mru, &dummy_pipe_b, 9ull, 0u, 0u);
+        heap_pipe_mru_invalidate(&mru, NULL);
+        assert(heap_pipe_mru_hit(&mru, true, 9ull, 0u, 0u, false) == NULL);
+    }
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/1700/800 + font_full_upload + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + font_fast_check + ds_cache_valid + stage_dirty + pipe_mru, snap_large)\n");
     return 0;
 }

@@ -181,13 +181,17 @@ typedef struct TexBackend {
     uint64_t last_frame;     // last presented frame this texture was bound/sampled/rendered (textures.c LRU eviction)
     uint64_t last_seq;       // last pending submission sequence that referenced this texture (fence-safe eviction)
     uint64_t validated_frame; // per-frame validation epoch (vk_tex_validation_epoch(); 0 = invalidated by write/RT/copy/resize)
-    uint64_t font_slice_hash[16]; // 16-slice hashes for dynamic CPU-written font glyph atlases (all hashed per bound frame)
+    uint64_t font_slice_hash[16]; // 16-slice hashes for dynamic CPU-written font glyph atlases
+    uint64_t font_sample_hash;    // 64B/4KB staggered page-sample hash for guarded glyph atlases
     uint8_t font_slice_cursor;    // reserved / reset to 0 after full 16-slice pass
     uint8_t cpu_texels_dirty;     // atomic flag: nvnTextureWriteTexels wrote into an uploaded !gpu_owned texture
     bool font_slice_valid;        // true once font_slice_hash[0..15] have been seeded from guest memory
+    bool font_sample_valid;       // true once font_sample_hash has been seeded from guest memory
     bool font_atlas_logged;       // true once "[vk] glyph atlas guarded: ..." has been logged for this atlas
     bool cw_partial_managed;      // true on >=8MB textures synced via partial WriteTexels uploads (skips full 17MB re-hash)
 } TexBackend;
+
+uint32_t vk_ds_inval_gen(void);                       // bumped when vk_collect_dead() destroys a view or image (textures.c)
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)
 uint64_t vk_tex_validation_epoch(void);               // current per-frame + scale texture validation epoch (textures.c)

@@ -679,20 +679,30 @@ static pthread_mutex_t dead_lock = PTHREAD_MUTEX_INITIALIZER;
 #define DEAD_UNLOCK() ((void)0)
 #endif
 
+static _Atomic uint32_t g_ds_inval_gen = 1;
+uint32_t vk_ds_inval_gen(void) { return __atomic_load_n(&g_ds_inval_gen, __ATOMIC_ACQUIRE); }
+
 void vk_collect_dead(void) {
+    bool has_dead = __atomic_load_n(&ndead, __ATOMIC_ACQUIRE) > 0;
+    if (!has_dead && g_vk.dyn_render) return;
     uint64_t done = vk_completed_seq();
-    DEAD_LOCK();
-    int k = 0;
-    for (int i = 0; i < ndead; i++) {
-        if (dead[i].seq > done) { dead[k++] = dead[i]; continue; }
-        if (dead[i].view) vk_rp_forget_view(dead[i].view), vkDestroyImageView(g_vk.dev, dead[i].view, NULL);
-        else {
-            if (dead[i].mem && texture_trace_on()) tt_note_gone(dead[i].mem, true);
-            vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);
+    if (has_dead) {
+        DEAD_LOCK();
+        int k = 0;
+        bool destroyed = false;
+        for (int i = 0; i < ndead; i++) {
+            if (dead[i].seq > done) { dead[k++] = dead[i]; continue; }
+            destroyed = true;
+            if (dead[i].view) vk_rp_forget_view(dead[i].view), vkDestroyImageView(g_vk.dev, dead[i].view, NULL);
+            else {
+                if (dead[i].mem && texture_trace_on()) tt_note_gone(dead[i].mem, true);
+                vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);
+            }
         }
+        __atomic_store_n(&ndead, k, __ATOMIC_RELEASE);
+        DEAD_UNLOCK();
+        if (destroyed) __atomic_fetch_add(&g_ds_inval_gen, 1, __ATOMIC_RELEASE);
     }
-    ndead = k;
-    DEAD_UNLOCK();
     vk_rp_collect(done);
 }
 
@@ -1035,7 +1045,8 @@ static void defer_at(Dead d, uint64_t seq) {
     d.seq = seq;
     DEAD_LOCK();
     if (ndead == cap_dead) { cap_dead = cap_dead ? cap_dead * 2 : 256; dead = realloc(dead, cap_dead * sizeof *dead); }
-    dead[ndead++] = d;
+    dead[ndead] = d;
+    __atomic_store_n(&ndead, ndead + 1, __ATOMIC_RELEASE);
     DEAD_UNLOCK();
 }
 static void defer(Dead d) { defer_at(d, vk_pending_seq()); }
@@ -2777,15 +2788,27 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                         (unsigned long long)frame, t->width, t->height, t->depth, t->format, t->layout.levels,
                         t->layout.layers, t->flags, t->target, (unsigned long long)t->addr, (unsigned long long)total);
             }
-            if (!ch && b->uploaded && !restyle && !font_atlas && !texels_dirty) {
-                // (low RAM or paged-out texture: no periodic full hash of a texture the CPU hasn't written - it read
-                // every texture back in from swap, ~90 MB each 2 s on a 4 GB tablet; LARECOMP_TEX_PERIODIC=1 / 0.
-                // TotK's 2048x4096 R8 font atlas proceeds to its same-frame parallel 16-slice check below.)
-                if (!periodic || !tex_periodic() || b->discarded) {
-                    prof_tex_watch_skips++;
-                    return;
+            if (!ch && b->uploaded && !restyle && !texels_dirty) {
+                if (font_atlas) {
+                    static bool logged_pw;
+                    if (!logged_pw) {
+                        logged_pw = true;
+                        LOG("[vk] glyph atlas fast-check enabled (page-write tracker + %uf full safety)\n",
+                            (unsigned)HEAP_FONT_ATLAS_SAFETY_FRAMES);
+                    }
+                    if (!heap_font_atlas_need_full_check(false, false, false, frame, b->full_frame)) {
+                        prof_tex_watch_skips++;
+                        return;
+                    }
+                } else {
+                    // (low RAM or paged-out texture: no periodic full hash of a texture the CPU hasn't written - it read
+                    // every texture back in from swap, ~90 MB each 2 s on a 4 GB tablet; LARECOMP_TEX_PERIODIC=1 / 0.)
+                    if (!periodic || !tex_periodic() || b->discarded) {
+                        prof_tex_watch_skips++;
+                        return;
+                    }
+                    if (b->dynamic) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;  // (the others took theirs above)
                 }
-                if (b->dynamic) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;  // (the others took theirs above)
             }
         }
     }
@@ -2819,21 +2842,36 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         }
         b->cw_partial_managed = false;
     }
-    // Same-frame parallel 16-slice verification for matched CPU-written glyph caches:
-    // TotK draws newly added pop-up / Game Over strings ONCE into an offscreen UI layout RT on the exact frame the
-    // CPU writes new glyphs into the atlas. Hashing all 16 slices in parallel across the 4 vk-hash threads (~0.2 ms)
-    // catches 100% of new glyphs on the exact same frame with zero upload on unchanged frames. When any slice changes
-    // on a guarded glyph atlas (<= 8 MB, e.g. 2048x4096 R8 flags=0x14 = NVN_TEXTURE_FLAGS_LINEAR | IMAGE, or R8/RG8
-    // block-linear caches), fall through to the verified full-texture deswizzle/upload path so dynamic pop-up letters
-    // ("Your shield is badly damaged" / broken shield) are never scrambled by partial sub-rect/GOB uploads.
+    // Fast per-frame glyph-atlas check for matched CPU-written glyph caches (e.g. 2048x4096 R8 linear, 8 MB):
+    // Instead of hashing all 8 MB across worker threads on every single frame (~2.7 ms/frame = 160-240 ms/2s),
+    // stride-sample 64 B per 4 KB page (~128 KB inline, staggered across horizontal columns, 64x less RAM traffic,
+    // zero worker futex wakeups). Run the full 16-slice hash ONLY when the sample changes, WriteTexels / page-write
+    // fires, or on the 30-frame safety cadence. When a change IS detected on a guarded atlas (<= 8 MB), fall through
+    // to the verified full-texture upload path so dynamic pop-up text ("Your shield is badly damaged") stays crisp.
     bool font_slice_changed = false;
     bool font_prehashed = false;
     uint64_t font_pre_h = 0;
     if (font_atlas && b->uploaded && b->font_slice_valid && !always_full && !restyle) {
+        static bool logged_fast;
+        if (!logged_fast) {
+            logged_fast = true;
+            LOG("[vk] glyph atlas fast-check enabled (64B/4KB staggered page-sample + %uf full safety)\n",
+                (unsigned)HEAP_FONT_ATLAS_SAFETY_FRAMES);
+        }
+        uint64_t sh = heap_font_atlas_stride_sample(mem, total);
+        bool sample_changed = !b->font_sample_valid || sh != b->font_sample_hash;
+        if (!heap_font_atlas_need_full_check(texels_dirty, written, sample_changed, frame, b->full_frame)) {
+            prof_tex_watch_skips++;
+            return;
+        }
         uint64_t new_slices[HEAP_FONT_ATLAS_SLICES];
         uint64_t fh = font_atlas_hash_all_slices(mem, total, new_slices);
+        b->font_sample_hash = sh;
+        b->font_sample_valid = true;
+        b->full_frame = frame;
         uint16_t dirty_mask = heap_font_atlas_dirty_mask(b->font_slice_hash, new_slices);
-        if (dirty_mask == 0 && fh == b->data_hash && !texels_dirty) {
+        if (dirty_mask == 0 && fh == b->data_hash) {
+            if (texels_dirty) tex_cw_clear(b);
             prof_tex_watch_skips++;
             return;
         }
@@ -2958,6 +2996,8 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     if (font_atlas) {
         b->font_slice_valid = true;
         b->font_slice_cursor = 0;
+        b->font_sample_hash = heap_font_atlas_stride_sample(mem, total);
+        b->font_sample_valid = true;
     }
     uint64_t last_full = b->full_frame, old_sample = b->sample_hash;
     b->full_frame = frame;
@@ -2986,7 +3026,11 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         b->dyn_sample = tex_hash_sample(mem, total);
     }
     if (b->discarded && h == b->disc_hash && !restyle && !font_slice_changed) return;  // (its zero pages, as discarded: nothing new)
-    if (b->uploaded && h == b->data_hash && !restyle && !font_slice_changed) { prof_tex_same_bytes += total; return; }
+    if (b->uploaded && h == b->data_hash && !restyle && !font_slice_changed) {
+        if (texels_dirty) tex_cw_clear(b);
+        prof_tex_same_bytes += total;
+        return;
+    }
     if (!b->uploaded && tex_discard_mode() == 2 && tex_alias_logs < 40) {  // (a new texture over discarded bytes: it reads zeros)
         for (int i = 0; i < g_nlive; i++) {
             NvnTexture *e = g_live[i];

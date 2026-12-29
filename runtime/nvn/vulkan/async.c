@@ -61,19 +61,43 @@ void vk_execute_now(uint64_t handle);    // exec.c: translate and submit a comma
 void vk_present_now(NvnTexture *t);      // device.c: the window's half of backend_present
 void nvn_sync_set_seq(uint64_t guest, uint64_t seq);
 uint64_t renderer_fence_seq(void);
+uint64_t vk_pending_seq(void);
+bool vk_has_unsubmitted_work(void);
+void vk_submit_for_fence(void);
 bool vk_profile_on(void);
 void vk_profile_add_game_wait(uint64_t ns);
 
-// Render-thread peek: true when another REQ_EXEC is already queued immediately after the current request
-// (optionally separated only by REQ_TEXREG batches), allowing vk_execute_now() to coalesce consecutive
-// command lists into one Vulkan submission without delaying REQ_FENCE, REQ_PRESENT, or an empty queue.
+static _Atomic int g_async_waiters;
+static _Atomic uint64_t g_async_flush_req_seq;
+
+bool vk_async_has_waiters(void) {
+    return atomic_load_explicit(&g_async_waiters, memory_order_acquire) > 0;
+}
+
+void vk_async_request_flush(uint64_t seq) {
+    uint64_t cur = atomic_load_explicit(&g_async_flush_req_seq, memory_order_relaxed);
+    while (seq > cur && !atomic_compare_exchange_weak_explicit(&g_async_flush_req_seq, &cur, seq,
+                                                               memory_order_release, memory_order_relaxed)) {}
+}
+
+bool vk_async_flush_needed(uint64_t pending_seq) {
+    uint64_t req = atomic_load_explicit(&g_async_flush_req_seq, memory_order_acquire);
+    return req != 0 && req <= pending_seq;
+}
+
+// Render-thread peek: true when another REQ_EXEC is already queued ahead of REQ_PRESENT
+// (optionally separated by REQ_TEXREG or mid-frame REQ_FENCE), allowing vk_execute_now() to coalesce
+// consecutive command lists into one Vulkan submission whenever no game thread is waiting on a fence.
 bool vk_async_next_is_exec(void) {
+    if (vk_async_has_waiters()) return false;
+    if (__atomic_load_n(&q_tail, __ATOMIC_ACQUIRE) <= __atomic_load_n(&q_head, __ATOMIC_RELAXED) + 1ull)
+        return false;
     pthread_mutex_lock(&q_lock);
     bool yes = false;
     for (uint64_t idx = q_head + 1; idx < q_tail; idx++) {
         int t = q[idx % QN].type;
         if (t == REQ_EXEC) { yes = true; break; }
-        if (t == REQ_TEXREG) continue;
+        if (t == REQ_TEXREG || t == REQ_FENCE) continue;
         break;
     }
     pthread_mutex_unlock(&q_lock);
@@ -115,7 +139,15 @@ static void *render_main(void *arg) {
     bool cpu_timing = timing && atoi(timing) != 0;
     pthread_mutex_lock(&q_lock);
     for (;;) {
-        if (q_head == q_tail) vk_wd_set(WD_R_WAIT_GAME, 0);  // (freeze watchdog: where this thread is; from BOTWRecomp 3f9d546)
+        if (q_head == q_tail) {
+            if (vk_has_unsubmitted_work()) {
+                pthread_mutex_unlock(&q_lock);
+                vk_submit_for_fence();
+                pthread_mutex_lock(&q_lock);
+                continue;
+            }
+            vk_wd_set(WD_R_WAIT_GAME, 0);  // (freeze watchdog: where this thread is; from BOTWRecomp 3f9d546)
+        }
         while (q_head == q_tail) pthread_cond_wait(&q_more, &q_lock);
         Req r = q[q_head % QN];
         pthread_mutex_unlock(&q_lock);
@@ -130,7 +162,11 @@ static void *render_main(void *arg) {
             if (r.type == REQ_EXEC) { vk_execute_now(r.a); snap_buf_put(r.p); }  // (r.p: the list copy, vk_async_execute)
             else if (r.type == REQ_PRESENT) vk_present_now((NvnTexture *)r.p);
             if (r.type != REQ_FENCE) vk_tl(r.type == REQ_EXEC ? "render: list end" : "render: present end", r.id, 0);
-            else if (r.type == REQ_FENCE) nvn_sync_set_seq(r.a, renderer_fence_seq());
+            else if (r.type == REQ_FENCE) {
+                nvn_sync_set_seq(r.a, renderer_fence_seq());
+                if (vk_async_has_waiters() || vk_async_flush_needed(vk_pending_seq()))
+                    vk_submit_for_fence();
+            }
         }
         uint64_t elapsed = plat_now_ns() - t0;
         frame_cpu += cpu_timing ? render_cpu_ns() - cpu0 : elapsed;
@@ -210,6 +246,7 @@ void vk_async_wait_id(uint64_t id) {
     extern void vk_tl(const char *what, uint64_t a, uint64_t b);
     vk_tl("host: wait for request (id, guest thread)", id, kernel_current_thread() ? kernel_current_thread()->id : 0);
     uint64_t pw_t0 = vk_profile_on() ? plat_now_ns() : 0;
+    atomic_fetch_add_explicit(&g_async_waiters, 1, memory_order_acq_rel);
     WdMark wm = vk_wd_enter(WD_G_WAIT_ID, id);  // (freeze watchdog)
     kernel_blocking_begin();
     pthread_mutex_lock(&q_lock);
@@ -217,6 +254,7 @@ void vk_async_wait_id(uint64_t id) {
     pthread_mutex_unlock(&q_lock);
     kernel_blocking_end();
     vk_wd_leave(wm);
+    atomic_fetch_sub_explicit(&g_async_waiters, 1, memory_order_release);
     if (pw_t0) vk_profile_add_game_wait(plat_now_ns() - pw_t0);
     vk_tl("host: wait for request end", id, 0);
 }
@@ -248,12 +286,14 @@ void vk_async_drain(void) {
         vk_tl("host: drain wait (caller offset, guest thread)", (uint64_t)((uintptr_t)ra - (uintptr_t)di.dli_fbase),
               kernel_current_thread() ? kernel_current_thread()->id : 0);
         uint64_t pw_t0 = vk_profile_on() ? plat_now_ns() : 0;
+        atomic_fetch_add_explicit(&g_async_waiters, 1, memory_order_acq_rel);
         WdMark wm = vk_wd_enter(WD_G_DRAIN, id);  // (freeze watchdog)
         kernel_blocking_begin();
         pthread_mutex_lock(&q_lock);
         while (q_done < id) pthread_cond_wait(&q_less, &q_lock);
         pthread_mutex_unlock(&q_lock);
         vk_wd_leave(wm);
+        atomic_fetch_sub_explicit(&g_async_waiters, 1, memory_order_release);
         // Keep core 0 released while draining the replay thread's packets too.
         vk_rp_drain_at(ra);
         kernel_blocking_end();

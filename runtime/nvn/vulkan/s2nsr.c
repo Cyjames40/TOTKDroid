@@ -409,6 +409,7 @@ TexBackend *vk_nsr_upscale(TexBackend *in, uint32_t ow, uint32_t oh) {
     vk_gp_note(cb, "s2nsr: the upscale");
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, N.compose);
     vkCmdDispatch(cb, (ow + 7) / 8, (oh + 7) / 8, 1);
+    vk_state_forget();
     vk_full_barrier(cb);
     uint64_t seq = vk_pending_seq();
     N.s[bi_].read = seq;

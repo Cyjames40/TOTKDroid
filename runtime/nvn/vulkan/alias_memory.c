@@ -142,6 +142,7 @@ void vk_vamm_before_map(uint64_t addr, uint64_t size) {
 }
 
 bool vk_vamm_buffer(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+    if (atomic_load_explicit(&committed_chunks, memory_order_relaxed) == 0u) return false;
     if (addr < ALIAS_BASE || addr >= ALIAS_BASE + ALIAS_SIZE || !size) return false;
     static int force_copy = -1;
     if (force_copy < 0) force_copy = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;

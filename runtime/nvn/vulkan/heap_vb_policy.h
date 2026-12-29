@@ -1710,3 +1710,388 @@ static inline uint64_t heap_input_latch_consume(HeapInputLatch *l, uint64_t live
     }
     return out;
 }
+
+// ================================================================== Render-thread CPU throughput helpers
+// 1. O(1) 64 KB-block-bucketed invalidation index for same-frame gcopy (avoids O(N_active) random scans on every
+//    CMD_UPDATE_UNIFORM_BUFFER when LARECOMP_UBO_FRAME_DEDUP=1 keeps 2000-5000 UBO entries live per frame).
+enum {
+    HEAP_GCOPY_IDX_BUCKETS = 1024,
+    HEAP_GCOPY_IDX_NODES = 16384,
+    HEAP_GCOPY_IDX_HUGE = 256,
+    HEAP_GCOPY_IDX_MAX_INV_BLOCKS = 4,
+};
+
+typedef struct {
+    uint16_t slot;
+    uint16_t next;  // 1-based index into nodes[], 0 = end
+} HeapGcopyIdxNode;
+
+typedef struct {
+    uint16_t head[HEAP_GCOPY_IDX_BUCKETS];  // 1-based index into nodes[], 0 = empty
+    HeapGcopyIdxNode nodes[HEAP_GCOPY_IDX_NODES];
+    uint16_t huge[HEAP_GCOPY_IDX_HUGE];
+    uint32_t nnodes;
+    uint16_t nhuge;
+    bool overflow;
+} HeapGcopyBlockIndex;
+
+static inline uint32_t heap_gcopy_idx_bucket(uint64_t blk64k) {
+    return (uint32_t)((blk64k * 0x9E3779B97F4A7C15ull) >> 54) & (uint32_t)(HEAP_GCOPY_IDX_BUCKETS - 1);
+}
+
+static inline void heap_gcopy_idx_reset(HeapGcopyBlockIndex *idx) {
+    if (!idx) return;
+    for (uint32_t i = 0; i < (uint32_t)HEAP_GCOPY_IDX_BUCKETS; i++) idx->head[i] = 0u;
+    idx->nnodes = 0u;
+    idx->nhuge = 0u;
+    idx->overflow = false;
+}
+
+static inline void heap_gcopy_idx_insert(HeapGcopyBlockIndex *idx, uint16_t slot, uint64_t addr, uint64_t size) {
+    if (!idx || !size || idx->overflow) return;
+    uint64_t end = (UINT64_MAX - addr < size) ? UINT64_MAX : (addr + size);
+    uint64_t b0 = addr >> 16;
+    uint64_t b1 = (end - 1ull) >> 16;
+    if (b1 - b0 <= 1ull) {
+        uint32_t need = (b1 == b0) ? 1u : 2u;
+        if (idx->nnodes + need > (uint32_t)HEAP_GCOPY_IDX_NODES) {
+            idx->overflow = true;
+            return;
+        }
+        uint32_t h0 = heap_gcopy_idx_bucket(b0);
+        uint16_t n0 = (uint16_t)(++idx->nnodes);
+        idx->nodes[n0 - 1u] = (HeapGcopyIdxNode){.slot = slot, .next = idx->head[h0]};
+        idx->head[h0] = n0;
+        if (b1 != b0) {
+            uint32_t h1 = heap_gcopy_idx_bucket(b1);
+            uint16_t n1 = (uint16_t)(++idx->nnodes);
+            idx->nodes[n1 - 1u] = (HeapGcopyIdxNode){.slot = slot, .next = idx->head[h1]};
+            idx->head[h1] = n1;
+        }
+        return;
+    }
+    if (idx->nhuge < (uint16_t)HEAP_GCOPY_IDX_HUGE) {
+        idx->huge[idx->nhuge++] = slot;
+    } else {
+        idx->overflow = true;
+    }
+}
+
+// Visits only slots whose 64 KB block(s) intersect [lo, hi) plus any huge (> 2-block) entries.
+// Returns true if handled via O(1) buckets; returns false if caller must fall back to full linear scan
+// (e.g. index overflowed or invalidation spans > 4 aligned 64 KB blocks).
+// Callback `drop_fn(slot, lo, hi, ctx)` returns true if `slot` was invalidated (or already dead) and can be unlinked.
+static inline bool heap_gcopy_idx_invalidate(HeapGcopyBlockIndex *idx, uint64_t lo, uint64_t hi,
+                                             bool (*drop_fn)(uint16_t slot, uint64_t lo, uint64_t hi, void *ctx),
+                                             void *ctx) {
+    if (!idx || !drop_fn || hi <= lo) return true;
+    if (idx->overflow) return false;
+    uint64_t b0 = lo >> 16;
+    uint64_t b1 = (hi - 1ull) >> 16;
+    if (b1 - b0 > (uint64_t)HEAP_GCOPY_IDX_MAX_INV_BLOCKS) return false;
+    for (uint64_t b = b0; b <= b1; b++) {
+        uint32_t h = heap_gcopy_idx_bucket(b);
+        uint16_t *pp = &idx->head[h];
+        while (*pp) {
+            uint16_t ni = *pp;
+            HeapGcopyIdxNode *node = &idx->nodes[ni - 1u];
+            if (drop_fn(node->slot, lo, hi, ctx)) *pp = node->next;
+            else pp = &node->next;
+        }
+    }
+    for (int i = (int)idx->nhuge - 1; i >= 0; i--) {
+        if (drop_fn(idx->huge[i], lo, hi, ctx))
+            idx->huge[i] = idx->huge[--idx->nhuge];
+    }
+    return true;
+}
+
+// 2. Per-(stage, slot) L0 UBO cache for VS/FS game constant buffers (cb3..cb20 -> 2 x 18 = 36 slots):
+//    consecutive draws sharing camera/scene/light/material UBOs hit in O(1) without probing the 8192-slot gcopy table;
+//    CMD_UPDATE_UNIFORM_BUFFER invalidates only the overlapping slots via the 36-bit active_mask.
+enum {
+    HEAP_UBO_L0_STAGES = 2,
+    HEAP_UBO_L0_SLOTS = 18,
+    HEAP_UBO_L0_TOTAL = HEAP_UBO_L0_STAGES * HEAP_UBO_L0_SLOTS,
+};
+
+typedef struct {
+    uint64_t addr, size, key, sub_seq;
+    uint64_t buf_handle, buf_off, buf_range;
+} HeapUboL0Ent;
+
+typedef struct {
+    uint64_t active_mask;
+    uint64_t epoch_key;
+    HeapUboL0Ent ent[HEAP_UBO_L0_TOTAL];
+} HeapUboL0Cache;
+
+static inline void heap_ubo_l0_reset(HeapUboL0Cache *c) {
+    if (!c) return;
+    c->active_mask = 0ull;
+    c->epoch_key = 0ull;
+}
+
+static inline bool heap_ubo_l0_lookup(const HeapUboL0Cache *c, int stage, int slot,
+                                      uint64_t active_key, uint64_t pending_seq,
+                                      uint64_t addr, uint64_t size,
+                                      uint64_t *out_buf, uint64_t *out_off, uint64_t *out_range) {
+    if (!c || (unsigned)stage >= (unsigned)HEAP_UBO_L0_STAGES || (unsigned)slot >= (unsigned)HEAP_UBO_L0_SLOTS)
+        return false;
+    if (c->epoch_key != active_key) return false;
+    unsigned idx = (unsigned)stage * (unsigned)HEAP_UBO_L0_SLOTS + (unsigned)slot;
+    if (!(c->active_mask & (1ull << idx))) return false;
+    const HeapUboL0Ent *e = &c->ent[idx];
+    if (e->key != active_key || e->sub_seq != pending_seq || e->addr != addr || e->size != size)
+        return false;
+    if (out_buf) *out_buf = e->buf_handle;
+    if (out_off) *out_off = e->buf_off;
+    if (out_range) *out_range = e->buf_range;
+    return true;
+}
+
+static inline void heap_ubo_l0_store(HeapUboL0Cache *c, int stage, int slot,
+                                     uint64_t active_key, uint64_t pending_seq,
+                                     uint64_t addr, uint64_t size,
+                                     uint64_t buf_handle, uint64_t buf_off, uint64_t buf_range) {
+    if (!c || (unsigned)stage >= (unsigned)HEAP_UBO_L0_STAGES || (unsigned)slot >= (unsigned)HEAP_UBO_L0_SLOTS)
+        return;
+    if (c->epoch_key != active_key) {
+        c->active_mask = 0ull;
+        c->epoch_key = active_key;
+    }
+    unsigned idx = (unsigned)stage * (unsigned)HEAP_UBO_L0_SLOTS + (unsigned)slot;
+    c->ent[idx] = (HeapUboL0Ent){
+        .addr = addr, .size = size, .key = active_key, .sub_seq = pending_seq,
+        .buf_handle = buf_handle, .buf_off = buf_off, .buf_range = buf_range,
+    };
+    c->active_mask |= (1ull << idx);
+}
+
+static inline void heap_ubo_l0_invalidate_range(HeapUboL0Cache *c, uint64_t lo, uint64_t hi) {
+    if (!c || !c->active_mask || hi <= lo) return;
+    uint64_t m = c->active_mask;
+    while (m) {
+        int idx = __builtin_ctzll(m);
+        m &= m - 1ull;
+        if (heap_ubo_range_overlaps(c->ent[idx].addr, c->ent[idx].size, lo, hi))
+            c->active_mask &= ~(1ull << idx);
+    }
+}
+
+// 3. 64-bit pointer bloom filter for active render targets (fast-rejects non-RT sampled textures in resolve_feedback).
+static inline uint64_t heap_rt_bloom_bit(uint64_t ptr_val) {
+    return 1ull << (((ptr_val >> 4) * 0x9E3779B97F4A7C15ull) >> 58);
+}
+
+// 4. Dynamic-rendering pass-boundary state preservation (LARECOMP_VK_PASS_KEEP_STATE, default 1 on non-Mali dyn_render):
+//    vkCmdEndRendering / vkCmdBeginRendering preserves bound graphics pipeline, descriptor sets, VB/IB, and dynamic
+//    state per Vulkan spec, while every external CB writer (clear/post/present/s2nfg/device) calls vk_state_forget().
+static inline bool heap_pass_keep_state_should_enable(bool dyn_render, bool is_mali, const char *env_val) {
+    if (!dyn_render) return false;
+    if (env_val && *env_val) return atoi(env_val) != 0;
+    return !is_mali;
+}
+
+// 5. Vulkan 1.1 VkDescriptorUpdateTemplate fast miss path (LARECOMP_VK_DESC_TEMPLATE, default 1 when supported).
+static inline bool heap_desc_template_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+// 6. Fast glyph-atlas change detector: staggered 64 B / 4 KB page stride-sample (~128 KB for an 8 MB atlas = 64x
+//    less DRAM bandwidth than full 8 MB 16-slice hashing, zero worker futex wakes) + 30-frame (~1 s) exhaustive
+//    full-hash safety net so any single-byte glyph edit anywhere in the atlas is guaranteed to be detected.
+enum {
+    HEAP_FONT_ATLAS_SAMPLE_PAGE = 4096,
+    HEAP_FONT_ATLAS_SAMPLE_CHUNK = 64,
+    HEAP_FONT_ATLAS_SAFETY_FRAMES = 30,
+};
+
+static inline uint64_t heap_font_atlas_stride_sample(const uint8_t *mem, uint64_t total) {
+    if (!mem || !total) return 0ull;
+    uint64_t h1 = 0x9E3779B97F4A7C15ull ^ total;
+    uint64_t h2 = 0xC2B2AE3D27D4EB4Full ^ (total * 0x100000001B3ull);
+    if (total < (uint64_t)HEAP_FONT_ATLAS_SAMPLE_PAGE) {
+        uint64_t off = 0;
+        while (off + 8ull <= total) {
+            uint64_t w = 0;
+            __builtin_memcpy(&w, mem + off, 8);
+            h1 = (h1 ^ w) * 0x100000001B3ull;
+            h2 = (h2 + w) * 0xFF51AFD7ED558CCDull;
+            off += 8ull;
+        }
+        while (off < total) {
+            uint64_t b = mem[off++];
+            h1 = (h1 ^ b) * 0x100000001B3ull;
+        }
+        return (h1 ^ (h1 >> 29)) ^ (h2 ^ (h2 >> 33));
+    }
+    uint64_t npages = total / (uint64_t)HEAP_FONT_ATLAS_SAMPLE_PAGE;
+    for (uint64_t p = 0; p < npages; p++) {
+        // Staggered 64-byte column offset sweeps across all 32 horizontal 64-px stripes of a 2048-wide linear atlas
+        // (and all 64 cache-line positions within 4 KB pages) while touching exactly 1 cache line per 4 KB page.
+        uint64_t col = (p * (uint64_t)HEAP_FONT_ATLAS_SAMPLE_CHUNK) & ((uint64_t)HEAP_FONT_ATLAS_SAMPLE_PAGE - 1ull);
+        const uint8_t *q = mem + p * (uint64_t)HEAP_FONT_ATLAS_SAMPLE_PAGE + col;
+        uint64_t w0, w1, w2, w3, w4, w5, w6, w7;
+        __builtin_memcpy(&w0, q + 0, 8);
+        __builtin_memcpy(&w1, q + 8, 8);
+        __builtin_memcpy(&w2, q + 16, 8);
+        __builtin_memcpy(&w3, q + 24, 8);
+        __builtin_memcpy(&w4, q + 32, 8);
+        __builtin_memcpy(&w5, q + 40, 8);
+        __builtin_memcpy(&w6, q + 48, 8);
+        __builtin_memcpy(&w7, q + 56, 8);
+        h1 = (h1 ^ (w0 + w1 * 0x9E3779B97F4A7C15ull)) * 0x100000001B3ull ^ (w2 ^ w3);
+        h2 = (h2 + (w4 ^ (w5 * 0xC2B2AE3D27D4EB4Full))) * 0xFF51AFD7ED558CCDull ^ (w6 + w7);
+    }
+    // Always include tail bytes when total is not a multiple of 4 KB.
+    uint64_t tail_off = npages * (uint64_t)HEAP_FONT_ATLAS_SAMPLE_PAGE;
+    while (tail_off + 8ull <= total) {
+        uint64_t w = 0;
+        __builtin_memcpy(&w, mem + tail_off, 8);
+        h1 = (h1 ^ w) * 0x100000001B3ull;
+        tail_off += 8ull;
+    }
+    while (tail_off < total) {
+        h2 = (h2 ^ mem[tail_off++]) * 0xFF51AFD7ED558CCDull;
+    }
+    h1 ^= h1 >> 29;
+    h2 ^= h2 >> 33;
+    return h1 ^ h2;
+}
+
+static inline bool heap_font_atlas_need_full_check(bool texels_dirty, bool page_written, bool sample_changed,
+                                                   uint64_t now_frame, uint64_t last_full_frame) {
+    if (texels_dirty || page_written || sample_changed) return true;
+    if (!last_full_frame || now_frame < last_full_frame) return true;
+    return (now_frame - last_full_frame) >= (uint64_t)HEAP_FONT_ATLAS_SAFETY_FRAMES;
+}
+
+// 7. Cross-submission same-frame descriptor-set cache validity: keeps VkDescriptorSets reusable across mid-frame
+//    submits of the same frame until the owning Sub slot resets its VkDescriptorPools or a view/chunk is destroyed.
+static inline bool heap_ds_cache_entry_valid(uint64_t entry_frame, uint64_t cur_frame,
+                                             uint64_t entry_pool_gen, uint64_t cur_pool_gen,
+                                             uint32_t entry_inval_gen, uint32_t cur_inval_gen) {
+    return entry_frame != 0 && entry_pool_gen != 0 &&
+           entry_frame == cur_frame && entry_pool_gen == cur_pool_gen && entry_inval_gen == cur_inval_gen;
+}
+
+// 8. Per-stage dirty UBO / texture / binding mask tracker for stage_set_fast(): consecutive draws on the same
+//    program that only update 1 UBO slot (e.g. object transform in cb3) reuse all clean StageVal descriptors.
+enum {
+    HEAP_STAGE_DIRTY_CB0_BIT = 1u << 18,
+    HEAP_STAGE_DIRTY_CB1_BIT = 1u << 19,
+    HEAP_STAGE_DIRTY_UBO_ALL = (1u << 20) - 1u,
+};
+
+typedef struct {
+    uint32_t ubo_mask[2];
+    bool tex_dirty[2];
+    bool all_dirty[2];
+} HeapStageDirty;
+
+static inline void heap_stage_dirty_mark_all(HeapStageDirty *d) {
+    if (!d) return;
+    for (int s = 0; s < 2; s++) {
+        d->ubo_mask[s] = (uint32_t)HEAP_STAGE_DIRTY_UBO_ALL;
+        d->tex_dirty[s] = true;
+        d->all_dirty[s] = true;
+    }
+}
+
+static inline void heap_stage_dirty_mark_stage(HeapStageDirty *d, int stage) {
+    if (!d || (unsigned)stage >= 2u) return;
+    d->ubo_mask[stage] = (uint32_t)HEAP_STAGE_DIRTY_UBO_ALL;
+    d->tex_dirty[stage] = true;
+    d->all_dirty[stage] = true;
+}
+
+static inline void heap_stage_dirty_bind_ubos(HeapStageDirty *d, int stage, uint32_t first, uint32_t count) {
+    if (!d || (unsigned)stage >= 2u || !count || first >= 18u) return;
+    uint32_t n = count < (18u - first) ? count : (18u - first);
+    uint32_t bits = n == 32u ? ~0u : (((1u << n) - 1u) << first);
+    d->ubo_mask[stage] |= bits;
+}
+
+static inline void heap_stage_dirty_bind_sbufs(HeapStageDirty *d, int stage) {
+    if (!d || (unsigned)stage >= 2u) return;
+    d->ubo_mask[stage] |= (uint32_t)HEAP_STAGE_DIRTY_CB0_BIT;
+    d->all_dirty[stage] = true;
+}
+
+static inline void heap_stage_dirty_bind_tex(HeapStageDirty *d, int stage) {
+    if (!d || (unsigned)stage >= 2u) return;
+    d->tex_dirty[stage] = true;
+}
+
+static inline void heap_stage_dirty_update_ubo_range(HeapStageDirty *d, int stage,
+                                                     const uint64_t *addrs, const uint64_t *sizes,
+                                                     uint32_t nslots, uint64_t lo, uint64_t hi) {
+    if (!d || (unsigned)stage >= 2u || !addrs || !sizes || hi <= lo) return;
+    uint32_t lim = nslots < 18u ? nslots : 18u;
+    for (uint32_t i = 0; i < lim; i++) {
+        if (addrs[i] && sizes[i] && heap_ubo_range_overlaps(addrs[i], sizes[i], lo, hi))
+            d->ubo_mask[stage] |= (1u << i);
+    }
+}
+
+static inline void heap_stage_dirty_apply_bindless(HeapStageDirty *d, int stage, uint32_t bindless_cbuf_mask) {
+    if (!d || (unsigned)stage >= 2u) return;
+    if (d->ubo_mask[stage] & bindless_cbuf_mask) d->tex_dirty[stage] = true;
+}
+
+static inline void heap_stage_dirty_clear(HeapStageDirty *d, int stage) {
+    if (!d || (unsigned)stage >= 2u) return;
+    d->ubo_mask[stage] = 0u;
+    d->tex_dirty[stage] = false;
+    d->all_dirty[stage] = false;
+}
+
+// 9. Coalescing-aware chunk/split cadence (targets <= 3-4 submits/frame on CPU-bound tight-RAM devices instead of
+//    10-12 submits/frame from 4.5 ms chunking, while preserving explicit env overrides and Qualcomm=0).
+static inline long heap_vk_coalesce_chunk_us(bool is_qualcomm, bool low_ram, bool placed_tight_ram,
+                                             bool coalesce_on, const char *env_us) {
+    if (env_us && *env_us) return atol(env_us);
+    if (is_qualcomm) return 0L;
+    if (coalesce_on && (low_ram || placed_tight_ram)) return 12000L;
+    return heap_vk_chunk_us(is_qualcomm, low_ram, placed_tight_ram, NULL);
+}
+
+static inline long heap_vk_coalesce_split_us(bool is_qualcomm, bool low_ram, bool placed_tight_ram,
+                                             bool coalesce_on, const char *env_us) {
+    if (env_us && *env_us) return atol(env_us);
+    if (is_qualcomm) return 0L;
+    if (coalesce_on && (low_ram || placed_tight_ram)) return 16000L;
+    return heap_vk_split_us(is_qualcomm, low_ram, placed_tight_ram, NULL);
+}
+
+// 10. Per-Prog MRU pipeline lookup entry (skips 700-byte PipeKey memset/build/hash when switching back to a shader
+//     within the same render-target/blend state generation; vk_pipelines.bin layout and hash untouched).
+typedef struct {
+    void *pipe;
+    uint64_t state_gen;
+    uint8_t topo_class;
+    uint8_t pre_key;
+} HeapPipeMru;
+
+static inline void *heap_pipe_mru_hit(const HeapPipeMru *m, bool enabled, uint64_t state_gen,
+                                      uint8_t topo_class, uint8_t pre_key, bool evicted) {
+    if (!enabled || !m || !m->pipe || evicted) return NULL;
+    if (m->state_gen == state_gen && m->topo_class == topo_class && m->pre_key == pre_key)
+        return m->pipe;
+    return NULL;
+}
+
+static inline void heap_pipe_mru_store(HeapPipeMru *m, void *pipe, uint64_t state_gen,
+                                       uint8_t topo_class, uint8_t pre_key) {
+    if (!m) return;
+    m->pipe = pipe;
+    m->state_gen = state_gen;
+    m->topo_class = topo_class;
+    m->pre_key = pre_key;
+}
+
+static inline void heap_pipe_mru_invalidate(HeapPipeMru *m, const void *pipe) {
+    if (m && (!pipe || m->pipe == pipe)) m->pipe = NULL;
+}
