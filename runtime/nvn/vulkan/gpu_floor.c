@@ -29,10 +29,10 @@
 // LARECOMP_GPU_FLOOR=0 / 1 / auto (over the setting; a number 2-100: On, as that % of the highest clock where the
 //   kernel takes it - GMU DCVS - else the highest).
 // LARECOMP_GPU_FLOOR_BEAT=0: no beat (the constraint alone); LARECOMP_GPU_FLOOR_BEAT_MS=<n>: its period (8).
-// LARECOMP_GPUFLOOR_SMART=0: legacy miss-only auto mode (default 1: mode auto raises floor 1 only when recent GPU wait
-//   reaches >= 15% of elapsed frame time with < 8% 2-window exit hysteresis, and drops to floor 0 when CPU-bound or over thermal ceiling).
-// LARECOMP_GPUFLOOR_MAX_TEMP=<C or mC>: battery/chassis thermal ceiling for mode auto (default 44000 mC / 44 C, plus
-//   Android PowerManager SEVERE / headroom >= 1.0; 0 disables thermal ceiling).
+// LARECOMP_GPUFLOOR_SMART=0: legacy miss-only auto mode (default 1: mode auto raises floor 1 when recent GPU wait
+//   reaches >= 10% of elapsed frame time with < 5% 2-window exit hysteresis, and drops to floor 0 when CPU-bound or over thermal ceiling).
+// LARECOMP_GPUFLOOR_MAX_TEMP=<C or mC>: hard battery/chassis thermal ceiling for mode auto (default 43000 mC / 43.0 C,
+//   plus Android PowerManager CRITICAL thermal >= 4; thermal 3 allows gentle recovery while batt < 42.5 C; 0 disables).
 // LARECOMP_AB=<n>:gpufloor: on (the mode above, On if it is off) on side 1, off on side 0, every n frames.
 // LARECOMP_LOG_GPU_FLOOR=1: each change, and the GPU clock every 2 s (every 10 s while the floor is on, whatever the
 //   variable). A line "[gpufloor] clock N MHz ... floor 0/1" is what the phone A/B reads.
@@ -367,7 +367,8 @@ void vk_gpu_floor_frame(uint64_t frame) {
 
     // frames that missed their deadline (a present interval over the period by 12 %; a stall of 250 ms or more, a load
     // or a pause, does not count). With LARECOMP_GPUFLOOR_SMART=1 (default), mode auto always tracks missed frames first
-    // and gates floor 1 on GPU-wait pressure (>= 15% enter, < 8% exit for 2 windows) and the thermal ceiling.
+    // and gates floor 1 on GPU-wait pressure (>= 10% enter, < 5% exit for 2 windows) and the thermal ceiling
+    // (hard-disable at thermal >= 4 or batt >= 43.0 C; thermal 3 allows gentle recovery while batt < 42.5 C).
     static uint64_t last_ns;
     static int cur_mode = -1;
     static int smart_on = -1, max_temp_mc = -1;
@@ -377,6 +378,19 @@ void vk_gpu_floor_frame(uint64_t frame) {
         const char *se = getenv("LARECOMP_GPUFLOOR_SMART");
         smart_on = !se || !*se || atoi(se) != 0;
         max_temp_mc = gpufloor_parse_max_temp_mc(getenv("LARECOMP_GPUFLOOR_MAX_TEMP"), GPUFLOOR_DEFAULT_MAX_TEMP_MC);
+        if (smart_on) {
+            int t3_mc = max_temp_mc > 0 && max_temp_mc < GPUFLOOR_THERM3_MAX_BATT_MC
+                            ? max_temp_mc
+                            : GPUFLOOR_THERM3_MAX_BATT_MC;
+            if (max_temp_mc > 0)
+                LOG("[gpufloor] smart cutoff: enter gpuwait>=%u%% exit<%u%%, hard thermal>=%d or batt>=%.1f C (thermal %d allowed <%.1f C)\n",
+                    (unsigned)GPUFLOOR_GW_ENTER_PCT, (unsigned)GPUFLOOR_GW_EXIT_PCT,
+                    (int)GPUFLOOR_THERM_STATUS_HOT, max_temp_mc / 1000.0,
+                    (int)GPUFLOOR_THERM_STATUS_SOFT, t3_mc / 1000.0);
+            else
+                LOG("[gpufloor] smart cutoff: enter gpuwait>=%u%% exit<%u%%, thermal ceiling disabled\n",
+                    (unsigned)GPUFLOOR_GW_ENTER_PCT, (unsigned)GPUFLOOR_GW_EXIT_PCT);
+        }
     }
     uint64_t now = plat_now_ns();
     extern uint64_t vk_cum_wait_ns(void);
@@ -386,9 +400,10 @@ void vk_gpu_floor_frame(uint64_t frame) {
     bool smart_changed = gpufloor_smart_update(&smart, now, vk_cum_wait_ns(), temp_mc, tstat, hroom, max_temp_mc);
     bool auto_allow = !smart_on || gpufloor_smart_allow_auto(&smart);
     if (smart_on && mode == 2 && smart_changed && log_on()) {
-        LOG("[gpufloor] smart gate: %s (gpuwait %u%%, batt %.1f C / max %.1f C, thermal %d)\n",
+        LOG("[gpufloor] smart gate: %s (gpuwait %u%%, batt %.1f C / hard %.1f C, thermal %d / hard %d)\n",
             smart.temp_hot ? "thermal ceiling" : smart.gpu_bound ? "GPU-bound" : "CPU-bound",
-            smart.gpuwait_pct, temp_mc >= 0 ? temp_mc / 1000.0 : -1.0, max_temp_mc / 1000.0, tstat);
+            smart.gpuwait_pct, temp_mc >= 0 ? temp_mc / 1000.0 : -1.0, max_temp_mc / 1000.0,
+            tstat, (int)GPUFLOOR_THERM_STATUS_HOT);
     }
     bool auto_want = false;
     if (mode == 2) {

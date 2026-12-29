@@ -2179,13 +2179,15 @@ enum { DEDUPE_RSCALE_V, DEDUPE_RSCALE_F, DEDUPE_TINT, DEDUPE_DRV_V, DEDUPE_DRV_F
 // driver is slow at writing descriptor sets (~4 ms a frame on them)
 static uint32_t gmap_tab[(GMAP_MAX + 1) * 4];
 static VkSpan gmap_copy(void) {
-    static struct { uint64_t seq; uint32_t tab[(GMAP_MAX + 1) * 4]; VkSpan span; } c[8];
+    static struct { uint64_t seq, hash; uint32_t tab[(GMAP_MAX + 1) * 4]; VkSpan span; } c[8];
     static int next;
     uint64_t seq = vk_pending_seq();
+    uint64_t h = heap_ubo_fast_hash(gmap_tab, sizeof gmap_tab);
     for (int i = 0; i < 8; i++)
-        if (c[i].seq == seq && !memcmp(c[i].tab, gmap_tab, sizeof c[i].tab)) return c[i].span;
+        if (c[i].seq == seq && c[i].hash == h && !memcmp(c[i].tab, gmap_tab, sizeof c[i].tab)) return c[i].span;
     VkSpan sp = vk_transient_copy(gmap_tab, sizeof c[0].tab, 256);
     c[next].seq = seq;
+    c[next].hash = h;
     memcpy(c[next].tab, gmap_tab, sizeof c[next].tab);
     c[next].span = sp;
     next = (next + 1) % 8;
@@ -2205,13 +2207,16 @@ static bool heap_direct_ubo_on(void) {
 
 static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t align) {
     enum { DEDUPE_WAYS = 4 };
-    static struct { uint64_t seq, ring_gen, size; uint8_t data[0x800]; VkSpan span; } last[DEDUPE_SLOTS][DEDUPE_WAYS];
+    static struct { uint64_t seq, ring_gen, size, hash; uint8_t data[0x800]; VkSpan span; } last[DEDUPE_SLOTS][DEDUPE_WAYS];
     static uint8_t rr[DEDUPE_SLOTS];
     uint64_t seq = vk_pending_seq();
     if (size > sizeof last[0][0].data) return vk_transient_copy(data, size, align);
+    uint64_t h = heap_ubo_fast_hash(data, size);
     bool xsub = heap_direct_ubo_on();
-    for (int w = 0; w < DEDUPE_WAYS; w++) {
-        if (last[slot][w].size != size) continue;
+    uint32_t mru = (uint32_t)(rr[slot] - 1u) & (DEDUPE_WAYS - 1u);
+    for (int k = 0; k < DEDUPE_WAYS; k++) {
+        int w = (int)((mru - (uint32_t)k) & (DEDUPE_WAYS - 1u));
+        if (last[slot][w].size != size || last[slot][w].hash != h) continue;
         bool same_seq = last[slot][w].seq == seq;
         if (!same_seq && !(xsub && last[slot][w].ring_gen == ring_active_gen)) continue;
         if (memcmp(last[slot][w].data, data, size) != 0) continue;
@@ -2225,6 +2230,7 @@ static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t al
     last[slot][w].seq = seq;
     last[slot][w].ring_gen = ring_active_gen;
     last[slot][w].size = size;
+    last[slot][w].hash = h;
     memcpy(last[slot][w].data, data, size);
     last[slot][w].span = s;
     return s;
@@ -2248,7 +2254,7 @@ static GcopyEnt gcopy[GCOPY_TAB];
 static struct { uint64_t addr, size, key, sub_seq, chunk_gen; VkSpan span; } gcopy_big[GCOPY_BIG_MAX];
 static int gcopy_big_n;
 static uint8_t gcopy_big_rr;
-static uint64_t gcopy_big_min_lo = UINT64_MAX, gcopy_big_max_hi;
+static uint64_t gcopy_big_min_lo = UINT64_MAX, gcopy_big_max_hi, gcopy_big_blk_bloom;
 static uint8_t gcopy_rr[GCOPY_SETS];
 static uint16_t gcopy_active[GCOPY_TAB];
 static int gcopy_nactive;
@@ -2256,6 +2262,8 @@ static uint64_t gcopy_active_key;
 static uint64_t gcopy_gen;  // bumped to drop every shared copy (guest memory written mid-list / reset)
 static HeapGcopyBlockIndex g_gcopy_idx;
 static HeapUboL0Cache g_ubo_l0;
+static HeapUboRecentRing g_ubo_recent;
+static HeapUboStreamTracker g_ubo_stream;
 static uint64_t g_sbuf_gen[6];
 #ifdef __ANDROID__
 static bool g_ubo_l0_last_sync_lag;
@@ -2305,15 +2313,17 @@ static void guest_copy_invalidate_async(uint64_t lo, uint64_t hi) {
 }
 
 static void gcopy_big_rebound(void) {
-    uint64_t lo = UINT64_MAX, hi = 0;
+    uint64_t lo = UINT64_MAX, hi = 0, bloom = 0;
     for (int i = 0; i < gcopy_big_n; i++) {
         uint64_t a = gcopy_big[i].addr;
         uint64_t e = (UINT64_MAX - a < gcopy_big[i].size) ? UINT64_MAX : (a + gcopy_big[i].size);
         if (a < lo) lo = a;
         if (e > hi) hi = e;
+        bloom |= heap_gcopy_big_bloom_mask(a, gcopy_big[i].size);
     }
     gcopy_big_min_lo = lo;
     gcopy_big_max_hi = hi;
+    gcopy_big_blk_bloom = bloom;
 }
 
 static void cbwin_cache_drop(void);
@@ -2324,8 +2334,11 @@ static void guest_copy_flush(void) {
     gcopy_big_n = 0;
     gcopy_big_min_lo = UINT64_MAX;
     gcopy_big_max_hi = 0;
+    gcopy_big_blk_bloom = 0;
     heap_gcopy_idx_reset(&g_gcopy_idx);
     heap_ubo_l0_reset(&g_ubo_l0);
+    heap_ubo_recent_reset(&g_ubo_recent);
+    heap_ubo_stream_reset(&g_ubo_stream);
     heap_stage_dirty_mark_all(&g_stage_dirty);
     cbwin_cache_drop();
 }
@@ -2336,8 +2349,11 @@ void vk_gcopy_frame_end(void) {
     gcopy_big_n = 0;
     gcopy_big_min_lo = UINT64_MAX;
     gcopy_big_max_hi = 0;
+    gcopy_big_blk_bloom = 0;
     heap_gcopy_idx_reset(&g_gcopy_idx);
     heap_ubo_l0_reset(&g_ubo_l0);
+    heap_ubo_recent_reset(&g_ubo_recent);
+    heap_ubo_stream_reset(&g_ubo_stream);
     heap_stage_dirty_mark_all(&g_stage_dirty);
 }
 
@@ -2354,6 +2370,7 @@ static bool gcopy_idx_drop_cb(uint16_t s, uint64_t lo, uint64_t hi, void *ctx) {
 static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
     if (hi <= lo) return;
     heap_ubo_l0_invalidate_range(&g_ubo_l0, lo, hi);
+    heap_ubo_recent_invalidate_range(&g_ubo_recent, lo, hi);
     if (!gcopy_nactive && !gcopy_big_n) return;
     uint64_t active_key = heap_ubo_dedup_key(ubo_frame_dedup_on(), ring_cur_frame_id(), vk_pending_seq(), gcopy_gen);
     if (gcopy_active_key != active_key) return;
@@ -2437,6 +2454,41 @@ uint64_t prof_gcopy_bytes, prof_gcopy_reused;  // (LARECOMP_VK_PROF: bytes copie
 // the heap, the physical memory alias region, elsewhere)
 enum { GC_CONST, GC_UBO, GC_VTX };
 static uint64_t prof_gcopy_kind[3], prof_gcopy_where[3], prof_gcopy_alias[16];  // (alias: by 256 MB from its base)
+// Fast-path for ephemeral/streaming per-draw small UBOs (<= 512 B): skips the 384 KB gcopy[] table,
+// 32-entry gcopy_big[] scan, victim scoring, and g_gcopy_idx bucket insertion, while deduplicating
+// immediate same-draw VS+FS or adjacent-draw sharing in a 256-byte L1 recent-copy ring.
+static VkSpan guest_copy_ubo_ephemeral(uint64_t addr, uint64_t size, bool fdedup,
+                                       uint64_t cur_frame, uint64_t pending, uint64_t active_key) {
+    if (__builtin_expect(bcopy_npend != 0, 0) && bcopy_pending(addr, addr + size)) {
+        uint64_t off = addr - HEAP_BASE;
+        VkBuffer hb;
+        VkDeviceSize ho;
+        if (!(off % g_vk.props.limits.minUniformBufferOffsetAlignment) && heap_at(off, size, &hb, &ho))
+            return (VkSpan){hb, ho, (void *)(uintptr_t)addr};
+    }
+    uint32_t pending32 = (uint32_t)pending;
+    bool allow_larger = AB("gcreuse") != 0;
+    uint64_t rbuf = 0;
+    uint32_t roff = 0;
+    if (heap_ubo_recent_lookup(&g_ubo_recent, active_key, pending32, addr, size, allow_larger, &rbuf, &roff)) {
+        prof_gcopy_reused += size;
+        return (VkSpan){(VkBuffer)(uintptr_t)rbuf, (VkDeviceSize)roff, NULL};
+    }
+    prof_gcopy_bytes += size;
+    prof_gcopy_kind[GC_UBO] += size;
+    prof_gcopy_where[addr >= HEAP_BASE && addr < HEAP_BASE + HEAP_MAX ? 0 : addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE ? 1 : 2] += size;
+    if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) prof_gcopy_alias[(addr - ALIAS_BASE) >> 28] += size;
+    VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+    if (fdedup && active >= 0) chunks[active].frame_pin = cur_frame;
+    stat_ubo_ring_bytes += size;
+    stat_cb_copied += size;
+    if (size <= UINT32_MAX && s.off <= UINT32_MAX) {
+        heap_ubo_recent_store(&g_ubo_recent, active_key, pending32, addr, (uint32_t)size,
+                              (uint64_t)(uintptr_t)s.buf, (uint32_t)s.off);
+    }
+    return s;
+}
+
 static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     // Keyed by the address alone: one with the same start and at least this size, made for this submission, serves.
     // A draw's vertex copy is its highest index times the stride, so draws reading the same buffer asked for
@@ -2462,16 +2514,27 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     uint32_t pending32 = (uint32_t)pending;
     uint64_t active_key = heap_ubo_dedup_key(fdedup, cur_frame, pending, gcopy_gen);
     bool allow_larger = AB("gcreuse") != 0;
-    uint64_t h = (addr >> 4) * 0x9E3779B97F4A7C15ull;
     if (gcopy_active_key != active_key) {
         gcopy_active_key = active_key;
         gcopy_nactive = 0;
         gcopy_big_n = 0;
         gcopy_big_min_lo = UINT64_MAX;
         gcopy_big_max_hi = 0;
+        gcopy_big_blk_bloom = 0;
         heap_gcopy_idx_reset(&g_gcopy_idx);
         heap_ubo_l0_reset(&g_ubo_l0);
+        heap_ubo_recent_reset(&g_ubo_recent);
     }
+    bool is_small_ubo = (kind == GC_UBO && size <= (uint64_t)HEAP_UBO_SMALL_MAX_BYTES);
+    if (is_small_ubo) {
+        uint64_t rbuf = 0;
+        uint32_t roff = 0;
+        if (heap_ubo_recent_lookup(&g_ubo_recent, active_key, pending32, addr, size, allow_larger, &rbuf, &roff)) {
+            prof_gcopy_reused += size;
+            return (VkSpan){(VkBuffer)(uintptr_t)rbuf, (VkDeviceSize)roff, NULL};
+        }
+    }
+    uint64_t h = (addr >> 4) * 0x9E3779B97F4A7C15ull;
     uint32_t set_idx = (uint32_t)(h ^ (h >> 32)) & (GCOPY_SETS - 1);
     uint32_t base = set_idx * GCOPY_WAYS;
     uint32_t free_slot = UINT32_MAX, same_addr_slot = UINT32_MAX;
@@ -2499,8 +2562,9 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
         if (!entry_live && free_slot == UINT32_MAX)
             free_slot = s_idx;
     }
-    // Sub-range containment hit against large (>= 4 KB) cached UBO/const spans in the same frame (bounding-box guarded).
-    if (!is_vtx && allow_larger && gcopy_big_n > 0 && addr >= gcopy_big_min_lo && addr < gcopy_big_max_hi) {
+    // Sub-range containment hit against large (>= 4 KB) cached UBO/const spans in the same frame (64 KB block bloom + bounds guarded).
+    if (!is_vtx && allow_larger && gcopy_big_n > 0 && addr >= gcopy_big_min_lo && addr < gcopy_big_max_hi &&
+        (gcopy_big_blk_bloom & heap_gcopy_big_blk_bit(addr >> 16)) != 0ull) {
         uint64_t ubo_align = g_vk.props.limits.minUniformBufferOffsetAlignment;
         if (!ubo_align) ubo_align = 256;
         bool removed = false;
@@ -2529,9 +2593,18 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
         }
         if (removed) gcopy_big_rebound();
     }
-    // Prefer upgrading same-address slot in place over allocating a duplicate way, then reclaim any dead/free slot.
+    // For small (<= 512 B) UBOs that miss gcopy[]: only insert into gcopy[] + g_gcopy_idx if they fit a fast
+    // free/same-addr slot without evicting shared UBOs or building deep g_gcopy_idx chains; otherwise cache in the
+    // 256-byte L1 recent ring so shared UBOs stay resident and g_gcopy_idx never overflows.
+    bool insert_gcopy = true;
     uint32_t slot = same_addr_slot != UINT32_MAX ? same_addr_slot : free_slot;
-    if (slot == UINT32_MAX) {
+    if (is_small_ubo) {
+        if (same_addr_slot == UINT32_MAX &&
+            (free_slot == UINT32_MAX || !heap_gcopy_idx_allow_small_insert(&g_gcopy_idx, addr, size))) {
+            insert_gcopy = false;
+        }
+    }
+    if (insert_gcopy && slot == UINT32_MAX) {
         // Smart victim selection (no CPU hashing): evict VTX before UBO/const, then lowest-reuse / smallest UBO
         // so large hot shared UBOs (4..64 KB) survive across all submissions of a dense open-world frame.
         uint32_t start = gcopy_rr[set_idx] & (GCOPY_WAYS - 1);
@@ -2568,14 +2641,19 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
         LOG("[guest-copy] addr %llx size %llu seq %llu\n", (unsigned long long)addr,
             (unsigned long long)size, (unsigned long long)pending);
     stat_cb_copied += size;
-    if (size <= UINT32_MAX && s.off <= UINT32_MAX && cgen <= UINT32_MAX) {
-        if (gcopy[slot].key != active_key && gcopy_nactive < GCOPY_TAB) gcopy_active[gcopy_nactive++] = (uint16_t)slot;
+    if (insert_gcopy && size <= UINT32_MAX && s.off <= UINT32_MAX && cgen <= UINT32_MAX) {
+        bool prev_same_key = (gcopy[slot].key == active_key);
+        bool skip_idx = prev_same_key && heap_gcopy_idx_same_blocks(gcopy[slot].addr, gcopy[slot].size, addr, size);
+        if (!prev_same_key && gcopy_nactive < GCOPY_TAB) gcopy_active[gcopy_nactive++] = (uint16_t)slot;
         gcopy[slot] = (GcopyEnt){
             .addr = addr, .key = active_key, .buf = s.buf,
             .size = (uint32_t)size, .off = (uint32_t)s.off, .sub_seq = pending32, .chunk_gen = (uint32_t)cgen,
             .is_vtx = (uint8_t)is_vtx, .hits = 0,
         };
-        heap_gcopy_idx_insert(&g_gcopy_idx, (uint16_t)slot, addr, size);
+        if (!skip_idx) heap_gcopy_idx_insert(&g_gcopy_idx, (uint16_t)slot, addr, size);
+    } else if (is_small_ubo && size <= UINT32_MAX && s.off <= UINT32_MAX) {
+        heap_ubo_recent_store(&g_ubo_recent, active_key, pending32, addr, (uint32_t)size,
+                              (uint64_t)(uintptr_t)s.buf, (uint32_t)s.off);
     }
     if (!is_vtx && size >= 4096) {
         int bslot = -1;
@@ -2595,6 +2673,7 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
             uint64_t bend = (UINT64_MAX - addr < size) ? UINT64_MAX : (addr + size);
             if (addr < gcopy_big_min_lo) gcopy_big_min_lo = addr;
             if (bend > gcopy_big_max_hi) gcopy_big_max_hi = bend;
+            gcopy_big_blk_bloom |= heap_gcopy_big_bloom_mask(addr, size);
         }
     }
     return s;
@@ -8042,10 +8121,13 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         heap_ubo_l0_reset(&g_ubo_l0);
     }
 #endif
-    uint64_t l0_active_key = 0, l0_pending = 0;
+    uint64_t l0_active_key = 0, l0_pending = 0, l0_frame = 0;
+    bool l0_fdedup = false;
     if (l0_eligible) {
         l0_pending = vk_pending_seq();
-        l0_active_key = heap_ubo_dedup_key(ubo_frame_dedup_on(), ring_cur_frame_id(), l0_pending, gcopy_gen);
+        l0_fdedup = ubo_frame_dedup_on();
+        l0_frame = ring_cur_frame_id();
+        l0_active_key = heap_ubo_dedup_key(l0_fdedup, l0_frame, l0_pending, gcopy_gen);
         uint64_t lb = 0, lo = 0, lr = 0;
         if (heap_ubo_l0_lookup(&g_ubo_l0, stage, idx, l0_active_key, l0_pending, r.addr, size, &lb, &lo, &lr)) {
             prof_gcopy_reused += size;
@@ -8409,6 +8491,11 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     stat_cb_n[dk]++, stat_cb_bytes[dk] += size;
     if (dk && ct_on()) LOG("[ct] dyncbuf stage %d k %d addr %llx size %llx (bound %llx) fs %016llx\n", stage, k, (unsigned long long)r.addr,
                            (unsigned long long)size, (unsigned long long)r.size, (unsigned long long)g_cur_fs_hash);
+    bool is_streaming_small = l0_eligible &&
+                              heap_ubo_stream_observe(&g_ubo_stream, stage, idx, r.addr, size);
+    if (is_streaming_small) {
+        return ubo_span(guest_copy_ubo_ephemeral(r.addr, size, l0_fdedup, l0_frame, l0_pending, l0_active_key), size);
+    }
     VkDescriptorBufferInfo out = ubo_span(guest_copy(r.addr, size, GC_UBO), size);
     if (l0_eligible)
         heap_ubo_l0_store(&g_ubo_l0, stage, idx, l0_active_key, l0_pending, r.addr, size,
@@ -8743,6 +8830,7 @@ static bool cbwin_wanted(void) {
         atomic_store_explicit(&cbwin_env, cur, memory_order_relaxed);
     }
     bool gp = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
+    if (cur < 0 && gp) return false;
     bool gc = atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
     extern bool vk_driver_is_panvk(void);
     bool mali_prop = g_vk.props.vendorID == 0x13B5 && !vk_driver_is_panvk();
@@ -11675,8 +11763,11 @@ void vk_exec_reset(void) {
     gcopy_big_n = 0;
     gcopy_big_min_lo = UINT64_MAX;
     gcopy_big_max_hi = 0;
+    gcopy_big_blk_bloom = 0;
     heap_gcopy_idx_reset(&g_gcopy_idx);
     heap_ubo_l0_reset(&g_ubo_l0);
+    heap_ubo_recent_reset(&g_ubo_recent);
+    heap_ubo_stream_reset(&g_ubo_stream);
     for (int i = 0; i < 6; i++) g_sbuf_gen[i]++;
     rt_frame_refresh();
     g_draw_rebound = (HeapDrawReboundTracker){0};
@@ -11776,28 +11867,35 @@ static void texture_info_ex(int stage, ShaderInfo *si, int i, uint64_t pre_h, Nv
                             VkDescriptorImageInfo *out, float sc[2], uint32_t wh[2]) {
     ShaderTexture *st_ = &si->tex[i];
     uint64_t h = has_pre ? pre_h : shader_texture_handle(stage, st_);
+    sc[0] = sc[1] = 1;
+    wh[0] = wh[1] = 0;
+    if (__builtin_expect(!h, 0)) {
+        *out = (VkDescriptorImageInfo){vk_default_sampler(true), vk_dummy_view(st_->type), VK_IMAGE_LAYOUT_GENERAL};
+        return;
+    }
     VkImageView view = VK_NULL_HANDLE;
     VkSampler smp = VK_NULL_HANDLE;
     uint32_t tic = h & 0xFFFFF, tsc = (uint32_t)(h >> 20) & 0xFFF;
-    sc[0] = sc[1] = 1;
-    wh[0] = wh[1] = 0;
     VkFormat tfmt = VK_FORMAT_UNDEFINED;
     NvnTexture *bound = NULL;  // (the texture, for the sampler below)
     extern uint32_t vk_view_gen;
     static int nomemo = -1;
     if (nomemo < 0) nomemo = getenv("LARECOMP_VK_NO_TEX_MEMO") != NULL;
-    // Fast 2-way set-associative per-frame combined (view + sampler + scale) validation epoch cache: skips hash_words,
-    // vk_view, vk_tex, renderer_texture_scale, vk_sampler_*, and vk_format_filters_linear on repeated static texture
-    // binds within a frame. Strictly bypassed per-texture on aliases/feedback/band/scene_up (so non-feedback textures
-    // on decal/water draws still hit!) and strictly invalidated via TexBackend.validated_frame, vk_view_gen, or sampler.
+    static int vs_nearest = -1;
+    if (vs_nearest < 0) vs_nearest = getenv("LARECOMP_VS_NEAREST") != NULL;
+    // Fast 2-way set-associative combined (view + sampler + scale) cache: persists across frames via
+    // (mb->image, vk_view_gen, scale_epoch) once TexBackend.validated_frame == cur_epoch, and filters
+    // aliases/stale/feedback/band/scene_up per-texture so active copy-aliases never disable caching for
+    // ordinary static textures.
     enum { FMEMO_SETS = 1024, FMEMO_WAYS = 2 };
     static struct {
         NvnTexture *tex;
+        VkImage img;
         const NvnSamplerDesc *sd;
         void *sd_backend;
         NvnTextureView view_desc;
-        uint64_t epoch;
         uint32_t gen;
+        uint16_t scale_epoch;
         uint8_t type, has_view, shadow, stage;
         VkImageView view;
         VkSampler smp;
@@ -11805,38 +11903,51 @@ static void texture_info_ex(int stage, ShaderInfo *si, int i, uint64_t pre_h, Nv
     } fmemo[FMEMO_SETS * FMEMO_WAYS];
     static uint8_t fmemo_rr[FMEMO_SETS];
     uint64_t cur_epoch = rt_tex_epoch_now();
+    uint16_t cur_scale_epoch = (uint16_t)(cur_epoch & 0xFFFFu);
     uint64_t frame = rt_frame_now();
     NvnTexEntry *e = has_pre ? pre_e
-                             : (h && st.tpool && tic < (uint32_t)st.tpool->count
+                             : (st.tpool && tic < (uint32_t)st.tpool->count
                                     ? &((NvnTexEntry *)st.tpool->entries)[tic]
                                     : NULL);
     bool special_tx = false;
     if (e && e->tex) {
         NvnTexture *tx = e->tex;
+        TexBackend *mb_chk = (TexBackend *)tx->backend;
         if (tx == scene_up.t || (band_tex && tx == band_tex)) special_tx = true;
-        else if (nfeedback) {
-            for (int k = 0; k < nfeedback; k++) if (tx == feedback_tex[k]) { special_tx = true; break; }
+        else {
+            if (nfeedback) {
+                for (int k = 0; k < nfeedback; k++) if (tx == feedback_tex[k]) { special_tx = true; break; }
+            }
+            if (!special_tx && naliases && (!mb_chk || mb_chk->gpu_owned)) {
+                for (int k = 0; k < naliases; k++) if (tx == aliases[k].dst) { special_tx = true; break; }
+            }
+            if (!special_tx && nstale && (!mb_chk || mb_chk->gpu_owned)) {
+                for (int k = 0; k < nstale; k++) if (tx == stale[k].dst) { special_tx = true; break; }
+            }
         }
     }
-    if (!nomemo && e && e->tex && !naliases && !nstale && !special_tx) {
+    uint8_t stage_key = vs_nearest ? (uint8_t)stage : 0u;
+    if (!nomemo && e && e->tex && !special_tx) {
         NvnTexture *tx = e->tex;
         TexBackend *mb = (TexBackend *)tx->backend;
         const NvnSamplerDesc *sd = (st.spool && tsc < (uint32_t)st.spool->count)
                                        ? &((const NvnSamplerDesc *)st.spool->entries)[tsc] : NULL;
-        if (mb && mb->image && mb->validated_frame == cur_epoch &&
+        if (mb && mb->image && __atomic_load_n(&mb->validated_frame, __ATOMIC_ACQUIRE) == cur_epoch &&
             !mb->pending_rgba && !mb->cw &&
             !__atomic_load_n(&mb->cpu_texels_dirty, __ATOMIC_RELAXED) &&
             (!sd || sd->backend != NULL)) {
             uint32_t fset = (uint32_t)((((uintptr_t)tx >> 4) ^ ((uint64_t)tsc * 0x9E3779B97F4A7C15ull) ^
                                         ((uint64_t)st_->type << 8) ^ ((uint64_t)st_->shadow << 12) ^
-                                        ((uint64_t)stage << 13)) & (FMEMO_SETS - 1u));
+                                        ((uint64_t)stage_key << 13)) & (FMEMO_SETS - 1u));
             uint32_t fbase = fset * FMEMO_WAYS;
             void *sdb = sd ? sd->backend : NULL;
+            VkImage cur_img = mb->image;
             for (uint32_t w = 0; w < FMEMO_WAYS; w++) {
                 typeof(fmemo[0]) *fe = &fmemo[fbase + w];
-                if (fe->tex == tx && fe->epoch == cur_epoch && fe->gen == vk_view_gen &&
+                if (fe->tex == tx && fe->img == cur_img && fe->gen == vk_view_gen &&
+                    fe->scale_epoch == cur_scale_epoch &&
                     fe->type == (uint8_t)st_->type && fe->shadow == (uint8_t)st_->shadow &&
-                    fe->stage == (uint8_t)stage && fe->has_view == (uint8_t)e->has_view &&
+                    fe->stage == stage_key && fe->has_view == (uint8_t)e->has_view &&
                     fe->sd == sd && fe->sd_backend == sdb &&
                     (!e->has_view || !memcmp(&fe->view_desc, &e->view, sizeof e->view))) {
                     mb->last_frame = frame;
@@ -11852,23 +11963,30 @@ static void texture_info_ex(int stage, ShaderInfo *si, int i, uint64_t pre_h, Nv
     if (e) {
         bound = e->tex;
         if (e->tex) {
-            static struct { NvnTexture *tex; uint64_t vh, frame; uint32_t gen; uint8_t type, has_view; VkImageView view; } memo[2048];
+            static struct { NvnTexture *tex; VkImage img; uint64_t vh; uint32_t gen; uint8_t type, has_view; VkImageView view; } memo[2048];
             uint64_t vh = e->has_view ? hash_words(0, &e->view, sizeof e->view) : 0;
             uint32_t ms = (uint32_t)((((uintptr_t)e->tex >> 4) ^ vh ^ (uint64_t)st_->type * 0x9E3779B97F4A7C15ull) & 2047u);
             TexBackend *mb0 = (TexBackend *)e->tex->backend;
-            bool mb_valid = mb0 && mb0->image && mb0->validated_frame == cur_epoch &&
+            bool mb_valid = !special_tx && mb0 && mb0->image &&
+                            __atomic_load_n(&mb0->validated_frame, __ATOMIC_ACQUIRE) == cur_epoch &&
                             !mb0->pending_rgba && !mb0->cw &&
                             !__atomic_load_n(&mb0->cpu_texels_dirty, __ATOMIC_RELAXED);
-            if (!nomemo && mb_valid && memo[ms].tex == e->tex && memo[ms].vh == vh && memo[ms].frame == frame &&
+            if (!nomemo && mb_valid && memo[ms].tex == e->tex && memo[ms].img == mb0->image && memo[ms].vh == vh &&
                 memo[ms].gen == vk_view_gen && memo[ms].type == st_->type && memo[ms].has_view == e->has_view) {
                 view = memo[ms].view;
                 mb0->last_frame = frame; mb0->last_seq = vk_pending_seq();
             } else {
-                view = vk_view(naliases || nstale ? alias_read(e->tex) : e->tex, &e->view, e->has_view, false, st_->type);
-                memo[ms].tex = e->tex; memo[ms].vh = vh; memo[ms].frame = frame; memo[ms].gen = vk_view_gen;
-                memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].view = view;
+                NvnTexture *resolved = (naliases || nstale) ? alias_read(e->tex) : e->tex;
+                view = vk_view(resolved, &e->view, e->has_view, false, st_->type);
+                if (!special_tx && resolved == e->tex && e->tex->backend) {
+                    memo[ms].tex = e->tex; memo[ms].img = ((TexBackend *)e->tex->backend)->image;
+                    memo[ms].vh = vh; memo[ms].gen = vk_view_gen;
+                    memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].view = view;
+                }
             }
-            renderer_texture_scale(e->tex, &sc[0], &sc[1]);
+            TexBackend *mb_sc = (TexBackend *)e->tex->backend;
+            if (mb_sc && !mb_sc->scalable) { sc[0] = sc[1] = 1.0f; }
+            else renderer_texture_scale(e->tex, &sc[0], &sc[1]);
             if (e->tex == scene_up.t && stage == 1) { view = copy_view(e, scene_up.img, scene_up.view); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
             wh[0] = e->tex->width; wh[1] = e->tex->height;
             for (int k = 0; k < nfeedback; k++)
@@ -11896,7 +12014,7 @@ static void texture_info_ex(int stage, ShaderInfo *si, int i, uint64_t pre_h, Nv
         }
         if (e->tex && e->tex->backend) tfmt = ((TexBackend *)e->tex->backend)->format;
     }
-    if (h && st.spool && tsc < (uint32_t)st.spool->count) {
+    if (st.spool && tsc < (uint32_t)st.spool->count) {
         NvnSamplerDesc *sd = &((NvnSamplerDesc *)st.spool->entries)[tsc];
         extern VkSampler vk_sampler_point(NvnSamplerDesc *d);
         extern bool renderer_format_is_depth(uint32_t f);
@@ -11906,10 +12024,8 @@ static void texture_info_ex(int stage, ShaderInfo *si, int i, uint64_t pre_h, Nv
     }
     {   // (diagnosis) LARECOMP_VS_NEAREST=1: the vertex stage's textures through a nearest, clamped sampler - the terrain
         // reads its heights there, and a seam between two tiles that closes with it comes from the filtering
-        static int nearest = -1;
         static VkSampler ns;
-        if (nearest < 0) nearest = getenv("LARECOMP_VS_NEAREST") != NULL;
-        if (nearest && stage == 0 && !st_->shadow) {
+        if (vs_nearest && stage == 0 && !st_->shadow) {
             if (!ns) {
                 VkSamplerCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST,
                                           .minFilter = VK_FILTER_NEAREST, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -11921,7 +12037,7 @@ static void texture_info_ex(int stage, ShaderInfo *si, int i, uint64_t pre_h, Nv
             smp = ns;
         }
     }
-    if (smp && tfmt != VK_FORMAT_UNDEFINED && h && st.spool && tsc < (uint32_t)st.spool->count) {
+    if (smp && tfmt != VK_FORMAT_UNDEFINED && st.spool && tsc < (uint32_t)st.spool->count) {
         // (a format the GPU doesn't filter linearly: the sampler's nearest twin - textures.c vk_format_filters_linear)
         extern bool vk_format_filters_linear(VkFormat f);
         extern VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare);
@@ -11931,18 +12047,19 @@ static void texture_info_ex(int stage, ShaderInfo *si, int i, uint64_t pre_h, Nv
     if (!view) view = vk_dummy_view(st_->type);
     if (!smp) smp = vk_default_sampler(true);
     *out = (VkDescriptorImageInfo){smp, view, VK_IMAGE_LAYOUT_GENERAL};
-    if (!nomemo && bound && !naliases && !nstale && !special_tx) {
+    if (!nomemo && bound && !special_tx) {
         TexBackend *mb = (TexBackend *)bound->backend;
         const NvnSamplerDesc *sd = (st.spool && tsc < (uint32_t)st.spool->count)
                                        ? &((const NvnSamplerDesc *)st.spool->entries)[tsc] : NULL;
-        if (mb && mb->image && mb->validated_frame == cur_epoch && (!sd || sd->backend != NULL)) {
+        if (mb && mb->image && __atomic_load_n(&mb->validated_frame, __ATOMIC_ACQUIRE) == cur_epoch && (!sd || sd->backend != NULL)) {
             uint32_t fset = (uint32_t)((((uintptr_t)bound >> 4) ^ ((uint64_t)tsc * 0x9E3779B97F4A7C15ull) ^
                                         ((uint64_t)st_->type << 8) ^ ((uint64_t)st_->shadow << 12) ^
-                                        ((uint64_t)stage << 13)) & (FMEMO_SETS - 1u));
+                                        ((uint64_t)stage_key << 13)) & (FMEMO_SETS - 1u));
             uint32_t fbase = fset * FMEMO_WAYS;
             uint32_t pick = fbase;
-            if (fmemo[fbase].epoch == cur_epoch && fmemo[fbase].tex != bound) {
-                if (fmemo[fbase + 1].epoch != cur_epoch || fmemo[fbase + 1].tex == bound) pick = fbase + 1;
+            if (fmemo[fbase].gen == vk_view_gen && fmemo[fbase].scale_epoch == cur_scale_epoch && fmemo[fbase].tex != bound) {
+                if (fmemo[fbase + 1].gen != vk_view_gen || fmemo[fbase + 1].scale_epoch != cur_scale_epoch || fmemo[fbase + 1].tex == bound)
+                    pick = fbase + 1;
                 else {
                     uint8_t v = fmemo_rr[fset] & 1u;
                     fmemo_rr[fset] = (uint8_t)(v ^ 1u);
@@ -11950,15 +12067,16 @@ static void texture_info_ex(int stage, ShaderInfo *si, int i, uint64_t pre_h, Nv
                 }
             }
             fmemo[pick].tex = bound;
+            fmemo[pick].img = mb->image;
             fmemo[pick].sd = sd;
             fmemo[pick].sd_backend = sd ? sd->backend : NULL;
             if (e->has_view) fmemo[pick].view_desc = e->view;
-            fmemo[pick].epoch = cur_epoch;
             fmemo[pick].gen = vk_view_gen;
+            fmemo[pick].scale_epoch = cur_scale_epoch;
             fmemo[pick].type = (uint8_t)st_->type;
             fmemo[pick].has_view = (uint8_t)e->has_view;
             fmemo[pick].shadow = (uint8_t)st_->shadow;
-            fmemo[pick].stage = (uint8_t)stage;
+            fmemo[pick].stage = stage_key;
             fmemo[pick].view = view;
             fmemo[pick].smp = smp;
             fmemo[pick].sc[0] = sc[0];
@@ -16187,7 +16305,7 @@ void backend_execute(uint64_t handle) {
                 extern bool vk_driver_is_qualcomm(void);
                 long ch = heap_vk_coalesce_chunk_us(vk_driver_is_qualcomm(), vk_low_ram(), vk_placed_tight_ram(),
                                                     true, getenv("LARECOMP_VK_CHUNK_US"));
-                coal_us = ch > 0 ? ch : 12000L;
+                coal_us = ch > 0 ? ch : 8000L;
             }
             if (!last_submit_ns || (SDL_GetTicksNS() - last_submit_ns) < (uint64_t)coal_us * 1000ull)
                 coalesce = true;

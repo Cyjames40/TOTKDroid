@@ -7,14 +7,16 @@
 #include <stdlib.h>
 
 enum {
-    GPUFLOOR_GW_ENTER_PCT = 15u,          // raise allowed when recent GPU wait >= 15% (0% stays floor 0; 1x GPU stalls boost)
-    GPUFLOOR_GW_EXIT_PCT = 8u,            // drop to floor 0 once GPU wait < 8% ...
+    GPUFLOOR_GW_ENTER_PCT = 10u,          // gentle floor recovery when recent GPU wait >= 10% (prevents 285-317 MHz stalls)
+    GPUFLOOR_GW_EXIT_PCT = 5u,            // drop to floor 0 once GPU wait < 5% (CPU-bound) ...
     GPUFLOOR_GW_EXIT_WINDOWS = 2u,        // ... for 2 consecutive windows (~1.0 s hysteresis)
-    GPUFLOOR_DEFAULT_MAX_TEMP_MC = 44000, // 44 C default battery/chassis thermal ceiling (millidegrees C)
-    GPUFLOOR_TEMP_HYST_MC = 2000,         // 2 C cool-down hysteresis before re-allowing floor
-    GPUFLOOR_THERM_STATUS_HOT = 3,        // Android PowerManager THERMAL_STATUS_SEVERE (3)
-    GPUFLOOR_HEADROOM_HOT_MILLI = 1000,   // PowerManager thermal headroom >= 1.00 (throttling begins)
-    GPUFLOOR_HEADROOM_COOL_MILLI = 850,   // hysteresis cool-down for thermal headroom (<= 0.85)
+    GPUFLOOR_DEFAULT_MAX_TEMP_MC = 43000, // 43.0 C default hard battery/chassis thermal ceiling (millidegrees C)
+    GPUFLOOR_THERM3_MAX_BATT_MC = 42500,  // 42.5 C battery cap allowing gentle floor recovery at thermal 3 when gpuwait >= 10%
+    GPUFLOOR_TEMP_HYST_MC = 2000,         // 2.0 C cool-down hysteresis before re-allowing floor
+    GPUFLOOR_THERM_STATUS_SOFT = 3,       // Android PowerManager THERMAL_STATUS_SEVERE (3): allowed while batt < 42.5 C
+    GPUFLOOR_THERM_STATUS_HOT = 4,        // Android PowerManager THERMAL_STATUS_CRITICAL (4): always hard-disable
+    GPUFLOOR_HEADROOM_HOT_MILLI = 1000,   // PowerManager thermal headroom >= 1.00 (fallback when batt temp unavailable)
+    GPUFLOOR_HEADROOM_COOL_MILLI = 850,   // hysteresis cool-down for thermal headroom fallback (<= 0.85)
     GPUFLOOR_AUTO_WINDOW = 20u,           // frames per Auto deadline-miss evaluation window
     GPUFLOOR_AUTO_MISS_TRIG = 6u,         // missed frames in window needed to request floor boost
     GPUFLOOR_AUTO_HOLD_MIN = 300u,        // initial floor hold duration (frames)
@@ -86,16 +88,23 @@ static inline bool gpufloor_smart_update(GpuFloorSmart *s, uint64_t now_ns, uint
     if (max_temp_mc <= 0) {
         s->temp_hot = false;
     } else {
-        bool hit_temp = batt_temp_mc >= max_temp_mc;
-        bool hit_pm = therm_status >= GPUFLOOR_THERM_STATUS_HOT || headroom_milli >= GPUFLOOR_HEADROOM_HOT_MILLI;
+        int therm3_cap_mc = max_temp_mc < GPUFLOOR_THERM3_MAX_BATT_MC ? max_temp_mc : GPUFLOOR_THERM3_MAX_BATT_MC;
+        bool hard_temp = batt_temp_mc >= max_temp_mc;
+        bool hard_pm = therm_status >= GPUFLOOR_THERM_STATUS_HOT;
+        // At thermal 3 (SEVERE), allow gentle floor recovery while battery temp < 42.5 C (so Adreno 730 does not
+        // lock at 285-317 MHz at 39.5 C); hard-disable at thermal >= 4, batt >= 43.0 C, or thermal 3 with batt >= 42.5 C.
+        bool soft_pm = therm_status >= GPUFLOOR_THERM_STATUS_SOFT || headroom_milli >= GPUFLOOR_HEADROOM_HOT_MILLI;
+        bool soft_hot = soft_pm && (batt_temp_mc < 0 || batt_temp_mc >= therm3_cap_mc);
         if (!s->temp_hot) {
-            if (hit_temp || hit_pm) s->temp_hot = true;
+            if (hard_temp || hard_pm || soft_hot) s->temp_hot = true;
         } else {
             int cool_mc = max_temp_mc > GPUFLOOR_TEMP_HYST_MC ? max_temp_mc - GPUFLOOR_TEMP_HYST_MC : 0;
-            bool cool_temp = batt_temp_mc < 0 || batt_temp_mc <= cool_mc;
-            bool cool_pm = (therm_status < 0 || therm_status < GPUFLOOR_THERM_STATUS_HOT) &&
-                           (headroom_milli < 0 || headroom_milli <= GPUFLOOR_HEADROOM_COOL_MILLI);
-            if (cool_temp && cool_pm) s->temp_hot = false;
+            int therm3_cool_mc = therm3_cap_mc > GPUFLOOR_TEMP_HYST_MC ? therm3_cap_mc - GPUFLOOR_TEMP_HYST_MC : 0;
+            bool cool_hard = (batt_temp_mc < 0 || batt_temp_mc <= cool_mc) &&
+                             (therm_status < 0 || therm_status < GPUFLOOR_THERM_STATUS_HOT);
+            bool cool_soft = (!soft_pm && (headroom_milli < 0 || headroom_milli <= GPUFLOOR_HEADROOM_COOL_MILLI)) ||
+                             (batt_temp_mc >= 0 && batt_temp_mc <= therm3_cool_mc);
+            if (cool_hard && cool_soft) s->temp_hot = false;
         }
     }
 

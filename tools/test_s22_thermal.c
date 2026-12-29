@@ -115,68 +115,84 @@ int main(void) {
     assert(plo == 0x100000 && psz == 2 * PG);             // out-of-range probe falls back to lo
 
     // --- 2. gpu_floor_smart.h (LARECOMP_GPUFLOOR_SMART / LARECOMP_GPUFLOOR_MAX_TEMP) ---
-    assert(gpufloor_parse_max_temp_mc(NULL, 44000) == 44000);
-    assert(gpufloor_parse_max_temp_mc("", 44000) == 44000);
-    assert(gpufloor_parse_max_temp_mc("44", 44000) == 44000);
-    assert(gpufloor_parse_max_temp_mc("45000", 44000) == 45000);
-    assert(gpufloor_parse_max_temp_mc("0", 44000) == 0);
-    assert(gpufloor_parse_max_temp_mc("-1", 44000) == 0);
-    assert(gpufloor_parse_max_temp_mc("abc", 44000) == 44000);
+    assert(gpufloor_parse_max_temp_mc(NULL, GPUFLOOR_DEFAULT_MAX_TEMP_MC) == 43000);
+    assert(gpufloor_parse_max_temp_mc("", GPUFLOOR_DEFAULT_MAX_TEMP_MC) == 43000);
+    assert(gpufloor_parse_max_temp_mc("43", GPUFLOOR_DEFAULT_MAX_TEMP_MC) == 43000);
+    assert(gpufloor_parse_max_temp_mc("45000", GPUFLOOR_DEFAULT_MAX_TEMP_MC) == 45000);
+    assert(gpufloor_parse_max_temp_mc("0", GPUFLOOR_DEFAULT_MAX_TEMP_MC) == 0);
+    assert(gpufloor_parse_max_temp_mc("-1", GPUFLOOR_DEFAULT_MAX_TEMP_MC) == 0);
+    assert(gpufloor_parse_max_temp_mc("abc", GPUFLOOR_DEFAULT_MAX_TEMP_MC) == 43000);
 
     GpuFloorSmart s = {0};
     const uint64_t MS = 1000000ull;
     // Init window at t = 1000 ms, cum_wait = 0.
-    assert(!gpufloor_smart_update(&s, 1000 * MS, 0, 38000, 1, 500, 44000));
+    assert(!gpufloor_smart_update(&s, 1000 * MS, 0, 38000, 1, 500, 43000));
     assert(!gpufloor_smart_allow_auto(&s));
 
-    // CPU-bound window: 0 ms GPU wait in 500 ms (0% < 15%, e.g. 50-75% res) -> stays CPU-bound (floor 0).
-    assert(!gpufloor_smart_update(&s, 1500 * MS, 0 * MS, 38000, 1, 500, 44000));
+    // CPU-bound window: 0 ms GPU wait in 500 ms (0% < 5%) -> stays CPU-bound (floor 0).
+    assert(!gpufloor_smart_update(&s, 1500 * MS, 0 * MS, 38000, 1, 500, 43000));
     assert(s.gpuwait_pct == 0 && !s.gpu_bound && !gpufloor_smart_allow_auto(&s));
 
-    // Still CPU-bound at 10% (50 ms / 500 ms < 15%).
-    assert(!gpufloor_smart_update(&s, 2000 * MS, 50 * MS, 38000, 1, 500, 44000));
-    assert(s.gpuwait_pct == 10 && !s.gpu_bound && !gpufloor_smart_allow_auto(&s));
+    // Still CPU-bound at 8% (40 ms / 500 ms < 10% enter threshold).
+    assert(!gpufloor_smart_update(&s, 2000 * MS, 40 * MS, 38000, 1, 500, 43000));
+    assert(s.gpuwait_pct == 8 && !s.gpu_bound && !gpufloor_smart_allow_auto(&s));
 
-    // GPU-bound window: 75 ms GPU wait in 500 ms (15% >= 15%) -> enters gpu_bound!
-    assert(gpufloor_smart_update(&s, 2500 * MS, 125 * MS, 38000, 1, 500, 44000));
-    assert(s.gpuwait_pct == 15 && s.gpu_bound && gpufloor_smart_allow_auto(&s));
-
-    // Deadband window: 50 ms in 500 ms (10%, between 8% and 15%) -> holds gpu_bound (no oscillation).
-    assert(!gpufloor_smart_update(&s, 3000 * MS, 175 * MS, 39000, 1, 600, 44000));
+    // GPU-bound window: 50 ms GPU wait in 500 ms (10% >= 10%) -> gentle recovery enters gpu_bound!
+    assert(gpufloor_smart_update(&s, 2500 * MS, 90 * MS, 38000, 1, 500, 43000));
     assert(s.gpuwait_pct == 10 && s.gpu_bound && gpufloor_smart_allow_auto(&s));
 
-    // Single low window (6% < 8%): still held by 2-window exit hysteresis.
-    assert(!gpufloor_smart_update(&s, 3500 * MS, 205 * MS, 39000, 1, 600, 44000));
-    assert(s.gpuwait_pct == 6 && s.gpu_bound && s.low_streak == 1);
+    // Deadband window: 35 ms in 500 ms (7%, between 5% and 10%) -> holds gpu_bound (no oscillation).
+    assert(!gpufloor_smart_update(&s, 3000 * MS, 125 * MS, 39000, 1, 600, 43000));
+    assert(s.gpuwait_pct == 7 && s.gpu_bound && gpufloor_smart_allow_auto(&s));
 
-    // Second consecutive low window (6% < 8%): drops back to CPU-bound (floor 0).
-    assert(gpufloor_smart_update(&s, 4000 * MS, 235 * MS, 39000, 1, 600, 44000));
-    assert(s.gpuwait_pct == 6 && !s.gpu_bound && !gpufloor_smart_allow_auto(&s));
+    // Single low window (4% < 5%): still held by 2-window exit hysteresis.
+    assert(!gpufloor_smart_update(&s, 3500 * MS, 145 * MS, 39000, 1, 600, 43000));
+    assert(s.gpuwait_pct == 4 && s.gpu_bound && s.low_streak == 1);
 
-    // Re-enter GPU-bound at 34% (~681 ms / 2 s), then exceed 44 C battery ceiling -> immediately blocked.
-    assert(gpufloor_smart_update(&s, 4500 * MS, 405 * MS, 40000, 1, 700, 44000));
-    assert(s.gpuwait_pct == 34 && gpufloor_smart_allow_auto(&s));
-    assert(gpufloor_smart_update(&s, 4600 * MS, 405 * MS, 44000, 1, 700, 44000));
-    assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
+    // Second consecutive low window (4% < 5%): drops back to CPU-bound (floor 0).
+    assert(gpufloor_smart_update(&s, 4000 * MS, 165 * MS, 39000, 1, 600, 43000));
+    assert(s.gpuwait_pct == 4 && !s.gpu_bound && !gpufloor_smart_allow_auto(&s));
 
-    // Still hot at 43 C (within 2 C hysteresis of 44 C).
-    assert(!gpufloor_smart_update(&s, 4700 * MS, 405 * MS, 43000, 1, 700, 44000));
-    assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
+    // S22 thermal 3 (SEVERE) at 39.5 C with gpuwait >= 10% (20%): MUST allow gentle floor recovery (not locked off!).
+    assert(gpufloor_smart_update(&s, 4500 * MS, 265 * MS, 39500, 3, 1050, 43000));
+    assert(s.gpuwait_pct == 20 && s.gpu_bound && !s.temp_hot && gpufloor_smart_allow_auto(&s));
 
-    // Cools to 42 C (<= 44000 - 2000) -> thermal ceiling clears.
-    assert(gpufloor_smart_update(&s, 4800 * MS, 405 * MS, 42000, 1, 700, 44000));
+    // Still allowed at thermal 3 and 42.4 C (< 42.5 C cap).
+    assert(!gpufloor_smart_update(&s, 4550 * MS, 265 * MS, 42400, 3, 1050, 43000));
     assert(!s.temp_hot && gpufloor_smart_allow_auto(&s));
 
-    // PowerManager SEVERE (3) trips ceiling even when battery temp < 44 C; clears once < 3 and headroom <= 0.85.
-    assert(gpufloor_smart_update(&s, 4900 * MS, 405 * MS, 41000, 3, 950, 44000));
+    // Blocked at thermal 3 once battery reaches 42.5 C (>= 42.5 C cap), stays blocked at 41.5 C (hysteresis), clears <= 40.5 C.
+    assert(gpufloor_smart_update(&s, 4600 * MS, 265 * MS, 42500, 3, 1050, 43000));
     assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
-    assert(!gpufloor_smart_update(&s, 4950 * MS, 405 * MS, 41000, 2, 900, 44000));  // headroom 0.90 still > 0.85
+    assert(!gpufloor_smart_update(&s, 4650 * MS, 265 * MS, 41500, 3, 1050, 43000));
+    assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
+    assert(gpufloor_smart_update(&s, 4700 * MS, 265 * MS, 40500, 3, 1050, 43000));
+    assert(!s.temp_hot && gpufloor_smart_allow_auto(&s));
+
+    // Hard-disable at batt >= 43.0 C even when thermal == 1; cools at <= 41.0 C (2 C hysteresis).
+    assert(gpufloor_smart_update(&s, 4750 * MS, 265 * MS, 43000, 1, 700, 43000));
+    assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
+    assert(!gpufloor_smart_update(&s, 4800 * MS, 265 * MS, 42000, 1, 700, 43000));
+    assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
+    assert(gpufloor_smart_update(&s, 4850 * MS, 265 * MS, 41000, 1, 700, 43000));
+    assert(!s.temp_hot && gpufloor_smart_allow_auto(&s));
+
+    // Hard-disable at thermal >= 4 (CRITICAL) even at cool battery 38.0 C; clears when thermal drops < 4.
+    assert(gpufloor_smart_update(&s, 4900 * MS, 265 * MS, 38000, 4, 1100, 43000));
+    assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
+    assert(gpufloor_smart_update(&s, 4950 * MS, 265 * MS, 38000, 3, 1050, 43000));
+    assert(!s.temp_hot && gpufloor_smart_allow_auto(&s));
+
+    // Missing battery sensor (-1) + thermal 3 falls back safely to temp_hot; clears when thermal < 3 & headroom <= 0.85.
+    assert(gpufloor_smart_update(&s, 5000 * MS, 265 * MS, -1, 3, 950, 43000));
+    assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
+    assert(!gpufloor_smart_update(&s, 5025 * MS, 265 * MS, -1, 2, 900, 43000));
     assert(s.temp_hot);
-    assert(gpufloor_smart_update(&s, 5000 * MS, 405 * MS, 41000, 2, 850, 44000));
+    assert(gpufloor_smart_update(&s, 5040 * MS, 265 * MS, -1, 2, 850, 43000));
     assert(!s.temp_hot && gpufloor_smart_allow_auto(&s));
 
     // max_temp_mc == 0 disables both battery and PowerManager thermal ceilings.
-    assert(!gpufloor_smart_update(&s, 5050 * MS, 405 * MS, 50000, 4, 1200, 0));
+    assert(!gpufloor_smart_update(&s, 5050 * MS, 265 * MS, 50000, 4, 1200, 0));
     assert(!s.temp_hot && gpufloor_smart_allow_auto(&s));
 
     // --- 2b. GpuFloorAuto missed-frame tracking & smart gating order ---
@@ -1889,8 +1905,8 @@ int main(void) {
         heap_stage_dirty_clear(&sd, 5);
 
         // 16d. Coalesced submit chunk/split windows (Turnip = is_qualcomm=false, S22 tight RAM):
-        assert(heap_vk_coalesce_chunk_us(false, false, true, true, NULL) == 12000L);   // S22 tight RAM + coalesce -> 12 ms
-        assert(heap_vk_coalesce_split_us(false, false, true, true, NULL) == 16000L);   // S22 tight RAM + coalesce -> 16 ms
+        assert(heap_vk_coalesce_chunk_us(false, false, true, true, NULL) == 8000L);    // S22 tight RAM + coalesce -> 8 ms
+        assert(heap_vk_coalesce_split_us(false, false, true, true, NULL) == 12000L);   // S22 tight RAM + coalesce -> 12 ms
         assert(heap_vk_coalesce_chunk_us(false, false, true, false, NULL) == 4500L);   // coalesce=0 -> legacy 4.5 ms
         assert(heap_vk_coalesce_split_us(false, false, true, false, NULL) == 7500L);   // coalesce=0 -> legacy 7.5 ms
         assert(heap_vk_coalesce_chunk_us(true, false, true, true, NULL) == 0L);        // Qualcomm proprietary -> 0
@@ -1921,6 +1937,162 @@ int main(void) {
         assert(heap_pipe_mru_hit(&mru, true, 9ull, 0u, 0u, false) == NULL);
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/1700/800 + font_full_upload + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + font_fast_check + ds_cache_valid + stage_dirty + pipe_mru, snap_large)\n");
+    // 17. NEON 64-band 2-row-stride glyph atlas hashing, dirty-band partial upload spans, odd-row 60f check,
+    //     and UBO fast hash / streaming detector / L1 recent ring / block-index chain guard / gcopy_big bloom:
+    {
+        // 17a. NEON vs scalar bit-exactness across aligned and unaligned row widths + parities:
+        const uint32_t widths[] = {64u, 72u, 77u, 256u, 2048u};
+        uint8_t *buf = (uint8_t *)calloc(1, 2048u * 128u);
+        assert(buf != NULL);
+        for (size_t i = 0; i < 2048u * 128u; i++) buf[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+        for (size_t wi = 0; wi < sizeof widths / sizeof widths[0]; wi++) {
+            uint32_t w = widths[wi];
+            uint64_t stride = (uint64_t)w + 16ull;
+            for (uint32_t parity = 0; parity <= 1u; parity++) {
+                uint64_t h_neon = heap_font_atlas_hash_band_2row(buf, w, stride, 0u, 64u, parity, 7u);
+                uint64_t h_scal = heap_font_atlas_hash_band_2row_scalar(buf, w, stride, 0u, 64u, parity, 7u);
+                assert(h_neon == h_scal);
+            }
+        }
+        free(buf);
+
+        // 17b. Full 2048x4096 R8 linear glyph atlas (8 MB, 64 bands x 64 rows):
+        const uint32_t FA_W = 2048u, FA_H = 4096u;
+        uint8_t *fa = (uint8_t *)calloc(1, (size_t)FA_W * FA_H);
+        assert(fa != NULL);
+        for (uint32_t y = 0; y < FA_H; y += 5) fa[(size_t)y * FA_W + (y * 17u) % FA_W] = (uint8_t)(y & 0xFFu);
+        uint64_t base_even[HEAP_FONT_ATLAS_BANDS], cur_even[HEAP_FONT_ATLAS_BANDS];
+        uint64_t base_odd[HEAP_FONT_ATLAS_BANDS], cur_odd[HEAP_FONT_ATLAS_BANDS];
+        assert(heap_font_atlas_hash_bands_2row(fa, FA_W, FA_W, FA_H, 0u, base_even) == 64u);
+        assert(heap_font_atlas_hash_bands_2row(fa, FA_W, FA_W, FA_H, 1u, base_odd) == 64u);
+
+        // Any 2x2 glyph at ANY horizontal column (including col 0, 63, 64, 511, 1023, 2046) in ANY band is caught
+        // on the EXACT same frame (even-row pass alone)!
+        const uint32_t cols[] = {0u, 1u, 63u, 64u, 255u, 513u, 1023u, 1500u, 2046u};
+        const uint32_t bands[] = {0u, 1u, 15u, 31u, 48u, 63u};
+        for (size_t bi = 0; bi < sizeof bands / sizeof bands[0]; bi++) {
+            uint32_t b = bands[bi];
+            uint32_t y0 = b * 64u + 11u;  // starts on odd row -> 2px tall touches row y0+1 (even)!
+            for (size_t ci = 0; ci < sizeof cols / sizeof cols[0]; ci++) {
+                uint32_t x = cols[ci];
+                fa[(size_t)y0 * FA_W + x] ^= 0xFFu;
+                fa[(size_t)(y0 + 1u) * FA_W + x] ^= 0xFFu;
+                heap_font_atlas_hash_bands_2row(fa, FA_W, FA_W, FA_H, 0u, cur_even);
+                uint64_t dm = heap_font_atlas_band_dirty_mask(base_even, cur_even, 64u);
+                assert(dm == (1ull << b));
+                assert(heap_font_atlas_band_use_partial(dm) == true);
+                uint32_t sy[HEAP_FONT_ATLAS_BANDS], sh[HEAP_FONT_ATLAS_BANDS];
+                assert(heap_font_atlas_band_dirty_spans(dm, 64u, FA_H, sy, sh) == 1);
+                assert(sy[0] == b * 64u && sh[0] == 64u);
+                fa[(size_t)y0 * FA_W + x] ^= 0xFFu;
+                fa[(size_t)(y0 + 1u) * FA_W + x] ^= 0xFFu;
+            }
+        }
+
+        // Zero-XOR collision resistance: swapping two 64B blocks or swapping two rows inside a band changes hash!
+        for (uint32_t i = 0; i < 64u; i++) {
+            fa[(size_t)128u * FA_W + i] = (uint8_t)(i + 1u);
+            fa[(size_t)128u * FA_W + 64u + i] = (uint8_t)(200u - i);
+        }
+        uint64_t h_before_swap = heap_font_atlas_hash_band_2row(fa, FA_W, FA_W, 128u, 192u, 0u, 2u);
+        for (uint32_t i = 0; i < 64u; i++) {
+            uint8_t tmp = fa[(size_t)128u * FA_W + i];
+            fa[(size_t)128u * FA_W + i] = fa[(size_t)128u * FA_W + 64u + i];
+            fa[(size_t)128u * FA_W + 64u + i] = tmp;
+        }
+        uint64_t h_after_blk_swap = heap_font_atlas_hash_band_2row(fa, FA_W, FA_W, 128u, 192u, 0u, 2u);
+        assert(h_after_blk_swap != h_before_swap);
+        // Row swap within the same band (row 128 <-> row 130):
+        for (uint32_t i = 0; i < 128u; i++) {
+            uint8_t tmp = fa[(size_t)128u * FA_W + i];
+            fa[(size_t)128u * FA_W + i] = fa[(size_t)130u * FA_W + i];
+            fa[(size_t)130u * FA_W + i] = tmp;
+        }
+        uint64_t h_after_row_swap = heap_font_atlas_hash_band_2row(fa, FA_W, FA_W, 128u, 192u, 0u, 2u);
+        assert(h_after_row_swap != h_after_blk_swap);
+
+        // MSB (0x80) flip on EVERY byte of the final 64 B of the last even row of band 2 (zero bit-63 cancellation):
+        uint64_t h_msb_base = heap_font_atlas_hash_band_2row(fa, FA_W, FA_W, 128u, 192u, 0u, 2u);
+        for (uint32_t x = FA_W - 64u; x < FA_W; x++) {
+            fa[(size_t)190u * FA_W + x] ^= 0x80u;
+            assert(heap_font_atlas_hash_band_2row(fa, FA_W, FA_W, 128u, 192u, 0u, 2u) != h_msb_base);
+            fa[(size_t)190u * FA_W + x] ^= 0x80u;
+        }
+        // 1-px-tall horizontal line strictly on an odd row (y = 321, band 5) is caught by the 60-frame odd-row parity check:
+        heap_font_atlas_hash_bands_2row(fa, FA_W, FA_W, FA_H, 1u, base_odd);
+        fa[(size_t)321u * FA_W + 1777u] ^= 0xA5u;
+        heap_font_atlas_hash_bands_2row(fa, FA_W, FA_W, FA_H, 1u, cur_odd);
+        assert(heap_font_atlas_band_dirty_mask(base_odd, cur_odd, 64u) == (1ull << 5));
+        assert(heap_font_atlas_need_odd_check(false, false, 159ull, 100ull) == false);
+        assert(heap_font_atlas_need_odd_check(false, false, 160ull, 100ull) == true);
+        assert(heap_font_atlas_need_odd_check(true, false, 101ull, 100ull) == true);
+
+        // Dirty-band coalescing and > 16 band full-upload fallback:
+        uint32_t sy[HEAP_FONT_ATLAS_BANDS], sh[HEAP_FONT_ATLAS_BANDS];
+        uint64_t m_adj = (1ull << 4) | (1ull << 5) | (1ull << 10);
+        assert(heap_font_atlas_band_use_partial(m_adj) == true);
+        assert(heap_font_atlas_band_dirty_spans(m_adj, 64u, FA_H, sy, sh) == 2);
+        assert(sy[0] == 256u && sh[0] == 128u && sy[1] == 640u && sh[1] == 64u);
+        assert(heap_font_atlas_band_use_partial((1ull << 16) - 1ull) == true);   // 16 bands -> partial
+        assert(heap_font_atlas_band_use_partial((1ull << 17) - 1ull) == false);  // 17 bands -> full upload fallback
+        free(fa);
+
+        // 17c. UBO fast NEON/64-bit hash, streaming detector, L1 recent ring, g_gcopy_idx depth guard, gcopy_big bloom:
+        uint8_t ubuf[2048];
+        for (size_t i = 0; i < sizeof ubuf; i++) ubuf[i] = (uint8_t)((i * 29u + 3u) & 0xFFu);
+        uint64_t uh0 = heap_ubo_fast_hash(ubuf, sizeof ubuf);
+        ubuf[0] ^= 1u;
+        assert(heap_ubo_fast_hash(ubuf, sizeof ubuf) != uh0);
+        ubuf[0] ^= 1u;
+        ubuf[2047] ^= 0x80u;
+        assert(heap_ubo_fast_hash(ubuf, sizeof ubuf) != uh0);
+        ubuf[2047] ^= 0x80u;
+        assert(heap_ubo_fast_hash(ubuf, sizeof ubuf) == uh0);
+        // Small non-64B size:
+        uint64_t uh32 = heap_ubo_fast_hash(ubuf, 32u);
+        ubuf[31] ^= 1u;
+        assert(heap_ubo_fast_hash(ubuf, 32u) != uh32);
+
+        // Streaming small-UBO detector:
+        HeapUboStreamTracker st_trk = {0};
+        assert(heap_ubo_stream_observe(&st_trk, 0, 0, 0x340100000ull, 256u) == false);  // first obs
+        assert(heap_ubo_stream_observe(&st_trk, 0, 0, 0x340100100ull, 256u) == false);  // streak 1
+        assert(heap_ubo_stream_observe(&st_trk, 0, 0, 0x340100200ull, 256u) == true);   // streak 2 -> streaming!
+        assert(heap_ubo_stream_observe(&st_trk, 0, 0, 0x340100300ull, 256u) == true);   // streak 3 -> streaming!
+        assert(heap_ubo_stream_observe(&st_trk, 0, 0, 0x340100300ull, 256u) == false);  // repeated addr -> resets streak!
+        assert(heap_ubo_stream_observe(&st_trk, 0, 1, 0x340100000ull, 1024u) == false); // > 512 B never treated as small streaming
+
+        // 8-entry L1 recent ring + range invalidation:
+        HeapUboRecentRing rr = {0};
+        uint64_t rb = 0; uint32_t ro = 0;
+        heap_ubo_recent_store(&rr, 77ull, 5u, 0x340100200ull, 256u, 0xABCDull, 512u);
+        assert(heap_ubo_recent_lookup(&rr, 77ull, 5u, 0x340100200ull, 256u, true, &rb, &ro) == true);
+        assert(rb == 0xABCDull && ro == 512u);
+        assert(heap_ubo_recent_lookup(&rr, 77ull, 5u, 0x340100200ull, 128u, true, &rb, &ro) == true);  // allow_larger
+        assert(heap_ubo_recent_lookup(&rr, 77ull, 6u, 0x340100200ull, 256u, true, &rb, &ro) == false); // wrong sub_seq
+        heap_ubo_recent_invalidate_range(&rr, 0x340100280ull, 0x3401002C0ull);
+        assert(heap_ubo_recent_lookup(&rr, 77ull, 5u, 0x340100200ull, 256u, true, &rb, &ro) == false); // invalidated!
+
+        // HeapGcopyBlockIndex small-insert chain depth guard & same-block check:
+        static HeapGcopyBlockIndex gidx;
+        heap_gcopy_idx_reset(&gidx);
+        assert(heap_gcopy_idx_same_blocks(0x340100100ull, 256u, 0x340100500ull, 512u) == true);
+        assert(heap_gcopy_idx_same_blocks(0x340100100ull, 256u, 0x340110100ull, 256u) == false);
+        for (uint16_t s = 0; s < (uint16_t)HEAP_GCOPY_IDX_SMALL_MAX_CHAIN; s++) {
+            assert(heap_gcopy_idx_allow_small_insert(&gidx, 0x340200000ull + s * 256ull, 256u) == true);
+            heap_gcopy_idx_insert(&gidx, s, 0x340200000ull + s * 256ull, 256u);
+        }
+        // Once bucket reaches HEAP_GCOPY_IDX_SMALL_MAX_CHAIN, small UBOs stop chaining into that bucket:
+        assert(heap_gcopy_idx_allow_small_insert(&gidx, 0x340204000ull, 256u) == false);
+        // Unrelated 64 KB block still allows small inserts:
+        assert(heap_gcopy_idx_allow_small_insert(&gidx, 0x340300000ull, 256u) == true);
+
+        // gcopy_big 64 KB block bloom filter:
+        uint64_t bmask = heap_gcopy_big_bloom_mask(0x340500000ull, 0x10000ull);
+        assert((bmask & heap_gcopy_big_blk_bit(0x340500000ull >> 16)) != 0ull);
+        assert((bmask & heap_gcopy_big_blk_bit(0x34050F000ull >> 16)) != 0ull);
+    }
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/1700/800 + font_neon_64band + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_neon_stream_l1 + ds_cache_valid + stage_dirty + pipe_mru, snap_large)\n");
     return 0;
 }
