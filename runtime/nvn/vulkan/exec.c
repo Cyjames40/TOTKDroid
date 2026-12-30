@@ -7825,9 +7825,10 @@ static void resolve_band(Prog *pr) {
         rb_frame = f;
     }
     if (!rb_active) return;
+    const bool tall = rb_tall;
     extern bool widescreen_world_play(void);
-    if (!rb_tall && (widescreen_world_play() ||
-                     (wide_map_frame && f - wide_map_frame <= 1 && wide_map_on())))
+    if (!tall && (widescreen_world_play() ||
+                  (wide_map_frame && f - wide_map_frame <= 1 && wide_map_on())))
         return;
     float rsx, rsy;
     renderer_texture_scale(st.rt.color[0], &rsx, &rsy);
