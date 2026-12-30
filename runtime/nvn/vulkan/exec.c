@@ -2379,8 +2379,16 @@ static void gcopy_big_rebound(void) {
 }
 
 static void cbwin_cache_drop(void);
+static uint32_t g_ui_vb_snap_gen = 1;
+#ifdef __ANDROID__
+static uint32_t g_gmem_shadow_cache_gen = 1;
+#endif
 static void guest_copy_flush(void) {
     gcopy_gen++;
+    g_ui_vb_snap_gen++;
+#ifdef __ANDROID__
+    g_gmem_shadow_cache_gen++;
+#endif
     gcopy_nactive = 0;
     gcopy_active_key = 0;
     gcopy_big_n = 0;
@@ -2398,6 +2406,10 @@ static void guest_copy_flush(void) {
 }
 void vk_gcopy_frame_end(void) {
     rt_frame_refresh();
+    g_ui_vb_snap_gen++;
+#ifdef __ANDROID__
+    g_gmem_shadow_cache_gen++;
+#endif
     gcopy_nactive = 0;
     gcopy_active_key = 0;
     gcopy_big_n = 0;
@@ -2425,6 +2437,10 @@ static bool gcopy_idx_drop_cb(uint16_t s, uint64_t lo, uint64_t hi, void *ctx) {
 
 static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
     if (hi <= lo) return;
+    g_ui_vb_snap_gen++;
+#ifdef __ANDROID__
+    g_gmem_shadow_cache_gen++;
+#endif
     heap_ubo_l0_invalidate_range(&g_ubo_l0, lo, hi);
     heap_ubo_recent_invalidate_range(&g_ubo_recent, lo, hi);
     if (!gcopy_nactive && !gcopy_big_n) return;
@@ -3505,6 +3521,11 @@ static uint32_t g_frame_draws;
 // (LARECOMP_VK_PROF) called once per presented frame: frames over 50 ms are logged with where their time went.
 // present_ns: time in backend_present's acquire/blit/present.
 void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
+    static bool stat_first_game_reset;
+    if (__builtin_expect(!stat_first_game_reset, 0)) {
+        stat_first_game_reset = true;
+        stat_flushes = 0;
+    }
     uint32_t fdraws = g_frame_draws;
     g_frame_draws = 0;
     if (heap_draw_rebound_frame_end(&g_draw_rebound, fdraws))
@@ -8032,6 +8053,9 @@ static bool ubo_direct(uint64_t addr, uint64_t size, bool is_const_bank, VkDescr
 static bool cbwin_bind(int stage, int k, uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);
 static bool gmem_placed_(void);
 static uint64_t cbwin_row_(uint64_t addr, uint64_t size);
+static uint8_t g_cur_draw_ui2d_tier;
+static uint64_t gmem_shadow_off, gmem_shadow_size;
+static uint64_t gmem_shadow_copy(uint64_t addr, uint64_t size, uint64_t pending_seq);
 #endif
 // (cbwin) the patch buffers of the draw being bound, vertex and fragment: shader.h maxwell_cb_window
 static CbpatchBuf cbw_patch[2];
@@ -8227,13 +8251,22 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         uint32_t base = 0x110 + 0x100 * (stage == 1 ? 4 : 0);
         if (compact && stage != 5 && size <= base)
             return ubo_zero_span(size);
-        // Fast per-stage cb0 cache keyed by (sbuf_gen, size, compact, pending_seq): avoids memset+copy_dedupe
-        // memcmp(up to 2 KB) on consecutive draws using storage buffers when st.sbuf[stage] is unchanged.
-        static struct { uint64_t sbuf_gen, size, seq; bool compact; VkDescriptorBufferInfo desc; } cb0_cache[2];
+        // Fast per-stage cb0 cache keyed by (sbuf_gen, size, compact, pending_seq, sbuf_snap, list_gen): avoids
+        // memset+copy_dedupe memcmp(up to 2 KB) on consecutive draws using storage buffers when st.sbuf[stage] is unchanged.
+        static struct { uint64_t sbuf_gen, size, seq, list_gen; bool compact, sbuf_snap; VkDescriptorBufferInfo desc; } cb0_cache[2];
         uint64_t pending = vk_pending_seq();
+#ifdef __ANDROID__
+        bool sbuf_snap = (unsigned)stage < 2u && g_cur_draw_ui2d_tier != HEAP_SYNCLAG_UI_NONE &&
+                         gmem_shadow_size != 0 && si->uses_gmem && !si->uses_gmem_store && vk_sync_lag_active();
+        uint64_t snap_lgen = sbuf_snap ? g_exec_list_gen : 0ull;
+#else
+        bool sbuf_snap = false;
+        uint64_t snap_lgen = 0ull;
+#endif
         if ((unsigned)stage < 2u && cb0_cache[stage].seq == pending &&
             cb0_cache[stage].sbuf_gen == g_sbuf_gen[stage] &&
-            cb0_cache[stage].size == size && cb0_cache[stage].compact == compact) {
+            cb0_cache[stage].size == size && cb0_cache[stage].compact == compact &&
+            cb0_cache[stage].sbuf_snap == sbuf_snap && cb0_cache[stage].list_gen == snap_lgen) {
             return cb0_cache[stage].desc;
         }
         memset(drv, 0, compact ? size : sizeof drv);
@@ -8248,9 +8281,19 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         } else {
             for (int i = 0; i < 16 && (!compact || base + 16u * i < size); i++) {
                 uint32_t *e = &drv[(base + 16 * i) / 4];
-                e[0] = (uint32_t)st.sbuf[stage][i].addr;
-                e[1] = (uint32_t)(st.sbuf[stage][i].addr >> 32);
-                e[2] = (uint32_t)st.sbuf[stage][i].size;
+                uint64_t saddr = st.sbuf[stage][i].addr;
+                uint64_t ssz = st.sbuf[stage][i].size;
+#ifdef __ANDROID__
+                if (__builtin_expect(sbuf_snap, 0) &&
+                    heap_gmem_shadow_sbuf_eligible(true, g_cur_draw_ui2d_tier, si->uses_gmem, si->uses_gmem_store,
+                                                   gmem_shadow_size, saddr, ssz, HEAP_BASE, gmem_size)) {
+                    uint64_t sh = gmem_shadow_copy(saddr, ssz, pending);
+                    if (sh) saddr = sh;
+                }
+#endif
+                e[0] = (uint32_t)saddr;
+                e[1] = (uint32_t)(saddr >> 32);
+                e[2] = (uint32_t)ssz;
             }
         }
         VkDescriptorBufferInfo out = ubo_span(copy_dedupe(stage == 5 ? DEDUPE_DRV_C : stage == 1 ? DEDUPE_DRV_F : DEDUPE_DRV_V, drv, size, 256), size);
@@ -8258,7 +8301,9 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             cb0_cache[stage].sbuf_gen = g_sbuf_gen[stage];
             cb0_cache[stage].size = size;
             cb0_cache[stage].seq = pending;
+            cb0_cache[stage].list_gen = snap_lgen;
             cb0_cache[stage].compact = compact;
+            cb0_cache[stage].sbuf_snap = sbuf_snap;
             cb0_cache[stage].desc = out;
         }
         return out;
@@ -8811,6 +8856,69 @@ static inline void host_cache_barrier(void) {
     __asm__ volatile("dsb sy" ::: "memory");  // (to the GPU: outside the inner shareable domain)
 #endif
 }
+
+#ifdef __ANDROID__
+// Submission-fenced tail shadow ring inside gmem_buf ([gmem_shadow_off, gmem_shadow_off + gmem_shadow_size)):
+// snapshots dynamic UI/2D read-only storage buffers (cb0 sbuf pointers) during synclag=1 so Frame N+1 CPU
+// overwrites in HEAP_BASE never corrupt in-flight Frame N UI/text LDG reads. Render-thread only.
+enum { GMEM_SHADOW_CACHE_SLOTS = 32 };
+static uint64_t gmem_shadow_seg_seq[HEAP_GMEM_SHADOW_SEGS];
+static uint32_t gmem_shadow_cur_seg, gmem_shadow_cur_used;
+static struct {
+    uint64_t addr, size, shadow_addr, seq, list_gen;
+    uint32_t cache_gen;
+} gmem_shadow_cache[GMEM_SHADOW_CACHE_SLOTS];
+
+static void gmem_shadow_reset(void) {
+    memset(gmem_shadow_seg_seq, 0, sizeof gmem_shadow_seg_seq);
+    gmem_shadow_cur_seg = 0;
+    gmem_shadow_cur_used = 0;
+    memset(gmem_shadow_cache, 0, sizeof gmem_shadow_cache);
+    g_gmem_shadow_cache_gen++;
+}
+
+static uint64_t gmem_shadow_copy(uint64_t addr, uint64_t size, uint64_t pending_seq) {
+    if (!gmem_shadow_size || !size || size > (uint64_t)HEAP_GMEM_SHADOW_MAX_COPY) return 0ull;
+    uint32_t nsegs = (uint32_t)(gmem_shadow_size / (uint64_t)HEAP_GMEM_SHADOW_SEG_BYTES);
+    if (nsegs > (uint32_t)HEAP_GMEM_SHADOW_SEGS) nsegs = (uint32_t)HEAP_GMEM_SHADOW_SEGS;
+    if (!nsegs) return 0ull;
+    uint32_t slot = (uint32_t)(((addr >> 6) ^ (size >> 4) ^ (addr >> 13)) & (GMEM_SHADOW_CACHE_SLOTS - 1u));
+    if (gmem_shadow_cache[slot].addr == addr && gmem_shadow_cache[slot].size == size &&
+        gmem_shadow_cache[slot].seq == pending_seq && gmem_shadow_cache[slot].list_gen == g_exec_list_gen &&
+        gmem_shadow_cache[slot].cache_gen == g_gmem_shadow_cache_gen && gmem_shadow_cache[slot].shadow_addr) {
+        return gmem_shadow_cache[slot].shadow_addr;
+    }
+    uint64_t off_in_heap = addr - HEAP_BASE;
+    uint64_t pre = off_in_heap < (uint64_t)HEAP_GMEM_SHADOW_PRE_MARGIN ? (off_in_heap & ~15ull) : (uint64_t)HEAP_GMEM_SHADOW_PRE_MARGIN;
+    uint64_t copy_len = pre + size;
+    uint64_t alloc = (copy_len + (uint64_t)HEAP_GMEM_SHADOW_TAIL_PAD + 63ull) & ~63ull;
+    if (alloc > (uint64_t)HEAP_GMEM_SHADOW_SEG_BYTES) return 0ull;
+    if (gmem_shadow_cur_seg >= nsegs || gmem_shadow_cur_used + alloc > (uint64_t)HEAP_GMEM_SHADOW_SEG_BYTES) {
+        uint32_t next = (gmem_shadow_cur_seg + 1u) % nsegs;
+        if (gmem_shadow_seg_seq[next] && vk_completed_seq() < gmem_shadow_seg_seq[next]) return 0ull;
+        gmem_shadow_cur_seg = next;
+        gmem_shadow_cur_used = 0u;
+    }
+    uint64_t seg_off = (uint64_t)gmem_shadow_cur_seg * (uint64_t)HEAP_GMEM_SHADOW_SEG_BYTES + (uint64_t)gmem_shadow_cur_used;
+    gmem_shadow_cur_used += (uint32_t)alloc;
+    gmem_shadow_seg_seq[gmem_shadow_cur_seg] = pending_seq;
+    uint64_t dst_base = HEAP_BASE + gmem_shadow_off + seg_off;
+    memcpy((void *)(uintptr_t)dst_base, (const void *)(uintptr_t)(addr - pre), (size_t)copy_len);
+    memset((uint8_t *)(uintptr_t)dst_base + copy_len, 0, (size_t)HEAP_GMEM_SHADOW_TAIL_PAD);
+    if (!gmem_coherent) {
+        host_cache_clean(dst_base, copy_len + (uint64_t)HEAP_GMEM_SHADOW_TAIL_PAD);
+        host_cache_barrier();
+    }
+    uint64_t shadow_addr = dst_base + pre;
+    gmem_shadow_cache[slot].addr = addr;
+    gmem_shadow_cache[slot].size = size;
+    gmem_shadow_cache[slot].shadow_addr = shadow_addr;
+    gmem_shadow_cache[slot].seq = pending_seq;
+    gmem_shadow_cache[slot].list_gen = g_exec_list_gen;
+    gmem_shadow_cache[slot].cache_gen = g_gmem_shadow_cache_gen;
+    return shadow_addr;
+}
+#endif
 
 static void gmem_note_read(uint64_t addr, uint64_t size) {
     if (gmem_coherent || !gmem_mem || !size || addr >= HEAP_BASE + gmem_size || addr + size <= HEAP_BASE) return;
@@ -9635,9 +9743,11 @@ bool vk_heap_place(uint64_t size) {
         return NOT_PLACED();
     }
     const bool bda = g_vk.bda && !(memfd && no_placed);  // (by pointer: placed maps' Turnip)
+    uint64_t shadow_sz = heap_gmem_shadow_size_bytes(size, HEAP_MAX, align, !memfd && bda);
+    uint64_t alloc_size = size + shadow_sz;
     VkExternalMemoryBufferCreateInfo ebi = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
                                             .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = memfd ? &ebi : NULL, .size = size,
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = memfd ? &ebi : NULL, .size = alloc_size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |  // (ubo_direct)
@@ -9711,6 +9821,12 @@ bool vk_heap_place(uint64_t size) {
         }
         VkResult cr = vkCreateBuffer(g_vk.dev, &bi, NULL, &buf);
         if (cr != VK_SUCCESS) {
+            if (!memfd && shadow_sz) {
+                shadow_sz = 0;
+                alloc_size = size;
+                bi.size = alloc_size;
+                continue;
+            }
             // Said, not silent: on the Mali-G720 / G78 / G68 the setting was on and the heap went back to CPU copies
             // with no line (#264 #277 #256 #268) - the buffer refused, the only quiet way out. The driver's limits
             // with it; an opaque file refused tries a dma-buf.
@@ -9797,17 +9913,21 @@ bool vk_heap_place(uint64_t size) {
             "through CPU copies\n", r, p, type, mr.memoryTypeBits, heap_kind_name(memfd, ht));
         vkDestroyBuffer(g_vk.dev, buf, NULL);
         if (mem) vkFreeMemory(g_vk.dev, mem, NULL);  // destroy the bound buffer first; freeing a placed map unmaps it
-        if (p == (void *)(uintptr_t)HEAP_BASE) plat_reset_guest(HEAP_BASE, HEAP_BASE + size);
+        if (p == (void *)(uintptr_t)HEAP_BASE) plat_reset_guest(HEAP_BASE, HEAP_BASE + alloc_size);
         MEMFD_FAILED();
     }
     const char *how = !memfd ? "placed" : !ht ? "the driver's map moved" : ht == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ? "a dma-buf mapped" : "an exported file mapped";
     if (0) {
 placed_ahb:  // (MEMFD_FAILED: the heap as an Android hardware buffer)
         how = "an Android hardware buffer mapped";
+        shadow_sz = 0;
     }
     gmem_buf = buf;
     gmem_mem = mem;
     gmem_size = size;
+    gmem_shadow_off = shadow_sz ? size : 0;
+    gmem_shadow_size = shadow_sz;
+    gmem_shadow_reset();
     gmem_coherent = type >= 0 && (mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     gmem_placed = true;
     atomic_store_explicit(&g_heap_place_done, true, memory_order_relaxed);
@@ -9820,6 +9940,12 @@ placed_ahb:  // (MEMFD_FAILED: the heap as an Android hardware buffer)
         VkBufferDeviceAddressInfo di = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buf};
         uint64_t a = vkGetBufferDeviceAddress(g_vk.dev, &di);
         if (a && gaddr_write(a)) gmem_bda = a;
+    }
+    if (gmem_shadow_size && !gmem_bda) {
+        gmem_shadow_off = gmem_shadow_size = 0;
+    } else if (gmem_shadow_size) {
+        LOG("[vk] guest heap tail shadow ring: %llu MB at HEAP_BASE+%#llx (synclag UI sbuf protection)\n",
+            (unsigned long long)(gmem_shadow_size >> 20), (unsigned long long)gmem_shadow_off);
     }
     // (no pointer, and the heap past a storage buffer's reach: draws get windows of it, gwin_prepare - BOTW's way,
     // which reaches only the storage buffers bound to the draw; by pointer every access reaches the whole heap)
@@ -9888,8 +10014,8 @@ static bool gaddr_write(uint64_t a) {
         }
         ptr = inf.pMappedData;
     }
-    uint64_t mapped = hch_size ? (uint64_t)hch_n * hch_size : gmem_size;
-    if (mapped > gmem_size) mapped = gmem_size;
+    uint64_t mapped = hch_size ? (uint64_t)hch_n * hch_size : (gmem_size + gmem_shadow_size);
+    if (hch_size && mapped > gmem_size) mapped = gmem_size;
     uint32_t limit = mapped > 16 ? (uint32_t)(mapped - 16) : 0;  // (headroom for 16-byte LDG.128/STG.128)
     if (hch_size) {  // (the heap in blocks: each block holds its true base address; translate.c gheap_ptr)
         for (int k = 0; k < HCH_MAX; k++) {
@@ -12075,6 +12201,12 @@ void vk_exec_reset(void) {
         gmem_mem = VK_NULL_HANDLE;
     }
     gmem_size = gmem_tried = 0;
+    g_ui_vb_snap_gen++;
+#ifdef __ANDROID__
+    gmem_shadow_off = gmem_shadow_size = 0;
+    gmem_shadow_reset();
+    g_cur_draw_ui2d_tier = HEAP_SYNCLAG_UI_NONE;
+#endif
     gmem_coherent = false;
     gmem_rdirty = false;
     memset(gmem_rblk, 0, sizeof gmem_rblk);
@@ -12377,6 +12509,8 @@ typedef struct {
     bool valid;
     bool sc_non1;
     bool sync_lag;
+    bool ui2d_gmem_snap;
+    uint64_t gmem_list_gen;
     bool has_r0;
     float r0[4];
     float mirror_w;
@@ -12527,6 +12661,8 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
     bool is_gfx = (unsigned)stage < 2u;
     StageSnap *sn = is_gfx ? &g_stage_snap[stage] : NULL;
     bool cur_sync_lag = vk_sync_lag_active();
+    bool cur_ui2d_gmem_snap = is_gfx && cur_sync_lag && g_cur_draw_ui2d_tier != HEAP_SYNCLAG_UI_NONE &&
+                              gmem_shadow_size != 0 && si->uses_gmem && !si->uses_gmem_store;
     bool is_rs_out_vs = (stage == 0 && g_cur_rt0_group == RS_OUT);
     bool snap_env_ok = is_gfx && !cache_off && !nfeedback && !ninplace && !band_tex && !scene_up.t &&
                        !up_fix.sx && !tint && !bcopy_npend && !cbwin_wanted() && !is_rs_out_vs &&
@@ -12547,7 +12683,9 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
             heap_stage_dirty_apply_bindless(&g_stage_dirty, stage, p->bindless_cbuf_mask[stage]);
         if (snap_env_ok && !g_stage_dirty.all_dirty[stage] && sn->valid && sn->p == p &&
             sn->frame_id == cur_frame_id && sn->seq == seq && sn->inval_gen == cur_inval &&
-            sn->alias_gen == g_alias_gen && sn->gcopy_gen == gcopy_gen && sn->sync_lag == cur_sync_lag) {
+            sn->alias_gen == g_alias_gen && sn->gcopy_gen == gcopy_gen && sn->sync_lag == cur_sync_lag &&
+            sn->ui2d_gmem_snap == cur_ui2d_gmem_snap &&
+            (!cur_ui2d_gmem_snap || sn->gmem_list_gen == g_exec_list_gen)) {
             can_reuse = true;
             // Filter dirty UBO bits against slots actually declared by this stage (ignores unbound/unused slots).
             uint32_t relevant_mask = plan->used_ubo_mask | (plan->has_cb0 ? (uint32_t)HEAP_STAGE_DIRTY_CB0_BIT : 0u);
@@ -12806,6 +12944,8 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
             sn->valid = true;
             sn->sc_non1 = sc_non1;
             sn->sync_lag = cur_sync_lag;
+            sn->ui2d_gmem_snap = cur_ui2d_gmem_snap;
+            sn->gmem_list_gen = cur_ui2d_gmem_snap ? g_exec_list_gen : 0ull;
             sn->has_r0 = rscale_row0 != NULL;
             if (rscale_row0) memcpy(sn->r0, rscale_row0, 16);
             sn->mirror_w = g_mirror_w;
@@ -14479,6 +14619,21 @@ static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_gcopy += SDL_GetTicksNS() - prof_tg_;
 #endif
     uint32_t dyn[64], ndv = 0, ndf = 0;  // (the sets' dynamic uniform buffer offsets: vertex, then fragment)
+    bool cur_vb_synclag = vk_sync_lag_active();
+    uint8_t cur_vb_ui_tier = HEAP_SYNCLAG_UI_NONE;
+    if (cur_vb_synclag && st.rt.ncolor == 1 && st.rt.color[0]) {
+        const NvnTexture *rt0 = st.rt.color[0];
+        const TexBackend *rt0_b = (const TexBackend *)rt0->backend;
+        uint32_t lv = rt0->layout.levels ? rt0->layout.levels : (rt0->levels ? rt0->levels : 1u);
+        uint32_t ly = rt0->layout.layers ? rt0->layout.layers : 1u;
+        uint32_t dp = rt0->depth ? rt0->depth : 1u;
+        uint32_t sp = rt0->samples ? rt0->samples : 1u;
+        cur_vb_ui_tier = heap_synclag_vb_ui2d_tier(1u, rt0->target, rt0->flags, dp, ly, lv, sp, cur_rt0_group,
+                                                   rt0_b ? rt0_b->presented : false, st.rt.depth != NULL, st.ds[0] != 0);
+    }
+#ifdef __ANDROID__
+    g_cur_draw_ui2d_tier = cur_vb_ui_tier;
+#endif
 #ifdef __ANDROID__
     if (cbwin_wanted()) {
         memset(cbw_patch[0].m, 0, sizeof cbw_patch[0].m);  // (cbwin_bind fills them while the sets are written)
@@ -14704,6 +14859,9 @@ static void draw_(CmdRec *r, bool indexed) {
     uint64_t p2_fs_t0_ = __builtin_expect(vk_profile_on(), 0) ? p2_ticks() : 0;
     uint64_t p2_fs_sub0_ = p2_fs_t0_ ? (p2_ubo_ticks + p2_tex_ticks) : 0;
     VkDescriptorSet fset = stage_set_ex(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii_ptr, fii_all_same, dyn + ndv, &ndf);
+#ifdef __ANDROID__
+    g_cur_draw_ui2d_tier = HEAP_SYNCLAG_UI_NONE;
+#endif
     up_fix.sx = 0;
     if (prof) prof_sets += SDL_GetTicksNS() - prof_t1_;
     VkDescriptorSet sets[2] = {vset, fset};
@@ -14734,10 +14892,6 @@ static void draw_(CmdRec *r, bool indexed) {
 
     uint64_t prof_t2_ = prof ? SDL_GetTicksNS() : 0;
     uint64_t p2_vb_t0_ = __builtin_expect(vk_profile_on(), 0) ? p2_ticks() : 0;
-    bool cur_vb_synclag = vk_sync_lag_active();
-    bool cur_vb_ui2d = (st.rt.ncolor == 1 && st.rt.color[0] &&
-                        vk_tex_ui_snap_kind(1u, st.rt.color[0]) != HEAP_UI_RT_NONE &&
-                        (!st.rt.depth || !st.ds[0]));
     // ---- indices (copied; the largest index bounds the vertex data copied below)
     uint32_t first = 0, count = (uint32_t)r->x[2], inst, base_inst, max_index = 0;
     int32_t base_vertex = 0;
@@ -14781,8 +14935,8 @@ static void draw_(CmdRec *r, bool indexed) {
             itype_vk = itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             icount = count;
             uint64_t ibytes = (uint64_t)count * isz;
-            bool ib_direct_ok = !(cur_vb_synclag && cur_vb_ui2d) ||
-                                heap_vb_direct_allow_synclag(cur_vb_synclag, cur_vb_ui2d, iaddr, HEAP_BASE, gmem_size, ibytes, ibytes);
+            bool ib_direct_ok = !(cur_vb_synclag && cur_vb_ui_tier != HEAP_SYNCLAG_UI_NONE) ||
+                                heap_vb_direct_allow_synclag_ex(cur_vb_synclag, cur_vb_ui_tier, iaddr, HEAP_BASE, gmem_size, ibytes, ibytes);
             int gd = (ib_direct_ok && iaddr % isz == 0) ? guest_direct(iaddr, ibytes, &ib.buf, &ib.off) : 0;
             if (gd) {
                 if (gd == 1) stat_vb_direct_bytes += ibytes;
@@ -14931,8 +15085,8 @@ static void draw_(CmdRec *r, bool indexed) {
                 if (start_off < v.size) probe_addr = v.addr + start_off;
             }
             bool vb_direct_ok = true;
-            if (__builtin_expect(cur_vb_synclag && cur_vb_ui2d && v.addr >= HEAP_BASE && v.addr < HEAP_BASE + gmem_size, 0)) {
-                if (scan_src && icount <= 16384u) {
+            if (__builtin_expect(cur_vb_synclag && cur_vb_ui_tier != HEAP_SYNCLAG_UI_NONE && v.addr >= HEAP_BASE && v.addr < HEAP_BASE + gmem_size, 0)) {
+                if (scan_src && icount <= 65536u) {
                     if (scan_isz == 2) { const uint16_t *q = scan_src; for (uint32_t i = 0; i < icount; i++) if (q[i] > max_index && q[i] != (uint16_t)scan_restart) max_index = q[i]; }
                     else { const uint32_t *q = scan_src; for (uint32_t i = 0; i < icount; i++) if (q[i] > max_index && q[i] != scan_restart) max_index = q[i]; }
                     max_index += 1;
@@ -14947,7 +15101,7 @@ static void draw_(CmdRec *r, bool indexed) {
                     vb_reach = 256ull;
                 }
                 if (v.size && vb_reach > v.size) vb_reach = v.size;
-                vb_direct_ok = heap_vb_direct_allow_synclag(cur_vb_synclag, cur_vb_ui2d, v.addr, HEAP_BASE, gmem_size, v.size, vb_reach);
+                vb_direct_ok = heap_vb_direct_allow_synclag_ex(cur_vb_synclag, cur_vb_ui_tier, v.addr, HEAP_BASE, gmem_size, v.size, vb_reach);
             }
             int gd = (vb_direct_ok && v.addr && v.size) ? guest_direct_ex(v.addr, v.size, probe_addr, &dbuf, &doff) : 0;
             if (gd) {
@@ -14988,8 +15142,46 @@ static void draw_(CmdRec *r, bool indexed) {
                 else
 #endif
                 {
-                    sp = guest_copy(v.addr, csz, GC_VTX);
-                    stat_vb_ring_bytes += csz;
+                    // Per-command-list whole-ring snapshot cache for dynamic UI/2D VBs in HEAP_BASE drawn with
+                    // growing first / base_vertex offsets (prevents quadratic re-copying while remaining 100% fresh
+                    // across coalesced command lists and guest_copy_invalidate).
+                    bool snapped_ring = false;
+                    if (__builtin_expect(!vb_direct_ok && (first > 0u || base_vertex > 0) &&
+                                         v.size > csz && v.size <= (uint64_t)HEAP_VB_SYNCLAG_RING_SNAP_MAX_BYTES &&
+                                         v.addr >= HEAP_BASE && v.addr <= HEAP_BASE + gmem_size &&
+                                         v.size <= (HEAP_BASE + gmem_size) - v.addr && !bcopy_npend, 0)) {
+                        static struct { uint64_t addr, size, list_gen, seq; uint32_t gen; VkSpan sp; } ui_vb_snap[8];
+                        static uint32_t ui_vb_rr;
+                        uint64_t pend = vk_pending_seq();
+                        int hit = -1;
+                        for (int k = 0; k < 8; k++) {
+                            if (ui_vb_snap[k].addr == v.addr && ui_vb_snap[k].size == v.size &&
+                                ui_vb_snap[k].list_gen == g_exec_list_gen && ui_vb_snap[k].seq == pend &&
+                                ui_vb_snap[k].gen == g_ui_vb_snap_gen && ui_vb_snap[k].sp.buf) {
+                                hit = k;
+                                break;
+                            }
+                        }
+                        if (hit >= 0) {
+                            sp = ui_vb_snap[hit].sp;
+                            prof_gcopy_reused += csz;
+                        } else {
+                            sp = vk_transient_copy((const void *)(uintptr_t)v.addr, v.size, 16);
+                            stat_vb_ring_bytes += v.size;
+                            uint32_t idx = ui_vb_rr++ & 7u;
+                            ui_vb_snap[idx].addr = v.addr;
+                            ui_vb_snap[idx].size = v.size;
+                            ui_vb_snap[idx].list_gen = g_exec_list_gen;
+                            ui_vb_snap[idx].seq = pend;
+                            ui_vb_snap[idx].gen = g_ui_vb_snap_gen;
+                            ui_vb_snap[idx].sp = sp;
+                        }
+                        snapped_ring = true;
+                    }
+                    if (!snapped_ring) {
+                        sp = guest_copy(v.addr, csz, GC_VTX);
+                        stat_vb_ring_bytes += csz;
+                    }
                 }
             }
         }

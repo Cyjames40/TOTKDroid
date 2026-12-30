@@ -2694,7 +2694,7 @@ int vk_unlocked_fps(void) {
 
 static bool g_lrz_at_start = true;
 bool vk_lrz_at_start(void) { return g_lrz_at_start; }  // (the start screen: a change needs a restart)
-static char g_driver_env_at_start[256];  // (the same for the driver's switches, g_settings.driver_env)
+static char g_driver_env_at_start[sizeof g_settings.driver_env];  // (the same for the driver's switches, g_settings.driver_env)
 const char *vk_driver_env_at_start(void) { return g_driver_env_at_start; }
 const char *vk_gpu_name(void) { return g_vk.props.deviceName; }
 #endif

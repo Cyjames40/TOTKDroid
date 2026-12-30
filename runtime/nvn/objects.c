@@ -23,6 +23,7 @@ static void texreg_retire_out(void);
 void vk_note_reload_trim(void);
 void vk_note_menu_exit(uint64_t frame);
 void vk_set_sync_lag_active(bool active);
+bool vk_sync_lag_active(void);
 #endif
 
 static uint64_t next_debug_id = 1;
@@ -408,10 +409,10 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     }
     extern int vk_ab(const char *what);
     int ab = vk_ab("synclag");
-#ifdef __ANDROID__
-    vk_set_sync_lag_active(vk_async_on() && (ab >= 0 ? ab == 1 : lag > 0));
-#endif
-    bool lag_now = vk_async_on() && !flush && !whole && (ab >= 0 ? ab == 1 : lag > 0);
+    bool next_lag_live = vk_async_on() && (ab >= 0 ? ab == 1 : lag > 0);
+    bool was_lag_live = vk_sync_lag_active();
+    vk_set_sync_lag_active(next_lag_live);
+    bool lag_now = heap_synclag_wait_should_lag(next_lag_live, was_lag_live, flush, whole);
     static uint64_t prev_newest_seq;  // (kept with the lag off too: turned on, it waits one frame back, not more)
     bool newest = vk_async_on() && sync_of(A(0))->lseq == g_newest_fence_lseq;
     uint64_t newest_prev = prev_newest_seq;

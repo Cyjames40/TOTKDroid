@@ -3143,6 +3143,9 @@ void vk_font_atlas_apply_flush(void *vpkt) {
         font_atlas_emit_war_barrier(cb, b->image);
     } else {
         cb = vk_upload_cmd();
+        // Explicit per-image WAR barrier when synclag=1 keeps Frame N in flight on the GPU: ensures prior
+        // Frame N fragment-shader reads of the glyph atlas complete before Frame N+1's transfer overwrites it.
+        if (vk_sync_lag_active()) font_atlas_emit_war_barrier(cb, b->image);
     }
     VkBufferImageCopy rg = {
         .bufferOffset = s.off, .bufferRowLength = pkt->wb, .bufferImageHeight = rh_c,

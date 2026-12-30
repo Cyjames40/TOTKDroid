@@ -273,7 +273,7 @@ void settings_load(void) {
     FILE *f = fopen(SETTINGS_FILE, "r");
     if (!f) return;
 #ifdef __ANDROID__
-    char line[640];  // (touch_layout: 24 numbers)
+    char line[2560];  // (driver_env: up to 2047 chars; touch_layout: 24 numbers)
 #else
     char line[256];
 #endif
@@ -281,8 +281,8 @@ void settings_load(void) {
     while (fgets(line, sizeof line, f)) {
         char key[64];
 #ifdef __ANDROID__
-        char val[512] = "";  // (a key with nothing after "=": mods_off when every mod is on)
-        if (sscanf(line, " %63[^= ] = %511[^\r\n]", key, val) < 1) continue; val[strcspn(val, "\r\n")] = 0;
+        char val[2048] = "";  // (driver_env up to 2047 chars; a key with nothing after "=": mods_off when every mod is on)
+        if (sscanf(line, " %63[^= ] = %2047[^\r\n]", key, val) < 1) continue; val[strcspn(val, "\r\n")] = 0;
 #else
         char val[128] = "";
         if (sscanf(line, " %63[^= ] = %127[^\r\n]", key, val) < 1) continue; val[strcspn(val, "\r\n")] = 0;

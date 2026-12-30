@@ -2354,15 +2354,52 @@ int main(void) {
         assert(heap_vb_direct_allow_synclag(false, true, hb + 0x1000ull, hb, hsz, 4096ull, 1024ull) == true);
         // ALIAS_BASE (outside HEAP_BASE) -> stays on alias vcache:
         assert(heap_vb_direct_allow_synclag(true, true, 0x200010000ull, hb, hsz, 4096ull, 1024ull) == true);
-        // sync_lag ON + UI/2D (RS_OUT or depthless layout target) with reach <= 256 KB (even inside huge pool):
+        // sync_lag ON + UI/2D Tier 2 (RS_OUT / offscreen single-mip RS_NONE) copies up to 4 MB reach (even inside huge pool):
         assert(heap_vb_direct_allow_synclag(true, true, hb + 0x1000ull, hb, hsz, 16ull << 20, 4096ull) == false);
         assert(heap_vb_direct_allow_synclag(true, true, hb + 0x1000ull, hb, hsz, 16ull << 20, 256ull << 10) == false);
-        // UI/2D reach > 256 KB -> stays direct (bounded ring traffic):
-        assert(heap_vb_direct_allow_synclag(true, true, hb + 0x1000ull, hb, hsz, 16ull << 20, 512ull << 10) == true);
+        assert(heap_vb_direct_allow_synclag(true, true, hb + 0x1000ull, hb, hsz, 16ull << 20, 512ull << 10) == false);
+        assert(heap_vb_direct_allow_synclag(true, true, hb + 0x1000ull, hb, hsz, 16ull << 20, 4ull << 20) == false);
+        // UI/2D reach > 4 MB -> stays direct (bounded ring traffic):
+        assert(heap_vb_direct_allow_synclag(true, true, hb + 0x1000ull, hb, hsz, 16ull << 20, 8ull << 20) == true);
+        // Tier 1 (depthless RS_SCENE 2D/UI capture) copies up to 512 KB, stays direct > 512 KB:
+        assert(heap_vb_direct_allow_synclag_ex(true, HEAP_SYNCLAG_UI_DEPTHLESS_SCENE, hb + 0x1000ull, hb, hsz, 16ull << 20, 512ull << 10) == false);
+        assert(heap_vb_direct_allow_synclag_ex(true, HEAP_SYNCLAG_UI_DEPTHLESS_SCENE, hb + 0x1000ull, hb, hsz, 16ull << 20, 1ull << 20) == true);
         // sync_lag ON + 3D world/foliage/shadow VBs/IBs (including <= 64 KB) -> stay 100% direct!
         assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 65536ull, 65536ull) == true);
         assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 4096ull, 4096ull) == true);
         assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 4ull << 20, 4096ull) == true);
+        // Synclag UI/2D target tier classification (covers depth-tested UI, half-res RS_OUT, 0x3F, offscreen RS_NONE, depthless 16:9 RS_SCENE):
+        assert(heap_synclag_vb_ui2d_tier(1u, 1u, 0u, 1u, 1u, 1u, 1u, 2u, false, true, true) == HEAP_SYNCLAG_UI_FULL);   // RS_OUT + depth test
+        assert(heap_synclag_vb_ui2d_tier(1u, 1u, 1u, 1u, 1u, 1u, 1u, 0u, false, true, true) == HEAP_SYNCLAG_UI_FULL);   // DISPLAY flag + depth test
+        assert(heap_synclag_vb_ui2d_tier(1u, 1u, 8u, 1u, 1u, 1u, 1u, 0u, false, true, true) == HEAP_SYNCLAG_UI_FULL);   // RS_NONE single-mip + depth test
+        assert(heap_synclag_vb_ui2d_tier(1u, 1u, 8u, 1u, 1u, 4u, 1u, 0u, false, false, false) == HEAP_SYNCLAG_UI_NONE); // mipmapped RS_NONE probe
+        assert(heap_synclag_vb_ui2d_tier(1u, 1u, 8u, 1u, 1u, 1u, 1u, 1u, false, false, false) == HEAP_SYNCLAG_UI_DEPTHLESS_SCENE); // depthless RS_SCENE
+        assert(heap_synclag_vb_ui2d_tier(1u, 1u, 8u, 1u, 1u, 1u, 1u, 1u, false, true, false) == HEAP_SYNCLAG_UI_DEPTHLESS_SCENE);  // RS_SCENE depth test OFF
+        assert(heap_synclag_vb_ui2d_tier(1u, 1u, 8u, 1u, 1u, 1u, 1u, 1u, false, true, true) == HEAP_SYNCLAG_UI_NONE);   // 3D RS_SCENE with depth test
+        assert(heap_synclag_vb_ui2d_tier(3u, 1u, 8u, 1u, 1u, 1u, 1u, 1u, false, true, true) == HEAP_SYNCLAG_UI_NONE);   // G-buffer
+        assert(heap_synclag_vb_ui2d_tier(0u, 1u, 8u, 1u, 1u, 1u, 1u, 0u, false, true, true) == HEAP_SYNCLAG_UI_NONE);   // shadow map
+        assert(heap_synclag_vb_ui2d_tier(1u, 2u, 8u, 32u, 1u, 1u, 1u, 0u, false, false, false) == HEAP_SYNCLAG_UI_NONE);// 3D LUT
+        assert(heap_synclag_vb_ui2d_tier(1u, 1u, 8u, 1u, 4u, 1u, 1u, 0u, false, false, false) == HEAP_SYNCLAG_UI_NONE); // array
+        assert(heap_synclag_vb_ui2d_tier(1u, 1u, 8u, 1u, 1u, 1u, 4u, 2u, false, false, false) == HEAP_SYNCLAG_UI_NONE); // MSAA
+        // Tail shadow ring sizing & sbuf eligibility (synclag UI/2D LDG/SSBO protection inside gmem_buf):
+        assert(heap_gmem_shadow_size_bytes(0xA0000000ull, 0xD0000000ull, 65536ull, true) == (8ull << 20));
+        assert(heap_gmem_shadow_size_bytes(0xCFA00000ull, 0xD0000000ull, 65536ull, true) == (4ull << 20));
+        assert(heap_gmem_shadow_size_bytes(0xCFE00000ull, 0xD0000000ull, 65536ull, true) == 0ull);
+        assert(heap_gmem_shadow_size_bytes(0xA0000000ull, 0xD0000000ull, 65536ull, false) == 0ull);
+        assert(heap_gmem_shadow_sbuf_eligible(true, HEAP_SYNCLAG_UI_FULL, true, false, 8ull << 20, hb + 0x2000ull, 4096ull, hb, hsz) == true);
+        assert(heap_gmem_shadow_sbuf_eligible(true, HEAP_SYNCLAG_UI_DEPTHLESS_SCENE, true, false, 8ull << 20, hb + 0x2000ull, 4096ull, hb, hsz) == true);
+        assert(heap_gmem_shadow_sbuf_eligible(true, HEAP_SYNCLAG_UI_NONE, true, false, 8ull << 20, hb + 0x2000ull, 4096ull, hb, hsz) == false);
+        assert(heap_gmem_shadow_sbuf_eligible(true, HEAP_SYNCLAG_UI_FULL, true, true, 8ull << 20, hb + 0x2000ull, 4096ull, hb, hsz) == false);
+        assert(heap_gmem_shadow_sbuf_eligible(false, HEAP_SYNCLAG_UI_FULL, true, false, 8ull << 20, hb + 0x2000ull, 4096ull, hb, hsz) == false);
+        assert(heap_gmem_shadow_sbuf_eligible(true, HEAP_SYNCLAG_UI_FULL, true, false, 0ull, hb + 0x2000ull, 4096ull, hb, hsz) == false);
+        assert(heap_gmem_shadow_sbuf_eligible(true, HEAP_SYNCLAG_UI_FULL, true, false, 8ull << 20, 0x200010000ull, 4096ull, hb, hsz) == false);
+        assert(heap_gmem_shadow_sbuf_eligible(true, HEAP_SYNCLAG_UI_FULL, true, false, 8ull << 20, hb + 0x2000ull, 2ull << 20, hb, hsz) == false);
+        // Synclag OFF->ON 1-frame transition guard:
+        assert(heap_synclag_wait_should_lag(true, false, false, false) == false); // first transition frame waits for GPU!
+        assert(heap_synclag_wait_should_lag(true, true, false, false) == true);   // steady-state synclag=1 active!
+        assert(heap_synclag_wait_should_lag(true, true, true, false) == false);   // flush disables lag
+        assert(heap_synclag_wait_should_lag(true, true, false, true) == false);   // whole disables lag
+        assert(heap_synclag_wait_should_lag(false, true, false, false) == false); // synclag=0 disables lag
 
         // Present-tail translation sync (default 0 in p11!) & UI font capture gating + synclag override + 16-slot recent UBO ring:
         assert(heap_async_present_sync_env_on(NULL) == false);

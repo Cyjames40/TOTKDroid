@@ -3163,26 +3163,104 @@ static inline long heap_vk_coalesce_split_us(bool is_qualcomm, bool low_ram, boo
     return heap_vk_split_us(is_qualcomm, low_ram, placed_tight_ram, NULL);
 }
 
-// 9b. Sync-lag protection for dynamic HEAP_BASE UI/2D vertex/index buffers:
+// 9b. Sync-lag protection for dynamic HEAP_BASE UI/2D vertex/index buffers & read-only storage buffers:
 //     During synclag, nvnSyncWait returns 1 frame early before the GPU finishes Frame N. Direct HEAP_BASE VB/IB
-//     binding on UI/2D draws (RS_OUT or depthless layout targets, <= 256 KB reach) lets Frame N+1 overwrite
-//     nn::ui2d character quad UVs & positions while Frame N is still on the GPU. 3D world/foliage/shadow
-//     geometry (!is_ui_2d) stays 100% direct so transient ring traffic stays minimal (0-30 MB/2s).
+//     or SSBO/LDG binding on UI/2D draws lets Frame N+1 overwrite nn::ui2d / nn::font character quad UVs,
+//     positions, and glyph buffers while Frame N is still on the GPU (causing scrambled/missing text on
+//     broken-shield / Flurry Rush / fruit pickup banners).
+//     - Tier 2 (HEAP_SYNCLAG_UI_FULL, up to 4 MB reach): ALL single-RT RS_OUT / DISPLAY / presented targets
+//       (including depth-tested UI, 1920x1080 0x3F/0x25/0x38, and half-res 960x540/480x270 text-shadow passes)
+//       AND all single-mip 2D RS_NONE offscreen layout/text targets (even with depth test enabled).
+//     - Tier 1 (HEAP_SYNCLAG_UI_DEPTHLESS_SCENE, up to 512 KB reach): depthless single-RT RS_SCENE 2D draws
+//       (catches 16:9 offscreen UI captures like 1280x720/640x360 plus fullscreen quads).
+//     - Tier 0 (HEAP_SYNCLAG_UI_NONE): 3D world G-buffer, shadow maps, and depth-tested RS_SCENE geometry stay
+//       100% direct so transient ring traffic stays minimal with zero 3D regression.
 enum {
-    HEAP_VB_SYNCLAG_UI2D_MAX_BYTES = 256u << 10,
+    HEAP_SYNCLAG_UI_NONE = 0,
+    HEAP_SYNCLAG_UI_DEPTHLESS_SCENE = 1,
+    HEAP_SYNCLAG_UI_FULL = 2,
+    HEAP_VB_SYNCLAG_UI2D_MAX_BYTES = 4u << 20,
+    HEAP_VB_SYNCLAG_SCENE2D_MAX_BYTES = 512u << 10,
     HEAP_VB_SYNCLAG_SMALL_MAX_BYTES = 64u << 10,
+    HEAP_VB_SYNCLAG_RING_SNAP_MAX_BYTES = 2u << 20,
+    HEAP_GMEM_SHADOW_SEGS = 8u,
+    HEAP_GMEM_SHADOW_SEG_BYTES = 1u << 20,
+    HEAP_GMEM_SHADOW_MAX_BYTES = 8u << 20,
+    HEAP_GMEM_SHADOW_MIN_BYTES = 4u << 20,
+    HEAP_GMEM_SHADOW_PRE_MARGIN = 256u,
+    HEAP_GMEM_SHADOW_TAIL_PAD = 16u,
+    HEAP_GMEM_SHADOW_MAX_COPY = (1u << 20) - 512u,
 };
+
+static inline uint8_t heap_synclag_vb_ui2d_tier(uint32_t ncolor, uint8_t target, uint32_t flags,
+                                                uint32_t depth, uint32_t layers, uint32_t levels,
+                                                uint32_t samples, uint8_t rs_group, bool presented,
+                                                bool has_depth, bool depth_test_on) {
+    if (ncolor != 1u || target != 1u || depth > 1u || layers > 1u || samples > 1u)
+        return HEAP_SYNCLAG_UI_NONE;
+    if (rs_group == 2u || (flags & 1u) != 0u || presented)
+        return HEAP_SYNCLAG_UI_FULL;
+    if (rs_group == 0u && levels <= 1u)
+        return HEAP_SYNCLAG_UI_FULL;
+    if (rs_group == 1u && (!has_depth || !depth_test_on))
+        return HEAP_SYNCLAG_UI_DEPTHLESS_SCENE;
+    return HEAP_SYNCLAG_UI_NONE;
+}
+
+static inline bool heap_vb_direct_allow_synclag_ex(bool sync_lag, uint8_t ui_tier, uint64_t addr,
+                                                   uint64_t heap_base, uint64_t heap_size,
+                                                   uint64_t bound_size, uint64_t draw_reach) {
+    (void)bound_size;
+    if (!sync_lag || ui_tier == HEAP_SYNCLAG_UI_NONE || !heap_size || addr < heap_base) return true;
+    uint64_t off = addr - heap_base;
+    if (off >= heap_size) return true;
+    uint64_t max_bytes = (ui_tier >= HEAP_SYNCLAG_UI_FULL)
+                             ? (uint64_t)HEAP_VB_SYNCLAG_UI2D_MAX_BYTES
+                             : (uint64_t)HEAP_VB_SYNCLAG_SCENE2D_MAX_BYTES;
+    if (draw_reach > 0ull && draw_reach <= max_bytes)
+        return false;
+    return true;
+}
 
 static inline bool heap_vb_direct_allow_synclag(bool sync_lag, bool is_ui_2d, uint64_t addr,
                                                 uint64_t heap_base, uint64_t heap_size,
                                                 uint64_t bound_size, uint64_t draw_reach) {
-    (void)bound_size;
-    if (!sync_lag || !is_ui_2d || !heap_size || addr < heap_base) return true;
+    return heap_vb_direct_allow_synclag_ex(sync_lag, is_ui_2d ? HEAP_SYNCLAG_UI_FULL : HEAP_SYNCLAG_UI_NONE,
+                                           addr, heap_base, heap_size, bound_size, draw_reach);
+}
+
+// Tail shadow ring placed inside gmem_buf immediately above guest HEAP_BASE+gmem_size (placed-heap BDA mode):
+// provides submission-fenced GPU-readable copies of dynamic UI/2D read-only storage buffers (cb0 sbuf pointers)
+// with zero shader/.smeta/pipeline changes and zero out-of-bounds BDA page-fault risk.
+static inline uint64_t heap_gmem_shadow_size_bytes(uint64_t heap_size, uint64_t heap_max,
+                                                   uint64_t align, bool eligible) {
+    if (!eligible || !heap_size || heap_size >= heap_max) return 0ull;
+    if (align < 65536ull) align = 65536ull;
+    uint64_t avail = heap_max - heap_size;
+    uint64_t want = (uint64_t)HEAP_GMEM_SHADOW_MAX_BYTES;
+    if (avail < want) want = (uint64_t)HEAP_GMEM_SHADOW_MIN_BYTES;
+    if (avail < want) return 0ull;
+    uint64_t rounded = (want / align) * align;
+    return rounded >= (uint64_t)HEAP_GMEM_SHADOW_MIN_BYTES ? rounded : 0ull;
+}
+
+static inline bool heap_gmem_shadow_sbuf_eligible(bool sync_lag, uint8_t ui_tier, bool uses_gmem,
+                                                  bool uses_gmem_store, uint64_t shadow_size,
+                                                  uint64_t addr, uint64_t size,
+                                                  uint64_t heap_base, uint64_t heap_size) {
+    if (!sync_lag || ui_tier == HEAP_SYNCLAG_UI_NONE || !uses_gmem || uses_gmem_store) return false;
+    if (!shadow_size || !heap_size || !size || size > (uint64_t)HEAP_GMEM_SHADOW_MAX_COPY) return false;
+    if (addr < heap_base) return false;
     uint64_t off = addr - heap_base;
-    if (off >= heap_size) return true;
-    if (draw_reach > 0ull && draw_reach <= (uint64_t)HEAP_VB_SYNCLAG_UI2D_MAX_BYTES)
-        return false;
+    if (off >= heap_size || size > heap_size - off) return false;
     return true;
+}
+
+// One-frame OFF->ON transition guard for synclag: Frame N translated while g_sync_lag_live was false (allowing
+// direct UBOs/VBs/sbufs), so wait for Frame N's GPU once before overlapping Frame N+1+ with synclag active.
+static inline bool heap_synclag_wait_should_lag(bool next_lag_live, bool was_lag_live,
+                                                bool flush, bool whole) {
+    return next_lag_live && was_lag_live && !flush && !whole;
 }
 
 // 9c. Async present-tail translation sync (LARECOMP_ASYNC_PRESENT_SYNC, default 0 in p11) & UI font capture gating:
