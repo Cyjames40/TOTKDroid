@@ -2473,6 +2473,7 @@ static void gcopy_drain_wb_inv(void) {
 // The CPU copy they replace was in guest memory at once, so a draw reading one (guest_copy) reads the GPU's bytes.
 #define BCOPY_PEND 16
 static VkBuffer gmem_buf;  // (the heap's GPU buffer, below)
+static uint64_t gmem_size; // (the heap's byte size, below)
 static bool heap_at(uint64_t off, uint64_t size, VkBuffer *b, VkDeviceSize *o);  // (the heap in blocks: below gmem_buf)
 static struct { uint64_t lo, hi, seq; } bcopy_pend[BCOPY_PEND];
 static int bcopy_npend;
