@@ -372,6 +372,7 @@ typedef struct {
     int nfence;
     bool hist;
     bool has_draw;
+    bool draw_before_rt;
     bool saw_rt;
     bool has_ui_rt;
     bool end_rt_ui;
@@ -381,6 +382,7 @@ typedef struct {
 static uint64_t g_last_exec_id;
 static uint64_t g_fa_frame_gen = 1;
 static uint64_t g_fa_captured_gen;
+static uint32_t g_fa_captured_cnt;
 static uint8_t g_last_rt_ui;
 
 // LARECOMP_CMD_HIST=1 (G06, docs/TODO-GERAL-CLAUDE.md): the records copied per opcode - how many, their bytes, the
@@ -499,10 +501,12 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
             if (r->op == CMD_SET_RENDER_TARGETS) {
                 const AsyncRtRec *rt = (const AsyncRtRec *)r->extra;
                 const NvnTexture *t0 = (r->x[0] > 0 && rt->tex[0]) ? (const NvnTexture *)(uintptr_t)rt->tex[0] : NULL;
-                bool is_ui_out = vk_tex_ui_snap_kind((uint32_t)r->x[0], t0) == HEAP_UI_RT_OUT;
+                // Track BOTH full-res RS_OUT/DISPLAY UI targets AND offscreen single-mip LDR UI layout caches
+                // so mid-frame offscreen text/banner layout passes also trigger submit-time glyph capture.
+                bool is_ui = vk_tex_ui_snap_kind((uint32_t)r->x[0], t0) != HEAP_UI_RT_NONE;
                 s->saw_rt = true;
-                s->end_rt_ui = is_ui_out;
-                if (is_ui_out) s->has_ui_rt = true;
+                s->end_rt_ui = is_ui;
+                if (is_ui) s->has_ui_rt = true;
             }
             if (s->n + r->size > s->cap) {
                 s->cap = (s->n + r->size) * 2 > 0x10000 ? (s->n + r->size) * 2 : 0x10000;
@@ -512,13 +516,14 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
                 if (s->nfence < (int)(sizeof s->fence / sizeof *s->fence)) s->fence[s->nfence++] = s->n;
                 else s->nfence = -1;
             } else if (r->op == CMD_CALL) s->nfence = -1;
-            if (!s->has_draw &&
-                (r->op == CMD_DRAW_ARRAYS || r->op == CMD_DRAW_ELEMENTS ||
-                 r->op == CMD_DRAW_ARRAYS_INDIRECT || r->op == CMD_DRAW_ELEMENTS_INDIRECT ||
-                 r->op == CMD_DRAW_TEXTURE || r->op == CMD_COPY_TEXTURE_TO_TEXTURE ||
-                 r->op == CMD_COPY_TEXTURE_TO_BUFFER || r->op == CMD_DISPATCH ||
-                 r->op == CMD_DISPATCH_INDIRECT))
+            if (r->op == CMD_DRAW_ARRAYS || r->op == CMD_DRAW_ELEMENTS ||
+                r->op == CMD_DRAW_ARRAYS_INDIRECT || r->op == CMD_DRAW_ELEMENTS_INDIRECT ||
+                r->op == CMD_DRAW_TEXTURE || r->op == CMD_COPY_TEXTURE_TO_TEXTURE ||
+                r->op == CMD_COPY_TEXTURE_TO_BUFFER || r->op == CMD_DISPATCH ||
+                r->op == CMD_DISPATCH_INDIRECT) {
                 s->has_draw = true;
+                if (!s->saw_rt) s->draw_before_rt = true;
+            }
             memcpy(s->b + s->n, r, r->size);
             s->n += r->size;
             if (s->hist) hist_note(r->op, r->size);
@@ -554,6 +559,7 @@ void vk_async_reset(void) {
     g_last_exec_id = 0;
     __atomic_store_n(&g_last_rt_ui, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_fa_captured_gen, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fa_captured_cnt, 0u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&p_lock);
 }
 
@@ -583,14 +589,24 @@ void vk_async_execute(uint64_t handle) {
     {
         extern bool vk_font_atlas_has_active(void);
         extern int vk_font_atlas_capture_collect(void **out_pkts, int max_pkts);
-        // Gate the 8 MB glyph-atlas scan so it runs at most ONCE per frame right before the UI/RS_OUT pass
-        // instead of on every 3D shadow/G-buffer/lighting nvnQueueSubmitCommands() batch (eliminates game-thread starvation).
-        bool ui_target = !copy || s.has_ui_rt || (__atomic_load_n(&g_last_rt_ui, __ATOMIC_ACQUIRE) != 0);
+        // Gate the 8 MB glyph-atlas scan so it runs ONLY on UI-targeted lists (HEAP_UI_RT_OUT / HEAP_UI_RT_OFFSCREEN_LDR,
+        // or continuation lists drawing before their first CMD_SET_RENDER_TARGETS while g_last_rt_ui is active), never on
+        // 3D shadow/G-buffer/lighting lists, while allowing up to HEAP_FONT_CAPTURE_MAX_PER_FRAME UI lists per frame so
+        // mid-frame offscreen UI layout caches and broken-shield / Flurry Rush / pickup banners never miss new glyphs.
+        bool prev_rt_ui = __atomic_load_n(&g_last_rt_ui, __ATOMIC_ACQUIRE) != 0;
         uint64_t fgen = __atomic_load_n(&g_fa_frame_gen, __ATOMIC_ACQUIRE);
-        bool due = !fa_once || (__atomic_load_n(&g_fa_captured_gen, __ATOMIC_ACQUIRE) != fgen);
-        if ((s.has_draw || !copy) && ui_target && due && vk_font_atlas_has_active()) {
+        uint64_t cgen = __atomic_load_n(&g_fa_captured_gen, __ATOMIC_ACQUIRE);
+        uint32_t ccnt = __atomic_load_n(&g_fa_captured_cnt, __ATOMIC_ACQUIRE);
+        if (heap_font_capture_should_run(!copy, s.has_draw, s.has_ui_rt, s.draw_before_rt, prev_rt_ui,
+                                         fa_once != 0, fgen, cgen, ccnt) &&
+            vk_font_atlas_has_active()) {
             n_tex_pkts = vk_font_atlas_capture_collect(tex_pkts, 64);
-            __atomic_store_n(&g_fa_captured_gen, fgen, __ATOMIC_RELEASE);
+            if (cgen != fgen) {
+                __atomic_store_n(&g_fa_captured_cnt, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_fa_captured_gen, fgen, __ATOMIC_RELEASE);
+            } else {
+                __atomic_fetch_add(&g_fa_captured_cnt, 1u, __ATOMIC_RELEASE);
+            }
         }
     }
     {
@@ -625,6 +641,10 @@ void vk_async_present(NvnTexture *t) {
     pthread_mutex_lock(&p_lock);
     push_texregs();
     uint64_t exec_id = g_last_exec_id;
+    // Clear g_last_rt_ui across the frame boundary so Frame N's ending RS_OUT target never falsely triggers
+    // a premature glyph-atlas scan on Frame N+1's first 3D command list before nn::ui2d writes Frame N+1's glyphs.
+    __atomic_store_n(&g_last_rt_ui, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fa_captured_cnt, 0u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_fa_frame_gen, 1ull, __ATOMIC_RELEASE);
     push(REQ_PRESENT, 0, t);
     pthread_mutex_unlock(&p_lock);

@@ -336,11 +336,19 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     // submissions (LARECOMP_LOG_WB_FRAME), so waiting for them leaves nothing to overlap: 38.1 -> 37.8 fps with that
     // guard, 42.3 -> 44.4 without (same run each, POCO, 1.9.0's Plateau). So the lag is the player's choice: Video >
     // Sync lag (settings.sync_lag, on by default: a few more fps, the legs may sink).
-    // LARECOMP_SYNC_LAG=<n> (measurements, over the setting): 0 off, 1 on, 2 the wait also covers the newest frame's last
-    // store to global memory (vk_last_gmem_store_seq), 3 the wait covers its write-backs (vk_last_writeback_seq);
-    // LARECOMP_AB=<frames>:synclag alternates.
+    // LARECOMP_SYNCLAG=<n> / LARECOMP_SYNC_LAG=<n> (measurements, over the setting): 0 off, 1 on, 2 the wait also
+    // covers the newest frame's last store to global memory (vk_last_gmem_store_seq), 3 the wait covers its
+    // write-backs (vk_last_writeback_seq); LARECOMP_AB=<frames>:synclag alternates.
     static int env_lag = -2;
-    if (env_lag == -2) env_lag = getenv("LARECOMP_SYNC_LAG") ? atoi(getenv("LARECOMP_SYNC_LAG")) : -1;
+    if (env_lag == -2) {
+        const char *e1 = getenv("LARECOMP_SYNCLAG");
+        const char *e2 = getenv("LARECOMP_SYNC_LAG");
+        env_lag = heap_synclag_env_override(e1, e2);
+        if (env_lag == 0)
+            LOG("[synclag] disabled via %s=0\n", (e1 && *e1) ? "LARECOMP_SYNCLAG" : "LARECOMP_SYNC_LAG");
+        else if (env_lag > 0)
+            LOG("[synclag] forced mode %d via %s\n", env_lag, (e1 && *e1) ? "LARECOMP_SYNCLAG" : "LARECOMP_SYNC_LAG");
+    }
     int lag = env_lag >= 0 ? env_lag : g_settings.sync_lag ? 1 : 0;
     // Only once the world has been on screen for a while (LAG_SETTLE frames, the pause menu and map counting): with the
     // lag on from the start, some ponds stayed white for the whole session, and turned on later in play they were right
@@ -2081,20 +2089,16 @@ float rt_render_size(int axis, int32_t game, int32_t output_w) {
     return w ? (axis ? h : w) / k : (float)game;
 }
 // The dynamic resolution controller's scale (a float's bits, its tier): held at 100 % by default for maximum sharpness,
-// or opt-in thermally relaxed to TotK's native 0.90x / 0.80x tiers under LARECOMP_THERMAL_DRS=1 (default 0)
-// when battery >= 38.5 C or PowerManager thermal >= 3, with a symmetric 300-frame minimum hold on tier changes.
+// or opt-in thermally stepped under LARECOMP_THERMAL_DRS=1 (default 0) with clean 3-tier thermal ceiling
+// (1.00x <39.0C -> 0.90x >=39.0C -> 0.80x >=41.5C / thermal>=3, 1.2C cool hysteresis) AND >= 180-frame / >= 4.0 s
+// latch hysteresis so TotK never 1-frame ping-pongs between resolutions or thrashes RTs/S2NFG.
 // LARECOMP_DYNRES=1: unrestricted game DRS at all temperatures.
-static bool g_drs_warm;
-static uint64_t g_drs_last_step_frame;
-static bool g_drs_logged_warm, g_drs_logged_cool;
+static EcoDrsLatch g_drs_latch = { .thermal_tier = 0, .latched_scale = 1.0f };
 RT_ON_RESET(dynres_thermal_reset) {
-    g_drs_warm = false;
-    g_drs_last_step_frame = 0;
-    g_drs_logged_warm = false;
-    g_drs_logged_cool = false;
+    eco_cpu_thermal_drs_latch_reset(&g_drs_latch);
 }
 
-static bool dynres_thermal_warm(bool *out_full_dyn) {
+static bool dynres_thermal_poll(bool *out_full_dyn) {
     static int dyn = -1;
     if (dyn < 0) dyn = getenv("LARECOMP_DYNRES") && atoi(getenv("LARECOMP_DYNRES"));
     if (out_full_dyn) *out_full_dyn = dyn != 0;
@@ -2107,7 +2111,7 @@ static bool dynres_thermal_warm(bool *out_full_dyn) {
         vk_low_ram_auto(&total_mb);
         bool under_10gb = total_mb > 0 && total_mb < 10 * 1024;
         drs_on = eco_cpu_thermal_drs_env_on(getenv("LARECOMP_THERMAL_DRS"), under_10gb) ? 1 : 0;
-        LOG("[totk] thermal DRS: %s (LARECOMP_THERMAL_DRS, default 0 opt-in, RAM %ld MB; cool 1.00x <38.5C, warm 0.80x..1.00x >=38.5C / thermal >=3, hold 300f)\n",
+        LOG("[totk] thermal DRS: %s (LARECOMP_THERMAL_DRS, default 0 opt-in, RAM %ld MB; cool 1.00x <39.0C, warm 0.90x >=39.0C, hot 0.80x >=41.5C / thermal>=3, hold >=180f & >=4s)\n",
             drs_on ? "enabled" : "disabled", total_mb);
     }
     if (!drs_on) return false;
@@ -2116,23 +2120,17 @@ static bool dynres_thermal_warm(bool *out_full_dyn) {
     uint64_t pf = renderer_present_count();
     if (pf != poll_frame) {
         poll_frame = pf;
-        bool prev = g_drs_warm;
+        int prev_tier = g_drs_latch.thermal_tier;
         int batt_mc = plat_batt_temp_mc();
         int tstat = plat_thermal_status();
-        bool warm = eco_cpu_thermal_drs_step(true, batt_mc, tstat, &g_drs_warm);
-        if (warm != prev) {
-            if (warm && !g_drs_logged_warm) {
-                g_drs_logged_warm = true;
-                LOG("[totk] thermal DRS ceiling: 1.00x -> 0.80x..1.00x native tiers allowed (batt %.1fC, thermal %d)\n",
-                    batt_mc >= 0 ? batt_mc / 1000.0 : -1.0, tstat);
-            } else if (!warm && !g_drs_logged_cool) {
-                g_drs_logged_cool = true;
-                LOG("[totk] thermal DRS ceiling: 0.80x..1.00x -> 1.00x sharpness hold restored (batt %.1fC, thermal %d)\n",
-                    batt_mc >= 0 ? batt_mc / 1000.0 : -1.0, tstat);
-            }
+        int next_tier = eco_cpu_thermal_drs_tier_step(true, batt_mc, tstat, &g_drs_latch.thermal_tier);
+        if (next_tier != prev_tier) {
+            LOG("[totk] thermal DRS ceiling: %.2fx -> %.2fx (batt %.1fC, thermal %d)\n",
+                eco_cpu_thermal_drs_tier_scale(prev_tier), eco_cpu_thermal_drs_tier_scale(next_tier),
+                batt_mc >= 0 ? batt_mc / 1000.0 : -1.0, tstat);
         }
     }
-    return g_drs_warm;
+    return g_drs_latch.thermal_tier > 0;
 #else
     return false;
 #endif
@@ -2140,11 +2138,18 @@ static bool dynres_thermal_warm(bool *out_full_dyn) {
 
 uint32_t rt_dynres_scale(uint32_t game) {
     bool full_dyn = false;
-    bool warm = dynres_thermal_warm(&full_dyn);
+    bool warm = dynres_thermal_poll(&full_dyn);
     float game_f = 1.0f;
     memcpy(&game_f, &game, 4);
 #ifdef __ANDROID__
-    float out_f = eco_cpu_thermal_drs_clamp_scale(game_f, full_dyn, warm);
+    extern uint64_t renderer_present_count(void);
+    uint64_t pf = renderer_present_count();
+    float prev_out = g_drs_latch.latched_scale > 0.0f ? g_drs_latch.latched_scale : 1.0f;
+    float out_f = eco_cpu_thermal_drs_resolve_scale(&g_drs_latch, game_f, full_dyn, pf, plat_now_ns());
+    if (!full_dyn && (out_f < prev_out - 0.0005f || out_f > prev_out + 0.0005f)) {
+        LOG("[totk] frame %llu: thermal DRS latched scale %.2f -> %.2f (tier %d)\n",
+            (unsigned long long)pf, prev_out, out_f, g_drs_latch.thermal_tier);
+    }
 #else
     float out_f = full_dyn ? game_f : 1.0f;
     (void)warm;
@@ -2165,9 +2170,9 @@ uint32_t rt_dynres_scale(uint32_t game) {
     }
     return out_bits;
 }
-// The controller's tier as it stores it (tools/patches.py): while cool, a step is taken only toward a higher scale, so
-// the tier stays at 100 %; when thermally warm under LARECOMP_THERMAL_DRS=1 (opt-in), steps within [0.80x, 1.00x] are
-// allowed with a symmetric 300-frame minimum hold on both upward and downward transitions.
+// The controller's tier as it stores it (tools/patches.py): unless LARECOMP_DYNRES=1, keep the stored tier stable
+// (only stepping up toward 100 % if ever below) so TotK never triggers its 1-frame scenery skip on tier-id changes,
+// while rt_dynres_scale() cleanly drives the stepped thermal DRS scale (1.00x / 0.90x / 0.80x) with hold hysteresis.
 static float dynres_tier_scale(uint64_t ctl, uint32_t tier) {
     if (tier == 0xffffffffu) return 1.0f;
     uint64_t end = ctl + 0x150, node = *(const uint64_t *)(uintptr_t)(ctl + 0x158);
@@ -2183,21 +2188,14 @@ static float dynres_tier_scale(uint64_t ctl, uint32_t tier) {
 }
 uint32_t rt_dynres_tier(uint64_t ctl, uint32_t cur, uint32_t want) {
     bool full_dyn = false;
-    bool warm = dynres_thermal_warm(&full_dyn);
+    bool warm = dynres_thermal_poll(&full_dyn);
     if (full_dyn || want == cur) return want;
     float now = dynres_tier_scale(ctl, cur), next = dynres_tier_scale(ctl, want);
-    extern uint64_t renderer_present_count(void);
-    uint64_t pf = renderer_present_count();
-#ifdef __ANDROID__
-    bool take = eco_cpu_thermal_drs_allow_tier(now, next, full_dyn, warm, pf, &g_drs_last_step_frame);
-#else
-    (void)warm; (void)pf;
-    bool take = next > now;
-#endif
+    bool take = next > now + 0.0005f;
     static int n;
     if (n++ < 24)
         LOG("[totk] dynamic resolution tier %d (%.2f) -> %d (%.2f): %s%s\n", (int)cur, now, (int)want, next,
-            take ? "taken" : "kept", warm ? " (thermal DRS warm)" : "");
+            take ? "taken" : "kept", warm ? " (thermal DRS latched)" : "");
     return take ? want : cur;
 }
 

@@ -919,6 +919,39 @@ int main(void) {
         assert(eco_cpu_thermal_drs_allow_tier(0.80f, 0.90f, false, true, 700, &last_step) == true && last_step == 700);
         assert(eco_cpu_thermal_drs_allow_tier(0.90f, 1.00f, false, false, 999, &last_step) == false); // cool recovery < 300 frames
         assert(eco_cpu_thermal_drs_allow_tier(0.90f, 1.00f, false, false, 1000, &last_step) == true && last_step == 1000);
+
+        // p11 Stepped Thermal DRS Ceiling + Anti-Ping-Pong Latch (1.00x <39.0C -> 0.90x >=39.0C -> 0.80x >=41.5C/thermal>=3,
+        // 1.2 C cool-down hysteresis, >= 180 frames AND >= 4.0 s wall-clock minimum hold on EVERY switch):
+        EcoDrsLatch latch;
+        eco_cpu_thermal_drs_latch_reset(&latch);
+        assert(latch.thermal_tier == 0 && near_f(latch.latched_scale, 1.0f));
+        assert(eco_cpu_thermal_drs_tier_step(true, 38900, 2, &latch.thermal_tier) == 0);
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 0.80f, false, 100, 3000000000ull), 1.00f));
+        // Hit 39.0 C -> steps cleanly to 0.90x (tier 1):
+        assert(eco_cpu_thermal_drs_tier_step(true, 39000, 2, &latch.thermal_tier) == 1);
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 0.80f, false, 101, 3033000000ull), 0.90f));
+        // Game oscillating 1.00 <-> 0.80 every single frame NEVER ping-pongs latched output:
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 1.00f, false, 102, 3066000000ull), 0.90f));
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 0.80f, false, 103, 3100000000ull), 0.90f));
+        // 1.2 C hysteresis holds tier 1 at 37.9 C; drops to tier 0 at 37.8 C, but frame+time hold blocks early switch:
+        assert(eco_cpu_thermal_drs_tier_step(true, 37900, 2, &latch.thermal_tier) == 1);
+        assert(eco_cpu_thermal_drs_tier_step(true, 37800, 2, &latch.thermal_tier) == 0);
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 1.00f, false, 200, 6000000000ull), 0.90f)); // <180f & <4s
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 1.00f, false, 300, 6500000000ull), 0.90f)); // >=180f but <4s
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 1.00f, false, 280, 7500000000ull), 0.90f)); // >=4s but <180f (280-101=179)
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 1.00f, false, 281, 7500000000ull), 1.00f)); // BOTH >=180f & >=4s!
+        // Hit >= 41.5 C (or thermal >= 3) -> tier 2 (0.80x), gated by >=180f & >=4s:
+        assert(eco_cpu_thermal_drs_tier_step(true, 41500, 2, &latch.thermal_tier) == 2);
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 0.80f, false, 400, 10000000000ull), 1.00f)); // still held
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 0.80f, false, 461, 11500000000ull), 0.80f)); // switches cleanly!
+        // Cool to 40.4 C stays tier 2; <= 40.3 C & thermal < 3 steps 2 -> 1 (0.90x), not straight to 0:
+        assert(eco_cpu_thermal_drs_tier_step(true, 40400, 2, &latch.thermal_tier) == 2);
+        assert(eco_cpu_thermal_drs_tier_step(true, 40300, 2, &latch.thermal_tier) == 1);
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 1.00f, false, 641, 15500000000ull), 0.90f));
+        // thermal >= 3 triggers tier 2 even at 38.0 C:
+        assert(eco_cpu_thermal_drs_tier_step(true, 38000, 3, &latch.thermal_tier) == 2);
+        // LARECOMP_DYNRES=1 (full_dynres) passes raw scale untouched:
+        assert(near_f(eco_cpu_thermal_drs_resolve_scale(&latch, 0.50f, true, 642, 15533000000ull), 0.50f));
     }
 
     // --- 9. Visual/stutter bug fixes: broadened glyph-atlas matcher, block-linear dirty-band mapping, & narrowed RS_OUT RT trim ---
@@ -2331,15 +2364,55 @@ int main(void) {
         assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 4096ull, 4096ull) == true);
         assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 4ull << 20, 4096ull) == true);
 
-        // Present-tail translation sync & once-per-frame UI font capture toggles + smooth periodic full-hash pacing:
-        assert(heap_async_present_sync_env_on(NULL) == true);
-        assert(heap_async_present_sync_env_on("") == true);
+        // Present-tail translation sync (default 0 in p11!) & UI font capture gating + synclag override + 16-slot recent UBO ring:
+        assert(heap_async_present_sync_env_on(NULL) == false);
+        assert(heap_async_present_sync_env_on("") == false);
         assert(heap_async_present_sync_env_on("1") == true);
         assert(heap_async_present_sync_env_on("0") == false);
         assert(heap_font_capture_per_frame_env_on(NULL) == true);
         assert(heap_font_capture_per_frame_env_on("") == true);
         assert(heap_font_capture_per_frame_env_on("1") == true);
         assert(heap_font_capture_per_frame_env_on("0") == false);
+        // p11 font capture gating:
+        //   - Frame N+1's first 3D list (has_ui_rt=false, draw_before_rt=false) MUST NOT trigger even if prev_rt_ui was true:
+        assert(heap_font_capture_should_run(false, true, false, false, true, true, 10ull, 9ull, 0u) == false);
+        //   - Continuation UI list that draws before its first RT switch while prev_rt_ui==true DOES trigger:
+        assert(heap_font_capture_should_run(false, true, false, true, true, true, 10ull, 9ull, 0u) == true);
+        //   - UI-targeted list (offscreen LDR or RS_OUT) triggers up to HEAP_FONT_CAPTURE_MAX_PER_FRAME (4) times/frame:
+        assert(heap_font_capture_should_run(false, true, true, false, false, true, 10ull, 9ull, 0u) == true);
+        assert(heap_font_capture_should_run(false, true, true, false, false, true, 10ull, 10ull, 1u) == true);
+        assert(heap_font_capture_should_run(false, true, true, false, false, true, 10ull, 10ull, 3u) == true);
+        assert(heap_font_capture_should_run(false, true, true, false, false, true, 10ull, 10ull, 4u) == false);
+        //   - Uncapped mode (cap_per_frame=false) allows any UI list regardless of count:
+        assert(heap_font_capture_should_run(false, true, true, false, false, false, 10ull, 10ull, 99u) == true);
+        //   - No-draw state-only list never scans when copied:
+        assert(heap_font_capture_should_run(false, false, true, false, false, true, 10ull, 9ull, 0u) == false);
+        //   - LARECOMP_SYNCLAG diagnostic toggle (precedence over LARECOMP_SYNC_LAG, unset -> -1):
+        assert(heap_synclag_env_override(NULL, NULL) == -1);
+        assert(heap_synclag_env_override("", "") == -1);
+        assert(heap_synclag_env_override("0", NULL) == 0);
+        assert(heap_synclag_env_override("0", "1") == 0);
+        assert(heap_synclag_env_override("1", "0") == 1);
+        assert(heap_synclag_env_override(NULL, "0") == 0);
+        assert(heap_synclag_env_override(NULL, "3") == 3);
+        //   - 16-slot (8 sets x 2 ways) HeapUboRecentRing holds 16 distinct aligned UBOs simultaneously:
+        {
+            HeapUboRecentRing r16 = {0};
+            for (uint32_t i = 0; i < 16u; i++) {
+                uint64_t a = 0x341000000ull + (uint64_t)i * 64ull;
+                heap_ubo_recent_store(&r16, 123ull, 7u, a, 256u, 0x1000ull + i, i * 256u);
+            }
+            for (uint32_t i = 0; i < 16u; i++) {
+                uint64_t a = 0x341000000ull + (uint64_t)i * 64ull;
+                uint64_t ob16 = 0; uint32_t oo16 = 0;
+                assert(heap_ubo_recent_lookup_ex(&r16, true, 123ull, 8u, a, 256u, true, &ob16, &oo16) == true);
+                assert(ob16 == 0x1000ull + i && oo16 == i * 256u);
+            }
+            heap_ubo_recent_invalidate_range(&r16, 0x341000100ull, 0x341000180ull);
+            uint64_t ob16 = 0; uint32_t oo16 = 0;
+            assert(heap_ubo_recent_lookup_ex(&r16, true, 123ull, 8u, 0x341000100ull, 256u, true, &ob16, &oo16) == false);
+            assert(heap_ubo_recent_lookup_ex(&r16, true, 123ull, 8u, 0x341000000ull, 256u, true, &ob16, &oo16) == true);
+        }
         assert(heap_tex_periodic_enabled(false, true, NULL) == false);
         assert(heap_tex_periodic_enabled(true, false, NULL) == false);
         assert(heap_tex_periodic_enabled(false, false, NULL) == true);

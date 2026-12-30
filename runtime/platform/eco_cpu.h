@@ -18,11 +18,18 @@ enum {
     ECO_CPU_SHED_PRIME_TEMP_MC = 37500,  // shed Prime core on render thread (0xF0 -> 0x70) at >= 37.5 C battery
     ECO_CPU_SHED_PRIME_COOL_MC = 36500,  // 1 C cool-down hysteresis before restoring Prime core (<= 36.5 C)
     ECO_CPU_SHED_PRIME_STATUS = 2,       // Android PowerManager THERMAL_STATUS_MODERATE (2) sheds Prime; <= 1 restores
-    ECO_CPU_DRS_WARM_TEMP_MC = 38500,    // allow TotK native 0.90x / 0.80x DRS tiers at >= 38.5 C battery
-    ECO_CPU_DRS_COOL_TEMP_MC = 37500,    // 1 C cool-down hysteresis before locking 1.00x DRS again (<= 37.5 C)
-    ECO_CPU_DRS_WARM_STATUS = 3,         // Android PowerManager THERMAL_STATUS_SEVERE (>= 3) allows 0.90x / 0.80x DRS
-    ECO_CPU_DRS_MIN_SCALE_MILLI = 800,   // 0.80x minimum native DRS floor when warm (75% * 0.80 = 60%, never blurry 50%)
-    ECO_CPU_DRS_STEP_COOLDOWN_FRAMES = 300, // ~10 s symmetric minimum hold on both upward and downward DRS tier changes
+    ECO_CPU_DRS_WARM_TEMP_MC = 38500,    // legacy single-threshold warm DRS trigger (>= 38.5 C)
+    ECO_CPU_DRS_COOL_TEMP_MC = 37500,    // legacy 1 C cool-down hysteresis (<= 37.5 C)
+    ECO_CPU_DRS_MID_TEMP_MC = 39000,     // p11 stepped DRS ceiling: 1.00x -> 0.90x at >= 39.0 C battery
+    ECO_CPU_DRS_MID_COOL_MC = 37800,     // 1.2 C cool-down hysteresis before restoring 1.00x (<= 37.8 C)
+    ECO_CPU_DRS_HOT_TEMP_MC = 41500,     // p11 stepped DRS ceiling: 0.90x -> 0.80x at >= 41.5 C battery or thermal >= 3
+    ECO_CPU_DRS_HOT_COOL_MC = 40300,     // 1.2 C cool-down hysteresis before returning 0.80x -> 0.90x (<= 40.3 C)
+    ECO_CPU_DRS_WARM_STATUS = 3,         // Android PowerManager THERMAL_STATUS_SEVERE (>= 3) triggers 0.80x ceiling
+    ECO_CPU_DRS_MID_SCALE_MILLI = 900,   // 0.90x warm ceiling tier
+    ECO_CPU_DRS_MIN_SCALE_MILLI = 800,   // 0.80x hot minimum DRS tier (75% * 0.80 = 60%, never blurry 50%)
+    ECO_CPU_DRS_HOLD_FRAMES = 180,       // >= 180 frames (~6 s at 30 fps) minimum hold between ANY DRS scale switches
+    ECO_CPU_DRS_HOLD_NS_MS = 4000,       // >= 4.0 s wall-clock minimum hold (never > 1 tier switch per 4 seconds)
+    ECO_CPU_DRS_STEP_COOLDOWN_FRAMES = 300, // ~10 s legacy symmetric hold on rt_dynres_tier
     ECO_CPU_GUEST_WORKER_MIN_PRIO = 48,  // Horizon/Switch thread priority >= 48 (lower priority = higher number) pinned off Prime
     ECO_CPU_GUEST_WORKER_MAX_RAM_GB = 10, // apply low-priority guest worker Prime-offload on <10 GB Android devices
 };
@@ -303,6 +310,97 @@ static inline bool eco_cpu_thermal_drs_allow_tier(float cur_scale, float want_sc
     if (held) return false;
     if (last_step_frame) *last_step_frame = now_frame ? now_frame : 1;
     return true;
+}
+
+// p11 Stepped Thermal DRS Ceiling + Anti-Ping-Pong Latch:
+//   TotK's dynamic resolution controller computes its candidate scale float in w23 BEFORE/INDEPENDENTLY of
+//   rt_dynres_tier's stored tier clamp, so passing game_scale straight through rt_dynres_scale() while warm caused
+//   1-frame 1024x576 <-> 1280x717 ping-ponging (bloating RTs from 68 MB to 121 MB and resizing S2NFG every frame).
+//   Instead, LARECOMP_THERMAL_DRS=1 steps a clean thermal ceiling with 1.2 C hysteresis:
+//     - tier 0 (cool < 39.0 C, thermal < 3; cool-back <= 37.8 C): 1.00x
+//     - tier 1 (warm >= 39.0 C, < 41.5 C, thermal < 3; cool-back <= 40.3 C): 0.90x
+//     - tier 2 (hot  >= 41.5 C or thermal >= 3): 0.80x
+//   and enforces BOTH >= 180 frames AND >= 4.0 s wall-clock hold on EVERY scale switch (zero 1-frame ping-pong,
+//   zero RT bloat, zero S2NFG thrashing, and rt_dynres_tier keeps the stored tier stable so TotK never skips scenery).
+typedef struct {
+    int thermal_tier;         // 0 = 1.00x, 1 = 0.90x, 2 = 0.80x
+    float latched_scale;      // currently active output scale (0.0f = uninitialized -> 1.00f)
+    uint64_t last_switch_frame;
+    uint64_t last_switch_ns;
+    bool has_switched;
+} EcoDrsLatch;
+
+static inline void eco_cpu_thermal_drs_latch_reset(EcoDrsLatch *l) {
+    if (!l) return;
+    l->thermal_tier = 0;
+    l->latched_scale = 1.0f;
+    l->last_switch_frame = 0ull;
+    l->last_switch_ns = 0ull;
+    l->has_switched = false;
+}
+
+static inline float eco_cpu_thermal_drs_tier_scale(int tier) {
+    if (tier >= 2) return (float)ECO_CPU_DRS_MIN_SCALE_MILLI / 1000.0f;
+    if (tier == 1) return (float)ECO_CPU_DRS_MID_SCALE_MILLI / 1000.0f;
+    return 1.0f;
+}
+
+// Updates thermal tier 0/1/2 with 1.2 C cool-down hysteresis. Returns the new tier (0, 1, or 2).
+static inline int eco_cpu_thermal_drs_tier_step(bool drs_enabled, int batt_temp_mc, int therm_status, int *tier_io) {
+    if (!drs_enabled) {
+        if (tier_io) *tier_io = 0;
+        return 0;
+    }
+    int cur = tier_io ? *tier_io : 0;
+    if (cur < 0) cur = 0;
+    if (cur > 2) cur = 2;
+    bool hot_trip = (batt_temp_mc >= ECO_CPU_DRS_HOT_TEMP_MC) || (therm_status >= ECO_CPU_DRS_WARM_STATUS);
+    bool warm_trip = (batt_temp_mc >= ECO_CPU_DRS_MID_TEMP_MC);
+    int next = cur;
+    if (hot_trip) {
+        next = 2;
+    } else if (cur == 2) {
+        bool hot_cool = (batt_temp_mc < 0 || batt_temp_mc <= ECO_CPU_DRS_HOT_COOL_MC) &&
+                        (therm_status < 0 || therm_status < ECO_CPU_DRS_WARM_STATUS);
+        if (hot_cool) {
+            bool mid_cool = (batt_temp_mc < 0 || batt_temp_mc <= ECO_CPU_DRS_MID_COOL_MC);
+            next = mid_cool ? 0 : 1;
+        }
+    } else if (warm_trip) {
+        next = 1;
+    } else if (cur == 1) {
+        bool mid_cool = (batt_temp_mc < 0 || batt_temp_mc <= ECO_CPU_DRS_MID_COOL_MC) &&
+                        (therm_status < 0 || therm_status < ECO_CPU_DRS_WARM_STATUS);
+        if (mid_cool) next = 0;
+    }
+    if (tier_io) *tier_io = next;
+    return next;
+}
+
+// Resolves the stabilized output scale for rt_dynres_scale():
+//   - full_dynres (LARECOMP_DYNRES=1): returns game_scale untouched.
+//   - Otherwise locks to the stepped thermal ceiling (1.00x / 0.90x / 0.80x) gated by BOTH >= 180 frames
+//     AND >= 4.0 s wall-clock hold since the previous scale switch (guaranteed <= 1 switch per 4 s, 0 ping-pong).
+static inline float eco_cpu_thermal_drs_resolve_scale(EcoDrsLatch *l, float game_scale, bool full_dynres,
+                                                      uint64_t now_frame, uint64_t now_ns) {
+    if (full_dynres) return game_scale;
+    if (!l) return 1.0f;
+    if (l->latched_scale <= 0.0f) l->latched_scale = 1.0f;
+    float target = eco_cpu_thermal_drs_tier_scale(l->thermal_tier);
+    if (target >= l->latched_scale - 0.0005f && target <= l->latched_scale + 0.0005f)
+        return l->latched_scale;
+    if (l->has_switched) {
+        bool frame_held = (now_frame >= l->last_switch_frame) &&
+                          (now_frame - l->last_switch_frame < (uint64_t)ECO_CPU_DRS_HOLD_FRAMES);
+        bool time_held = (now_ns >= l->last_switch_ns) &&
+                         (now_ns - l->last_switch_ns < (uint64_t)ECO_CPU_DRS_HOLD_NS_MS * 1000000ull);
+        if (frame_held || time_held) return l->latched_scale;
+    }
+    l->latched_scale = target;
+    l->last_switch_frame = now_frame;
+    l->last_switch_ns = now_ns;
+    l->has_switched = true;
+    return l->latched_scale;
 }
 
 // LARECOMP_ECO_GUEST_WORKERS (default 1): keeps low-priority background Switch guest worker threads (prio >= 48)

@@ -3068,6 +3068,7 @@ void vk_font_atlas_capture_on_submit(void) {
 // (or the atlas was already referenced in this submission), guaranteeing zero s->upload time-travel.
 static int g_fa_diag_tex_logged;
 static int g_fa_diag_up_logged;
+static int g_fa_diag_play_logged;
 
 static void font_diag_log_tex(const NvnTexture *t, const TexBackend *b, bool guarded) {
     if (!vk_profile_on() || !t || !b || b->gpu_owned) return;
@@ -3081,10 +3082,17 @@ static void font_diag_log_tex(const NvnTexture *t, const TexBackend *b, bool gua
 }
 
 static void font_diag_log_upload(const char *path, uint32_t bands, uint32_t y0, uint32_t y1, bool same_seq) {
-    if (!vk_profile_on() || g_fa_diag_up_logged >= 10) return;
-    g_fa_diag_up_logged++;
-    LOG("[vk-font-diag] upload path=%s bands=%u y=%u..%u same_seq=%d\n",
-        path ? path : "?", bands, y0, y1, same_seq ? 1 : 0);
+    if (!vk_profile_on()) return;
+    uint64_t pf = renderer_present_count();
+    if (pf < 1000ull) {
+        if (g_fa_diag_up_logged >= 10) return;
+        g_fa_diag_up_logged++;
+    } else {
+        if (g_fa_diag_play_logged >= 24) return;
+        g_fa_diag_play_logged++;
+    }
+    LOG("[vk-font-diag] upload f=%llu path=%s bands=%u y=%u..%u same_seq=%d\n",
+        (unsigned long long)pf, path ? path : "?", bands, y0, y1, same_seq ? 1 : 0);
 }
 
 void vk_font_atlas_apply_flush(void *vpkt) {

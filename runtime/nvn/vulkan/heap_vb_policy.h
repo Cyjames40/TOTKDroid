@@ -2037,7 +2037,9 @@ enum {
     HEAP_UBO_STREAM_MAX_STEP = 2048,
     HEAP_UBO_EPHEMERAL_MAX_STEP = 8192,
     HEAP_UBO_STREAM_STREAK_TRIG = 2,
-    HEAP_UBO_RECENT_SLOTS = 8,
+    HEAP_UBO_RECENT_SETS = 8,
+    HEAP_UBO_RECENT_WAYS = 2,
+    HEAP_UBO_RECENT_SLOTS = HEAP_UBO_RECENT_SETS * HEAP_UBO_RECENT_WAYS,
 };
 
 typedef struct {
@@ -2090,15 +2092,19 @@ typedef struct {
 
 typedef struct {
     uint64_t key;
-    uint8_t valid_mask;
-    uint8_t rr;
+    uint16_t valid_mask;
+    uint8_t rr[HEAP_UBO_RECENT_SETS];
     HeapUboRecentEnt ent[HEAP_UBO_RECENT_SLOTS];
 } HeapUboRecentRing;
+
+static inline uint32_t heap_ubo_recent_set_idx(uint64_t addr) {
+    return (uint32_t)(((addr >> 6) ^ (addr >> 13)) & (uint64_t)(HEAP_UBO_RECENT_SETS - 1));
+}
 
 static inline void heap_ubo_recent_reset(HeapUboRecentRing *r) {
     if (!r) return;
     r->valid_mask = 0u;
-    r->rr = 0u;
+    for (int i = 0; i < HEAP_UBO_RECENT_SETS; i++) r->rr[i] = 0u;
     r->key = 0ull;
 }
 
@@ -2106,11 +2112,12 @@ static inline bool heap_ubo_recent_lookup_ex(const HeapUboRecentRing *r, bool fd
                                              uint32_t pending_seq, uint64_t addr, uint64_t size, bool allow_larger,
                                              uint64_t *out_buf, uint32_t *out_off) {
     if (!r || r->key != active_key || !r->valid_mask) return false;
-    uint8_t m = r->valid_mask;
-    while (m) {
-        int i = __builtin_ctz((unsigned)m);
-        m &= (uint8_t)(m - 1u);
-        const HeapUboRecentEnt *e = &r->ent[i];
+    uint32_t base = heap_ubo_recent_set_idx(addr) * (uint32_t)HEAP_UBO_RECENT_WAYS;
+    uint16_t smask = (uint16_t)((r->valid_mask >> base) & 3u);
+    if (!smask) return false;
+    for (uint32_t w = 0u; w < (uint32_t)HEAP_UBO_RECENT_WAYS; w++) {
+        if (!(smask & (1u << w))) continue;
+        const HeapUboRecentEnt *e = &r->ent[base + w];
         if ((fdedup || e->sub_seq == pending_seq) && e->addr == addr &&
             (e->size == size || (allow_larger && e->size > size))) {
             if (out_buf) *out_buf = e->buf_handle;
@@ -2133,24 +2140,34 @@ static inline void heap_ubo_recent_store(HeapUboRecentRing *r, uint64_t active_k
     if (r->key != active_key) {
         r->key = active_key;
         r->valid_mask = 0u;
-        r->rr = 0u;
+        for (int i = 0; i < HEAP_UBO_RECENT_SETS; i++) r->rr[i] = 0u;
     }
-    uint8_t idx = r->rr & (uint8_t)(HEAP_UBO_RECENT_SLOTS - 1);
-    r->rr = (uint8_t)((idx + 1u) & (uint8_t)(HEAP_UBO_RECENT_SLOTS - 1));
+    uint32_t s = heap_ubo_recent_set_idx(addr);
+    uint32_t base = s * (uint32_t)HEAP_UBO_RECENT_WAYS;
+    uint32_t w = 0u;
+    if (!(r->valid_mask & (uint16_t)(1u << base))) w = 0u;
+    else if (r->ent[base].addr == addr) w = 0u;
+    else if (!(r->valid_mask & (uint16_t)(1u << (base + 1u)))) w = 1u;
+    else if (r->ent[base + 1u].addr == addr) w = 1u;
+    else {
+        w = r->rr[s] & 1u;
+        r->rr[s] = (uint8_t)(w ^ 1u);
+    }
+    uint32_t idx = base + w;
     r->ent[idx] = (HeapUboRecentEnt){
         .addr = addr, .buf_handle = buf_handle, .size = size, .off = off, .sub_seq = pending_seq,
     };
-    r->valid_mask |= (uint8_t)(1u << idx);
+    r->valid_mask |= (uint16_t)(1u << idx);
 }
 
 static inline void heap_ubo_recent_invalidate_range(HeapUboRecentRing *r, uint64_t lo, uint64_t hi) {
     if (!r || !r->valid_mask || hi <= lo) return;
-    uint8_t m = r->valid_mask;
+    uint16_t m = r->valid_mask;
     while (m) {
         int i = __builtin_ctz((unsigned)m);
-        m &= (uint8_t)(m - 1u);
+        m &= (uint16_t)(m - 1u);
         if (heap_ubo_range_overlaps(r->ent[i].addr, r->ent[i].size, lo, hi))
-            r->valid_mask &= (uint8_t)~(1u << i);
+            r->valid_mask &= (uint16_t)~(1u << i);
     }
 }
 
@@ -3168,21 +3185,45 @@ static inline bool heap_vb_direct_allow_synclag(bool sync_lag, bool is_ui_2d, ui
     return true;
 }
 
-// 9c. Async present-tail translation sync (LARECOMP_ASYNC_PRESENT_SYNC, default 1) & once-per-frame font scan:
-//     - Eliminates the VK_ASYNC=1 ahead=1 Frame N vs Frame N+1 UI/text guest-RAM race WITHOUT rewriting any
-//       UBO/VB command-list pointers (0% risk of 3D/post-process/title-screen background flickering): waits only
-//       for Frame N's final REQ_EXEC CPU translation at vk_async_present() (NOT REQ_PRESENT, NOT GPU fence,
-//       and without bumping g_async_waiters so coalescing/fence flush counts stay optimal).
-//     - Gates game-thread 8 MB font-atlas capture to once per frame (on UI/RS_OUT submit), eliminating game-thread
-//       starvation from 10-15x/frame full-atlas scans.
+// 9c. Async present-tail translation sync (LARECOMP_ASYNC_PRESENT_SYNC, default 0 in p11) & UI font capture gating:
+//     - Default 0 keeps full async parallelism active (p10 logs confirmed ASYNC_PRESENT_SYNC=0 cuts game_wait
+//       from 1,014-1,696 ms to 150-455 ms and restores 27.9-30.1 fps on 250k-316k draws; =1 remains opt-in).
+//     - UI font-atlas capture runs ONLY on UI-targeted lists (HEAP_UI_RT_OUT or HEAP_UI_RT_OFFSCREEN_LDR, or a
+//       continuation list that draws before its first CMD_SET_RENDER_TARGETS while prev_rt_ui is active), and
+//       resets prev_rt_ui at present so Frame N's UI target never triggers a premature capture on Frame N+1's
+//       first 3D pass. Allows up to HEAP_FONT_CAPTURE_MAX_PER_FRAME UI lists per frame so offscreen UI layout
+//       caches and secondary HUD/banner lists never miss freshly rasterized glyphs.
+enum {
+    HEAP_FONT_CAPTURE_MAX_PER_FRAME = 4u,
+};
+
 static inline bool heap_async_present_sync_env_on(const char *env_val) {
-    if (!env_val || !*env_val) return true;
+    if (!env_val || !*env_val) return false;
     return atoi(env_val) != 0;
 }
 
 static inline bool heap_font_capture_per_frame_env_on(const char *env_val) {
     if (!env_val || !*env_val) return true;
     return atoi(env_val) != 0;
+}
+
+static inline bool heap_font_capture_should_run(bool no_copy, bool has_draw, bool has_ui_rt,
+                                                bool draw_before_rt, bool prev_rt_ui,
+                                                bool cap_per_frame, uint64_t fgen,
+                                                uint64_t cap_gen, uint32_t cap_count) {
+    if (!no_copy && !has_draw) return false;
+    bool ui_target = no_copy || has_ui_rt || (prev_rt_ui && draw_before_rt);
+    if (!ui_target) return false;
+    if (!cap_per_frame) return true;
+    if (cap_gen != fgen) return true;
+    return cap_count < (uint32_t)HEAP_FONT_CAPTURE_MAX_PER_FRAME;
+}
+
+// Diagnostic synclag override (LARECOMP_SYNCLAG takes precedence over legacy LARECOMP_SYNC_LAG; unset -> -1 = use setting):
+static inline int heap_synclag_env_override(const char *synclag_env, const char *sync_lag_env) {
+    if (synclag_env && *synclag_env) return atoi(synclag_env);
+    if (sync_lag_env && *sync_lag_env) return atoi(sync_lag_env);
+    return -1;
 }
 
 // Strict LDR UI/2D target classification (used for synclag UI VB/IB ring copy & UI/RS_OUT font-capture trigger):
