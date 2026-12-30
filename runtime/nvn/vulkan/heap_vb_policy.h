@@ -16,7 +16,7 @@ enum {
     HEAP_VC_BUDGET_DEFAULT_MB = 768,
     HEAP_PLACED_LOW_RAM_THRESH_GB = 10,   // matches alias_memory.c (< 10 GB disables vk_vamm)
     HEAP_PROG_KEEP_DEFAULT = 1000,        // legacy Mali / low-RAM copy-mode program cap
-    HEAP_PROG_KEEP_PLACED = 800,          // placed-heap default: bounds shader module/layout RSS on 8 GB S22
+    HEAP_PROG_KEEP_PLACED = 1000,         // placed-heap default: keeps active combat/UI/hit-flash programs warm on 8 GB S22
     HEAP_RING_CHUNK_DEFAULT_MB = 64,      // normal transient ring chunk size
     HEAP_RING_CHUNK_TIGHT_MB = 16,        // transient ring chunk size on low-RAM or <10 GB GPU-placed heap (avoids +192 MB bursts)
     HEAP_RING_KEEP_DEFAULT = 4,           // normal transient ring kept chunk count
@@ -57,7 +57,7 @@ enum {
     HEAP_FONT_ATLAS_HEIGHT = 4096,        // TotK's primary dynamic CPU-written 2D R8 font glyph atlas height
     HEAP_FONT_ATLAS_SLICES = 16,          // 16 slices hashed in parallel on every bound frame
     HEAP_FONT_ATLAS_FULL_UPLOAD_MAX_BYTES = (8 << 20), // <= 8 MB guarded glyph atlases use full verified upload on change
-    HEAP_PIPE_KEEP_PLACED_8GB = 1700,     // default graphics pipeline cap on <10 GB placed-heap (+128 burst slack)
+    HEAP_PIPE_KEEP_PLACED_8GB = 2400,     // default graphics pipeline cap on <10 GB placed-heap (+128 burst slack; keeps combat/Link/UI warm)
     HEAP_PIPE_KEEP_LOW_RAM = 1500,        // legacy non-placed low-RAM / non-Adreno graphics pipeline cap
     HEAP_PIPE_BURST_SLACK = 128,          // overshoot above pipe_keep that triggers immediate burst LRU pruning
     HEAP_PIPE_EVICT_SLICE_MAX = 32,       // max unused VkPipelines destroyed per frame during normal time-sliced pruning (0 = uncapped on OOM)
@@ -3168,26 +3168,95 @@ static inline bool heap_vb_direct_allow_synclag(bool sync_lag, bool is_ui_2d, ui
     return true;
 }
 
-// 9c. Async submit-time UI/2D snapshot toggle (LARECOMP_ASYNC_UI_SNAP, default 1):
-//     Snapshots UI/2D UBOs (<= 64 KB), VBs/IBs (<= 256 KB), and deferred texture handles on the game thread at
-//     nvnQueueSubmitCommands() so LARECOMP_VK_ASYNC=1 has zero 1-frame-ahead guest-RAM races on UI/text draws.
-enum {
-    HEAP_ASYNC_UI_UBO_MAX_BYTES = 64u << 10,
-    HEAP_ASYNC_UI_VB_MAX_BYTES = 256u << 10,
-    HEAP_ASYNC_UI_LIST_MAX_BYTES = 4u << 20,
-    HEAP_DYN_TEX_SNAP_MAX_BYTES = 512u << 10,
-};
-
-static inline bool heap_async_ui_snap_env_on(const char *env_val) {
+// 9c. Async present-tail translation sync (LARECOMP_ASYNC_PRESENT_SYNC, default 1) & once-per-frame font scan:
+//     - Eliminates the VK_ASYNC=1 ahead=1 Frame N vs Frame N+1 UI/text guest-RAM race WITHOUT rewriting any
+//       UBO/VB command-list pointers (0% risk of 3D/post-process/title-screen background flickering): waits only
+//       for Frame N's final REQ_EXEC CPU translation at vk_async_present() (NOT REQ_PRESENT, NOT GPU fence,
+//       and without bumping g_async_waiters so coalescing/fence flush counts stay optimal).
+//     - Gates game-thread 8 MB font-atlas capture to once per frame (on UI/RS_OUT submit), eliminating game-thread
+//       starvation from 10-15x/frame full-atlas scans.
+static inline bool heap_async_present_sync_env_on(const char *env_val) {
     if (!env_val || !*env_val) return true;
     return atoi(env_val) != 0;
 }
 
-// 9d. Smooth periodic full-hash pacing on tight placed-heap RAM:
+static inline bool heap_font_capture_per_frame_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+// Strict LDR UI/2D target classification (used for synclag UI VB/IB ring copy & UI/RS_OUT font-capture trigger):
+enum {
+    HEAP_UI_RT_NONE = 0,
+    HEAP_UI_RT_OUT = 1,            // Full-res LDR RS_OUT / DISPLAY / presented target (>= 1280x720)
+    HEAP_UI_RT_OFFSCREEN_LDR = 2,  // Offscreen single-mip single-layer 2D LDR RS_NONE UI layout target
+};
+
+// True only for 8-bit LDR UNORM/SRGB color formats used by UI/HUD/swapchain/text layout targets.
+// Explicitly rejects HDR/float formats (0x3F B10G11R11_UFLOAT, 0x29 RGBA16F, R16F/R32F, depth, BC/ASTC).
+static inline bool heap_tex_is_ldr_ui_format(uint32_t nvn_fmt) {
+    return nvn_fmt == 0x25u || nvn_fmt == 0x38u || nvn_fmt == 0x37u || nvn_fmt == 0x19u ||
+           nvn_fmt == 0x01u || nvn_fmt == 0x0Du;
+}
+
+static inline uint8_t heap_async_ui_rt_kind(uint32_t ncolor, uint8_t target, uint32_t nvn_fmt, uint32_t flags,
+                                            uint32_t width, uint32_t height, uint32_t depth, uint32_t layers,
+                                            uint32_t levels, uint32_t samples, uint8_t rs_group, bool presented) {
+    if (ncolor != 1u || target != 1u || depth > 1u || layers > 1u || samples > 1u) return HEAP_UI_RT_NONE;
+    if (!heap_tex_is_ldr_ui_format(nvn_fmt)) return HEAP_UI_RT_NONE;
+    if (rs_group == 1u) return HEAP_UI_RT_NONE;  // RS_SCENE (3D world / post-process)
+    bool is_display_out = ((flags & 1u) != 0u) || presented || (rs_group == 2u && width >= 1280u && height >= 720u);
+    if (is_display_out) return HEAP_UI_RT_OUT;
+    if (rs_group == 0u && levels <= 1u && width >= 32u && height >= 16u) return HEAP_UI_RT_OFFSCREEN_LDR;
+    return HEAP_UI_RT_NONE;
+}
+
+// 9c2. Pipeline eviction active-floor & mid-session evicted-rebuild sync policy:
+//      - Non-OOM pruning NEVER runs pass 4 (age == 0), protecting all pipelines used within the last 15 s
+//        even during burst-LRU drains (prevents evicting Link/world pipelines drawn frames ago).
+//      - OOM pruning keeps a 32-submission guard on pass 4 (up from 4) to protect active frames first.
+//      - Any previously-compiled pipeline destroyed by pipe_evict() (or belonging to a prog_evict()-freed program)
+//        already has its binary warm in VkPipelineCache (g_vk.pcache) and rebuilds synchronously (~0.2 ms)
+//        instead of queueing async and skipping draws (eliminates mid-session Link disappearing).
+enum {
+    HEAP_PIPE_EVICT_NON_OOM_PASSES = 4,
+    HEAP_PIPE_EVICT_OOM_PASSES = 5,
+    HEAP_PIPE_EVICT_OOM_SEQ_GUARD = 32,
+};
+
+static inline int heap_pipe_evict_pass_count(bool oom) {
+    return oom ? HEAP_PIPE_EVICT_OOM_PASSES : HEAP_PIPE_EVICT_NON_OOM_PASSES;
+}
+
+static inline uint32_t heap_pipe_evict_pass_age_s(int pass) {
+    static const uint32_t ages[5] = {180u, 60u, 30u, 15u, 0u};
+    if (pass < 0) return ages[0];
+    if (pass >= 5) return 0u;
+    return ages[pass];
+}
+
+static inline bool heap_pipe_should_rebuild_sync(bool was_evicted, bool is_stuck) {
+    return was_evicted && !is_stuck;
+}
+
+// 9d. Smooth periodic & dynamic full-hash pacing on tight placed-heap RAM:
 //     - Page-write-tracked textures (ALIAS_BASE, ch == 0) skip redundant periodic full hashes on placed_tight_ram
 //       just like low_ram (explicit LARECOMP_TEX_PERIODIC=1 overrides).
 //     - Untracked textures (HEAP_BASE) pace periodic full hashes at 1 MB/frame every 300 frames (instead of
 //       4 MB/frame every 120 frames) and allow at most one >budget huge-texture periodic hash every 8 frames.
+//     - Untracked b->dynamic textures >= 256 KB enter progressive calm sampling after 4 consecutive unchanged
+//       full hashes (16 for non-font linear textures), scaling full-check intervals 4 -> 12/16 -> 30/45 -> 60/120/180
+//       frames while still running O(1) sample verification every frame and immediately bypassing on WriteTexels /
+//       FlushTexels / page-write dirty marks. Eliminates 1 GB/2s wasted unchanged full-hash storms.
+enum {
+    HEAP_TEX_DYN_CALM_MIN_BYTES = 256u << 10,
+    HEAP_TEX_DYN_CALM_RUN = 4u,
+    HEAP_TEX_HUGE_CALM_RUN = 2u,
+    HEAP_TEX_DYN_CALM_LIN_RUN = 16u,
+    HEAP_TEX_SNAP_SLOTS = 16u,
+    HEAP_TEX_SNAP_MAX_BYTES = 256u << 10,
+};
+
 static inline bool heap_tex_periodic_enabled(bool low_ram, bool placed_tight_ram, const char *env_val) {
     if (env_val && *env_val) return atoi(env_val) != 0;
     return !low_ram && !placed_tight_ram;
@@ -3209,6 +3278,56 @@ static inline bool heap_tex_periodic_due(bool font_atlas, uint64_t frame, uint64
     if (font_atlas) return false;
     uint64_t interval = heap_tex_periodic_interval_frames(placed_tight_ram);
     if (frame < full_frame || frame - full_frame < interval) return false;
+    if (avail_budget >= total) return true;
+    if (avail_budget == frame_cap && total > frame_cap) {
+        if (!placed_tight_ram || !last_huge_frame || frame < last_huge_frame || frame - last_huge_frame >= 8ull) {
+            if (out_used_huge) *out_used_huge = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Progressive calm stride (in frames) for an untracked dynamic texture >= 256 KB.
+// Returns 1 when calm should NOT skip (too small, too recently changed, or dyn_every <= 1).
+// Huge >= 8 MB textures (e.g. 5120x5120 17.4 MB terrain/world atlases) calm after 2 unchanged checks and scale
+// up to 300 frames (~10 s on placed_tight_ram) while still running O(1) sample verification every frame and
+// bypassing immediately on WriteTexels / FlushTexels / page-write dirty marks.
+static inline uint64_t heap_tex_dyn_calm_stride(uint64_t total, uint32_t same_run, uint32_t dyn_every,
+                                                bool is_lin_dyn, bool calm_linear, bool has_huge_bands,
+                                                bool placed_tight_ram) {
+    (void)has_huge_bands;
+    if (dyn_every <= 1u || total < (uint64_t)HEAP_TEX_DYN_CALM_MIN_BYTES) return 1ull;
+    if (is_lin_dyn && !calm_linear) {
+        if (same_run < (uint32_t)HEAP_TEX_DYN_CALM_LIN_RUN) return 1ull;
+        uint64_t s = (uint64_t)dyn_every * 2ull;
+        if (same_run >= 32u) s = (uint64_t)dyn_every * 4ull;
+        return s > 16ull ? 16ull : s;
+    }
+    bool huge = total >= (uint64_t)HEAP_TEX_HUGE_PARTIAL_MIN_BYTES;
+    if (huge) {
+        if (same_run < (uint32_t)HEAP_TEX_HUGE_CALM_RUN) return 1ull;
+        if (same_run < 4u) return 12ull;
+        if (same_run < 8u) return 30ull;
+        if (same_run < 16u) return placed_tight_ram ? 90ull : 60ull;
+        return placed_tight_ram ? 300ull : 180ull;
+    }
+    if (same_run < (uint32_t)HEAP_TEX_DYN_CALM_RUN) return 1ull;
+    if (same_run < 8u) return (uint64_t)dyn_every;
+    if (same_run < 16u) return (uint64_t)dyn_every * (placed_tight_ram ? 4ull : 3ull);
+    if (same_run < 32u) return placed_tight_ram ? 45ull : 30ull;
+    return placed_tight_ram ? 120ull : 60ull;
+}
+
+// Budget gate for settled calm dynamic textures (same_run >= 8 for >= 8 MB huge textures, >= 16 otherwise)
+// so multiple huge calm textures never pile up and spike a single frame when their calm_stride ticks align.
+static inline bool heap_tex_calm_budget_allow(uint32_t same_run, uint64_t frame, uint64_t total,
+                                              uint64_t avail_budget, uint64_t frame_cap,
+                                              uint64_t last_huge_frame, bool placed_tight_ram,
+                                              bool *out_used_huge) {
+    if (out_used_huge) *out_used_huge = false;
+    uint32_t min_run = total >= (uint64_t)HEAP_TEX_HUGE_PARTIAL_MIN_BYTES ? 8u : 16u;
+    if (same_run < min_run) return true;
     if (avail_budget >= total) return true;
     if (avail_budget == frame_cap && total > frame_cap) {
         if (!placed_tight_ram || !last_huge_frame || frame < last_huge_frame || frame - last_huge_frame >= 8ull) {

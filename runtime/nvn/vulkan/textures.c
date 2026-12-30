@@ -563,12 +563,22 @@ static uint8_t tex_scale_group(const NvnTexture *t) {
     return RS_SCENE;
 }
 
+uint8_t vk_tex_ui_snap_kind(uint32_t ncolor, const NvnTexture *t0) {
+    if (ncolor != 1u || !t0) return HEAP_UI_RT_NONE;
+    const TexBackend *b = (const TexBackend *)__atomic_load_n(&t0->backend, __ATOMIC_ACQUIRE);
+    uint8_t rsg = b ? b->rs_group : tex_scale_group(t0);
+    bool presented = b ? b->presented : false;
+    uint32_t levels = t0->layout.levels ? t0->layout.levels : (t0->levels ? t0->levels : 1u);
+    uint32_t layers = t0->layout.layers ? t0->layout.layers : 1u;
+    uint32_t depth = t0->depth ? t0->depth : 1u;
+    uint32_t samples = t0->samples ? t0->samples : 1u;
+    return heap_async_ui_rt_kind(ncolor, t0->target, t0->format, t0->flags,
+                                 t0->width, t0->height, depth, layers, levels, samples,
+                                 rsg, presented);
+}
+
 bool vk_tex_is_ui_out_target(const NvnTexture *t) {
-    if (!t) return false;
-    if (t->flags & 1u) return true;  // NVN_TEXTURE_FLAGS_DISPLAY
-    if (tex_scale_group(t) == RS_OUT) return true;
-    const TexBackend *b = (const TexBackend *)__atomic_load_n(&t->backend, __ATOMIC_ACQUIRE);
-    return b && (b->rs_group == RS_OUT || b->presented);
+    return vk_tex_ui_snap_kind(1u, t) == HEAP_UI_RT_OUT;
 }
 
 bool renderer_texture_first_write(NvnTexture *t) {
@@ -681,7 +691,7 @@ static uint64_t g_tex_menu_exit_frame;  // written atomically on menu/quick-swit
 //   g_fa_snap_mu (game-thread only; NEVER acquired by render thread)
 //     -> g_fa_mu (tiny metadata lock; NEVER calls push()/vk_async_*)
 //     -> async p_lock -> q_lock (after g_fa_mu is released)
-enum { FONT_ATLAS_REG_MAX = 16, DYN_TEX_REG_MAX = 32 };
+enum { FONT_ATLAS_REG_MAX = 16 };
 typedef struct {
     NvnTexture *t;
     TexBackend *b;
@@ -696,26 +706,11 @@ typedef struct {
     uint32_t nbands;
     uint64_t band_hash[HEAP_FONT_ATLAS_BANDS];
 } FontAtlasSnapState;
-typedef struct {
-    NvnTexture *t;
-    TexBackend *b;
-    uint64_t addr, total;
-    uint64_t reg_gen;
-    uint64_t seed_hash;
-} DynTexReg;
-typedef struct {
-    TexBackend *b;
-    uint64_t reg_gen;
-    uint64_t data_hash;
-} DynTexSnapState;
 static pthread_mutex_t g_fa_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_fa_snap_mu = PTHREAD_MUTEX_INITIALIZER;
 static FontAtlasReg g_fa_reg[FONT_ATLAS_REG_MAX];
 static FontAtlasSnapState g_fa_snap[FONT_ATLAS_REG_MAX];
 static int g_fa_nreg;
-static DynTexReg g_dyn_reg[DYN_TEX_REG_MAX];
-static DynTexSnapState g_dyn_snap[DYN_TEX_REG_MAX];
-static int g_dyn_nreg;
 static uint64_t g_fa_reg_gen = 1;
 static uint64_t g_tex_list_gen = 1;
 static __thread int g_fa_batch_depth;
@@ -723,8 +718,7 @@ static __thread bool g_fa_batch_captured;
 
 void vk_font_atlas_on_list_begin(uint64_t list_gen) { g_tex_list_gen = list_gen ? list_gen : 1ull; }
 bool vk_font_atlas_has_active(void) {
-    return __atomic_load_n(&g_fa_nreg, __ATOMIC_ACQUIRE) > 0 ||
-           __atomic_load_n(&g_dyn_nreg, __ATOMIC_ACQUIRE) > 0;
+    return __atomic_load_n(&g_fa_nreg, __ATOMIC_ACQUIRE) > 0;
 }
 void vk_font_atlas_submit_begin(void) {
     if (g_fa_batch_depth++ == 0) g_fa_batch_captured = false;
@@ -763,53 +757,17 @@ static void font_atlas_register(NvnTexture *t, TexBackend *b, const LevelLayout 
     pthread_mutex_unlock(&g_fa_mu);
 }
 
-static void dyn_tex_register(NvnTexture *t, TexBackend *b, uint64_t total, uint64_t seed_hash) {
-    if (!t || !b || !t->addr || !total || total > (uint64_t)HEAP_DYN_TEX_SNAP_MAX_BYTES) return;
-    if (b->gpu_owned || b->font_atlas_registered) return;
-    pthread_mutex_lock(&g_fa_mu);
-    int slot = -1;
-    for (int i = 0; i < g_dyn_nreg; i++) {
-        if (g_dyn_reg[i].b == b) { slot = i; break; }
-    }
-    if (slot < 0 && g_dyn_nreg < DYN_TEX_REG_MAX) slot = g_dyn_nreg++;
-    if (slot >= 0) {
-        DynTexReg *r = &g_dyn_reg[slot];
-        r->t = t;
-        r->b = b;
-        r->addr = t->addr;
-        r->total = total;
-        r->reg_gen = ++g_fa_reg_gen;
-        r->seed_hash = seed_hash;
-        b->dyn_tex_registered = 1;
-        __atomic_store_n(&g_dyn_nreg, g_dyn_nreg, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&g_fa_mu);
-}
-
 static void font_atlas_unregister(TexBackend *b) {
-    if (!b || (!b->font_atlas_registered && !b->dyn_tex_registered)) return;
+    if (!b || !b->font_atlas_registered) return;
     pthread_mutex_lock(&g_fa_mu);
-    if (b->font_atlas_registered) {
-        for (int i = 0; i < g_fa_nreg; i++) {
-            if (g_fa_reg[i].b == b) {
-                g_fa_reg[i] = g_fa_reg[--g_fa_nreg];
-                break;
-            }
+    for (int i = 0; i < g_fa_nreg; i++) {
+        if (g_fa_reg[i].b == b) {
+            g_fa_reg[i] = g_fa_reg[--g_fa_nreg];
+            break;
         }
-        b->font_atlas_registered = 0;
-        __atomic_store_n(&g_fa_nreg, g_fa_nreg, __ATOMIC_RELEASE);
     }
-    if (b->dyn_tex_registered) {
-        for (int i = 0; i < g_dyn_nreg; i++) {
-            if (g_dyn_reg[i].b == b) {
-                g_dyn_reg[i] = g_dyn_reg[--g_dyn_nreg];
-                break;
-            }
-        }
-        b->dyn_tex_registered = 0;
-        __atomic_store_n(&b->dyn_snap_hooked, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_dyn_nreg, g_dyn_nreg, __ATOMIC_RELEASE);
-    }
+    b->font_atlas_registered = 0;
+    __atomic_store_n(&g_fa_nreg, g_fa_nreg, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_fa_mu);
 }
 
@@ -2123,13 +2081,10 @@ void vk_textures_reset(void) {
     g_tex_evict_low_yield_streak = 0;
     pthread_mutex_lock(&g_fa_mu);
     g_fa_nreg = 0;
-    g_dyn_nreg = 0;
     __atomic_store_n(&g_fa_nreg, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_dyn_nreg, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_fa_mu);
     pthread_mutex_lock(&g_fa_snap_mu);
     memset(g_fa_snap, 0, sizeof g_fa_snap);
-    memset(g_dyn_snap, 0, sizeof g_dyn_snap);
     pthread_mutex_unlock(&g_fa_snap_mu);
     g_tex_evict_draining = false;
     g_tex_evict_slice_frame = 0;
@@ -2360,18 +2315,18 @@ static void texture_scratch_trim(bool force) {
     upload_scratch_size = 0;
 }
 
-// Exact comparisons replace repeated hashing for stable dynamic textures without relying on page tracking.
-// At most eight 1 MB snapshots. The hash tag prevents reuse after an upload bypassed this cache.
+// Exact comparisons replace repeated hashing for small stable dynamic textures without relying on page tracking.
+// 16 slots capped at 256 KB each (<= 4 MB worst case; >= 256 KB uses zero-RAM progressive calm sampling).
 typedef struct { TexBackend *owner; uint64_t hash, size; uint8_t *bytes; } TextureSnapshot;
-static TextureSnapshot texture_snapshots[8];
+static TextureSnapshot texture_snapshots[HEAP_TEX_SNAP_SLOTS];
 static void texture_snapshot_forget(TexBackend *b) {
-    for (int i = 0; i < 8; i++) if (texture_snapshots[i].owner == b) texture_snapshots[i].owner = NULL;
+    for (uint32_t i = 0; i < (uint32_t)HEAP_TEX_SNAP_SLOTS; i++) if (texture_snapshots[i].owner == b) texture_snapshots[i].owner = NULL;
 }
 static bool texture_unchanged(TexBackend *b, const uint8_t *mem, uint64_t size) {
     static int enabled = -1;
     if (enabled < 0) { const char *e = getenv("LARECOMP_TEX_SNAPSHOTS"); enabled = !e || atoi(e) != 0; }
-    if (!enabled || !size || size > (1u << 20)) return false;
-    TextureSnapshot *e = &texture_snapshots[((uintptr_t)b >> 6) & 7];
+    if (!enabled || !size || size > (uint64_t)HEAP_TEX_SNAP_MAX_BYTES) return false;
+    TextureSnapshot *e = &texture_snapshots[((uintptr_t)b >> 6) & (HEAP_TEX_SNAP_SLOTS - 1u)];
     {   // LARECOMP_LOG_TEX_SNAP=1 (diagnosis): every 2 s, the snapshot compares - same, changed, or the slot another's
         static int on = -1;
         static uint64_t n_same, n_changed, n_other, bytes, last;
@@ -2958,8 +2913,6 @@ static void upload_texture_levels_from_mem(NvnTexture *t, TexBackend *b, const u
 typedef struct {
     NvnTexture *t;
     uint32_t y0, rh, row, wb, w;
-    uint8_t kind;  // 0 = guarded linear font atlas row span, 1 = small dynamic CPU texture raw bytes
-    uint64_t total, data_hash;
     uint8_t data[];
 } FontFlushPkt;
 
@@ -2986,26 +2939,6 @@ static FontAtlasSnapState *font_atlas_snap_slot_locked(const FontAtlasReg *reg) 
     return &g_fa_snap[slot];
 }
 
-static DynTexSnapState *dyn_tex_snap_slot_locked(const DynTexReg *reg) {
-    if (!reg || !reg->b || !reg->total) return NULL;
-    int free_i = -1;
-    for (int i = 0; i < DYN_TEX_REG_MAX; i++) {
-        if (g_dyn_snap[i].b == reg->b) {
-            if (g_dyn_snap[i].reg_gen != reg->reg_gen) {
-                g_dyn_snap[i].reg_gen = reg->reg_gen;
-                g_dyn_snap[i].data_hash = reg->seed_hash;
-            }
-            return &g_dyn_snap[i];
-        }
-        if (free_i < 0 && !g_dyn_snap[i].b) free_i = i;
-    }
-    int slot = free_i >= 0 ? free_i : 0;
-    g_dyn_snap[slot].b = reg->b;
-    g_dyn_snap[slot].reg_gen = reg->reg_gen;
-    g_dyn_snap[slot].data_hash = reg->seed_hash;
-    return &g_dyn_snap[slot];
-}
-
 static FontFlushPkt *font_atlas_build_rows_pkt_locked(const FontAtlasReg *reg, FontAtlasSnapState *snap,
                                                       uint32_t y0, uint32_t rh, const char *src_tag) {
     if (!reg || !reg->t || !reg->b || !reg->addr || !reg->row || !reg->height || !rh) return NULL;
@@ -3020,9 +2953,6 @@ static FontFlushPkt *font_atlas_build_rows_pkt_locked(const FontAtlasReg *reg, F
     pkt->row = reg->row;
     pkt->wb = reg->wb;
     pkt->w = reg->width;
-    pkt->kind = 0;
-    pkt->total = copy_sz;
-    pkt->data_hash = 0;
     const uint8_t *src = (const uint8_t *)(uintptr_t)(reg->addr + reg->l0_off);
     if (reg->stride == (uint64_t)reg->row) {
         memcpy(pkt->data, src + (uint64_t)y0 * reg->stride, copy_sz);
@@ -3044,29 +2974,6 @@ static FontFlushPkt *font_atlas_build_rows_pkt_locked(const FontAtlasReg *reg, F
     if (!__atomic_exchange_n(&reg->b->font_flush_hooked, 1, __ATOMIC_ACQ_REL)) {
         LOG("[vk] glyph atlas submit-snapshot active (%s, 100%% all-row NEON, 64 dirty-bands): %ux%u fmt=0x%x flags=0x%x\n",
             src_tag ? src_tag : "submit", reg->t->width, reg->t->height, reg->t->format, reg->t->flags);
-    }
-    return pkt;
-}
-
-static FontFlushPkt *dyn_tex_build_pkt_locked(const DynTexReg *reg, DynTexSnapState *snap, const char *src_tag) {
-    if (!reg || !reg->t || !reg->b || !reg->addr || !reg->total || reg->total > (uint64_t)HEAP_DYN_TEX_SNAP_MAX_BYTES)
-        return NULL;
-    FontFlushPkt *pkt = malloc(sizeof(FontFlushPkt) + (size_t)reg->total);
-    if (!pkt) return NULL;
-    pkt->t = reg->t;
-    pkt->y0 = pkt->rh = pkt->row = pkt->wb = pkt->w = 0;
-    pkt->kind = 1;
-    pkt->total = reg->total;
-    memcpy(pkt->data, (const uint8_t *)(uintptr_t)reg->addr, (size_t)reg->total);
-    uint64_t h = tex_hash_full(pkt->data, reg->total);
-    pkt->data_hash = h;
-    if (snap) snap->data_hash = h;
-    if (!__atomic_exchange_n(&reg->b->dyn_snap_hooked, 1, __ATOMIC_ACQ_REL)) {
-        static int nlog;
-        if (nlog++ < 12)
-            LOG("[vk] small dynamic tex submit-snapshot active (%s): %ux%u fmt=0x%x flags=0x%x (%llu KB)\n",
-                src_tag ? src_tag : "submit", reg->t->width, reg->t->height, reg->t->format, reg->t->flags,
-                (unsigned long long)((reg->total + 1023ull) >> 10));
     }
     return pkt;
 }
@@ -3093,7 +3000,7 @@ static bool font_atlas_queue_flush_rows_locked(const FontAtlasReg *reg, FontAtla
     return font_atlas_emit_pkt(pkt);
 }
 
-// Game-thread submit-time 100%-all-row NEON diff + small dynamic CPU-texture snapshot collection:
+// Game-thread submit-time 100%-all-row NEON diff for guarded linear glyph atlases:
 // Returns collected FontFlushPkt* entries in out_pkts[] (up to max_pkts) so vk_async_execute() can push all
 // REQ_TEXFLUSH packets + REQ_EXEC atomically under p_lock without cross-thread interleaving.
 int vk_font_atlas_capture_collect(void **out_pkts, int max_pkts) {
@@ -3102,15 +3009,11 @@ int vk_font_atlas_capture_collect(void **out_pkts, int max_pkts) {
     int nout = 0;
     pthread_mutex_lock(&g_fa_snap_mu);
     FontAtlasReg regs[FONT_ATLAS_REG_MAX];
-    DynTexReg dregs[DYN_TEX_REG_MAX];
-    int nreg = 0, ndreg = 0;
+    int nreg = 0;
     pthread_mutex_lock(&g_fa_mu);
     nreg = g_fa_nreg;
     if (nreg > FONT_ATLAS_REG_MAX) nreg = FONT_ATLAS_REG_MAX;
     for (int i = 0; i < nreg; i++) regs[i] = g_fa_reg[i];
-    ndreg = g_dyn_nreg;
-    if (ndreg > DYN_TEX_REG_MAX) ndreg = DYN_TEX_REG_MAX;
-    for (int i = 0; i < ndreg; i++) dregs[i] = g_dyn_reg[i];
     pthread_mutex_unlock(&g_fa_mu);
 
     // Prune any stale snapshot entries whose TexBackend is no longer registered.
@@ -3121,14 +3024,6 @@ int vk_font_atlas_capture_collect(void **out_pkts, int max_pkts) {
             if (regs[i].b == g_fa_snap[s].b) { alive = true; break; }
         }
         if (!alive) g_fa_snap[s].b = NULL;
-    }
-    for (int s = 0; s < DYN_TEX_REG_MAX; s++) {
-        if (!g_dyn_snap[s].b) continue;
-        bool alive = false;
-        for (int i = 0; i < ndreg; i++) {
-            if (dregs[i].b == g_dyn_snap[s].b) { alive = true; break; }
-        }
-        if (!alive) g_dyn_snap[s].b = NULL;
     }
 
     for (int i = 0; i < nreg; i++) {
@@ -3156,22 +3051,6 @@ int vk_font_atlas_capture_collect(void **out_pkts, int max_pkts) {
             if (out_pkts && nout < max_pkts) out_pkts[nout++] = pkt;
             else font_atlas_emit_pkt(pkt);
         }
-    }
-    for (int i = 0; i < ndreg; i++) {
-        const DynTexReg *reg = &dregs[i];
-        if (!reg->t || !reg->b || !reg->addr || !reg->total || reg->b->gpu_owned) continue;
-        DynTexSnapState *snap = dyn_tex_snap_slot_locked(reg);
-        if (!snap) continue;
-        const uint8_t *src = (const uint8_t *)(uintptr_t)reg->addr;
-        uint64_t cur_h = tex_hash_full(src, reg->total);
-        if (cur_h == snap->data_hash) {
-            __atomic_store_n(&reg->b->dyn_snap_hooked, 1, __ATOMIC_RELEASE);
-            continue;
-        }
-        FontFlushPkt *pkt = dyn_tex_build_pkt_locked(reg, snap, "submit");
-        if (!pkt) continue;
-        if (out_pkts && nout < max_pkts) out_pkts[nout++] = pkt;
-        else font_atlas_emit_pkt(pkt);
     }
     if (g_fa_batch_depth > 0) g_fa_batch_captured = true;
     pthread_mutex_unlock(&g_fa_snap_mu);
@@ -3225,51 +3104,6 @@ void vk_font_atlas_apply_flush(void *vpkt) {
     }
     if (!b->uploaded) {
         __atomic_store_n(&b->validated_frame, 0ull, __ATOMIC_RELEASE);
-        free(pkt);
-        if (p2_t0) {
-            uint64_t dt = vk_profile_ticks_now() - p2_t0;
-            vk_profile_add_tex_flush_ticks(dt);
-            vk_profile_add_tex_sub_ticks(VK_TEX_PROF_FLUSH, dt);
-        }
-        return;
-    }
-    if (pkt->kind == 1) {
-        const FormatInfo *fi = t->layout.fmt;
-        VkFmt mf = fmt_of(t->format);
-        bool linear = (t->flags & 0x50u) != 0u;
-#ifdef __ANDROID__
-        bool fmt_ok = (b->format == mf.vf || b->astc_bw || b->bc_vf);
-#else
-        bool fmt_ok = (b->format == mf.vf || b->astc_bw);
-#endif
-        if (fi && fi->bpb && fmt_ok) {
-            bool use_main = (b->last_seq == vk_pending_seq()) || vk_main_cmd_begun();
-            VkCommandBuffer cb;
-            if (use_main) {
-                vk_end_pass();
-                cb = vk_cmd();
-                tex_flush_emit_war_barrier(cb, b->image, b->aspect);
-            } else {
-                cb = vk_upload_cmd();
-            }
-            upload_texture_levels_from_mem(t, b, pkt->data, cb, fi, mf, linear);
-            if (use_main) tex_flush_emit_raw_barrier(cb, b->image, b->aspect);
-            bool fast = tex_fast_hash();
-            uint64_t frame = vk_frame_counter();
-            b->data_hash = fast ? tex_hash_big(pkt->data, pkt->total) : hash_full(pkt->data, pkt->total);
-            b->sample_hash = fast ? tex_hash_sample(pkt->data, pkt->total) : fnv_sample(pkt->data, pkt->total);
-            b->full_frame = frame;
-            b->checked_frame = frame;
-            b->font_checked_list = g_tex_list_gen;
-            b->uploaded = true;
-            b->dynamic = true;
-            b->discarded = false;
-            tex_cw_clear(b);
-            __atomic_store_n(&b->cpu_texels_dirty, 0, __ATOMIC_RELEASE);
-            prof_tex_full++;
-            prof_tex_full_bytes += pkt->total;
-            prof_tex_dyn++;
-        }
         free(pkt);
         if (p2_t0) {
             uint64_t dt = vk_profile_ticks_now() - p2_t0;
@@ -3369,37 +3203,6 @@ bool vk_tex_flush_texels(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_
         }
         pthread_mutex_unlock(&g_fa_snap_mu);
         if (queued) return true;
-    }
-    // Small CPU-written texture (<= 512 KB, e.g. 3x3 / 256x128 / 260x260) written via WriteTexels / FlushTexels:
-    // snapshot exact guest bytes into ordered REQ_TEXFLUSH right now so async frame N+1 writes cannot race it.
-    if (!b->gpu_owned && b->uploaded && t->addr && !b->font_atlas_registered && t->layout.fmt && t->layout.fmt->bpb) {
-        uint64_t total = tegra_total_size(&t->layout);
-        if ((t->flags & 0x50u) && t->layout.levels == 1u && t->layout.layers <= 1u && t->layout.depth <= 1u) {
-            extern uint64_t nvn_linear_rt_pitch(uint64_t row_bytes);
-            LevelLayout l0 = tegra_level(&t->layout, 0);
-            uint64_t st = (t->flags & 0x10u) ? t->stride : nvn_linear_rt_pitch((uint64_t)l0.wb * t->layout.fmt->bpb);
-            uint64_t lin_total = st * l0.hb;
-            if (lin_total && ((t->flags & 0x10u) || lin_total < total)) total = lin_total;
-        }
-        if (total > 0ull && total <= (uint64_t)HEAP_DYN_TEX_SNAP_MAX_BYTES) {
-            if (!b->dyn_tex_registered) dyn_tex_register(t, b, total, 0ull);
-            pthread_mutex_lock(&g_fa_snap_mu);
-            DynTexReg dcopy = {0};
-            bool dfound = false;
-            pthread_mutex_lock(&g_fa_mu);
-            for (int i = 0; i < g_dyn_nreg; i++) {
-                if (g_dyn_reg[i].b == b) { dcopy = g_dyn_reg[i]; dfound = true; break; }
-            }
-            pthread_mutex_unlock(&g_fa_mu);
-            bool dqueued = false;
-            if (dfound) {
-                DynTexSnapState *dsnap = dyn_tex_snap_slot_locked(&dcopy);
-                FontFlushPkt *pkt = dyn_tex_build_pkt_locked(&dcopy, dsnap, src_tag);
-                dqueued = font_atlas_emit_pkt(pkt);
-            }
-            pthread_mutex_unlock(&g_fa_snap_mu);
-            if (dqueued) return true;
-        }
     }
     // Non-registered texture flushed via FlushTexels: invalidate per-frame cache so next bind re-checks it.
     if (src_tag && src_tag[0] == 'F' && !b->gpu_owned && b->uploaded) {
@@ -3578,13 +3381,6 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                         __atomic_exchange_n(&b->cpu_texels_dirty, 0, __ATOMIC_ACQ_REL);
     if (b->uploaded && !texels_dirty && b->checked_frame == frame &&
         (!b->font_atlas_registered || b->font_checked_list == g_tex_list_gen)) return;
-    // Small dynamic CPU textures already owned by submit-time REQ_TEXFLUSH snapshots skip live-RAM re-hashing.
-    if (b->uploaded && !texels_dirty && b->dyn_tex_registered &&
-        __atomic_load_n(&b->dyn_snap_hooked, __ATOMIC_ACQUIRE)) {
-        b->checked_frame = frame;
-        prof_tex_watch_skips++;
-        return;
-    }
     // A texture that never changed since its upload is checked every 8th frame - but a linear one (flag 0x40 / 0x10)
     // every frame (BOTWRecomp 8053dc8): the game fills linear tiles on the CPU (BOTW's terrain heights, 256x256 R16) and
     // draws them into its arrays right away, once. Read up to 7 frames late, an array layer was built from the tile's
@@ -3788,52 +3584,84 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         font_prehashed = false;
         full = true;
     } else if (font_atlas && !font_band_ok && b->uploaded && b->font_slice_valid && !always_full && !restyle) {
+        // Static or settled block-linear R8/RG8 >=512x512 textures: check O(1) sample + 1 rotating 1/16th slice per
+        // frame instead of full 16-slice hashing every single frame (eliminates hidden lookup/hash CPU waste).
+        bool fast_bl = tex_fast_hash();
+        if (!texels_dirty && !written && (!b->dynamic || (b->same_run >= 8u && ((frame + ((uintptr_t)b >> 6)) & 3ull) != 0ull))) {
+            uint8_t sc = (uint8_t)(b->font_slice_cursor++ & (HEAP_FONT_ATLAS_SLICES - 1u));
+            uint64_t off = 0ull, len = 0ull;
+            heap_font_atlas_slice_range(total, sc, &off, &len);
+            uint64_t sh_s = len ? tex_hash_full(mem + off, len) : 0ull;
+            uint64_t cur_smp = fast_bl ? tex_hash_sample(mem, total) : fnv_sample(mem, total);
+            uint64_t ref_smp = b->dynamic ? b->dyn_sample : b->sample_hash;
+            if (sh_s == b->font_slice_hash[sc] && (!ref_smp || cur_smp == ref_smp)) {
+                prof_tex_watch_skips++;
+                return;
+            }
+        }
+        uint64_t p2f0 = __builtin_expect(vk_profile_on(), 0) ? vk_profile_ticks_now() : 0ull;
         uint64_t new_slices[HEAP_FONT_ATLAS_SLICES];
         uint64_t fh = font_atlas_hash_all_slices(mem, total, new_slices);
+        if (p2f0) vk_profile_add_tex_sub_ticks(VK_TEX_PROF_PERIODIC, vk_profile_ticks_now() - p2f0);
         b->full_frame = frame;
         uint16_t dirty_mask = heap_font_atlas_dirty_mask(b->font_slice_hash, new_slices);
         if (dirty_mask == 0 && fh == b->data_hash) {
             if (texels_dirty) tex_cw_clear(b);
+            if (b->dynamic) {
+                if (b->same_run < 0xFFFFu) b->same_run++;
+                b->dyn_sample = fast_bl ? tex_hash_sample(mem, total) : fnv_sample(mem, total);
+            } else {
+                b->sample_hash = fast_bl ? tex_hash_sample(mem, total) : fnv_sample(mem, total);
+            }
             prof_tex_watch_skips++;
             return;
         }
         memcpy(b->font_slice_hash, new_slices, sizeof new_slices);
         b->font_slice_cursor = 0;
+        b->same_run = 0;
         font_slice_changed = true;
         font_prehashed = true;
         font_pre_h = fh;
         full = true;
     }
-    if (b->uploaded && b->dynamic && !always_full && !restyle && !periodic && !font_slice_changed && !texels_dirty) {
+    if (b->uploaded && b->dynamic && total <= (uint64_t)HEAP_TEX_SNAP_MAX_BYTES &&
+        !always_full && !restyle && !periodic && !font_slice_changed && !texels_dirty) {
         prof_tex_snap_bytes += total;
         if (texture_unchanged(b, mem, total)) return;
     }
     bool fast = tex_fast_hash();  // (runtime/nvn/tex_hash.h; LARECOMP_TEX_FASTHASH=0: the previous hashes)
-    // A large dynamic texture seen unchanged DYN_CALM full hashes in a row: hashed whole only every dyn_every frames
-    // (spread by its address), and sampled in between - a sample that differs hashes it whole at once. Without page
-    // write tracking (the placed heap) TOTK's cave hashed two of them every frame, ~25 MB: a 5120x5120 BC atlas that
-    // changed once while loading, and a 2048x4096 R8 one (flags 0x14) that changed once in ~38 looks - ~1 GB per 2 s,
-    // 97% unchanged (LARECOMP_VK_PROF, 2026-10-30). A change the sample misses shows up to dyn_every - 1 frames late.
-    // LARECOMP_TEX_DYN_EVERY=<n> (1: every frame, as before); LARECOMP_AB=<frames>:texcalm alternates it.
-    // Not for a linear texture (flags 0x10): those the CPU updates a piece at a time, and a sample misses a piece. That
-    // R8 one is the font's glyph cache: the game draws new text once into a layout image of its own, so letters added
-    // to the cache on a sampled frame stayed missing until the text changed - "Pr n esa de   r le" for "Princesa de
-    // Hyrule" in the opening, "I  DE" for "FIM DE JOGO" (POCO, placed heap: no write tracking; 2026-11-14). It is hashed
-    // whole when used, ~8 MB. LARECOMP_TEX_CALM_LINEAR=1: sampled as before.
-    enum { DYN_CALM = 30, DYN_LARGE = 2 << 20 };
+    // Progressive calm sampling for untracked dynamic textures >= 256 KB:
+    //   - First 4 frames after a change (16 for non-font linear): full-hashed every frame.
+    //   - Once unchanged, scales full-hash stride 4 -> 12/16 -> 30/45 -> 60/120/180 frames while still verifying
+    //     tex_hash_sample() every frame and bypassing immediately on WriteTexels / FlushTexels / page writes.
+    //   - Settled calm textures (same_run >= 16) also respect full_hash_budget / full_hash_huge_frame so multiple
+    //     huge textures never pile up and spike a single frame.
     static int dyn_every = -1, calm_linear = -1;
     if (dyn_every < 0) dyn_every = getenv("LARECOMP_TEX_DYN_EVERY") ? atoi(getenv("LARECOMP_TEX_DYN_EVERY")) : 4;
     if (calm_linear < 0) calm_linear = getenv("LARECOMP_TEX_CALM_LINEAR") && atoi(getenv("LARECOMP_TEX_CALM_LINEAR"));
     extern int vk_ab(const char *what);
-    bool calm = fast && dyn_every > 1 && b->dynamic && b->uploaded && total >= DYN_LARGE && b->same_run >= DYN_CALM &&
-                !restyle && !always_full && !written && !font_atlas &&
-                (calm_linear || !lin_dyn) && vk_ab("texcalm") != 0;
-    uint64_t calm_stride = (uint64_t)dyn_every;
-    if (placed_tight && total >= (uint64_t)HEAP_TEX_HUGE_PARTIAL_MIN_BYTES && b->huge_bands && b->huge_bands->valid)
-        calm_stride = (uint64_t)dyn_every * 3ull;
-    if (calm && (frame + ((uintptr_t)b >> 6)) % calm_stride && tex_hash_sample(mem, total) == b->dyn_sample) {
-        prof_tex_calm_bytes += total;
-        return;
+    uint64_t calm_stride = (fast && b->dynamic && b->uploaded && !restyle && !always_full && !written &&
+                            !font_atlas && vk_ab("texcalm") != 0)
+                               ? heap_tex_dyn_calm_stride(total, b->same_run, (uint32_t)(dyn_every > 0 ? dyn_every : 1),
+                                                          lin_dyn, calm_linear != 0,
+                                                          b->huge_bands && b->huge_bands->valid, placed_tight)
+                               : 1ull;
+    if (calm_stride > 1ull) {
+        bool tick_due = ((frame + ((uintptr_t)b >> 6)) % calm_stride) == 0ull;
+        bool calm_huge = false;
+        bool budget_ok = !tick_due ? false
+                                   : heap_tex_calm_budget_allow(b->same_run, frame, total, full_hash_budget,
+                                                                periodic_cap, full_hash_huge_frame, placed_tight,
+                                                                &calm_huge);
+        if (!budget_ok && tex_hash_sample(mem, total) == b->dyn_sample) {
+            prof_tex_calm_bytes += total;
+            return;
+        }
+        uint32_t min_run = total >= (uint64_t)HEAP_TEX_HUGE_PARTIAL_MIN_BYTES ? 8u : 16u;
+        if (tick_due && budget_ok && b->same_run >= min_run) {
+            full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;
+            if (calm_huge) full_hash_huge_frame = frame;
+        }
     }
     if (!full && !restyle && !has_prehash) {
         prof_tex_samples++;
@@ -3901,11 +3729,12 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         if (p2u0) vk_profile_add_tex_sub_ticks(VK_TEX_PROF_UPLOAD, vk_profile_ticks_now() - p2u0);
         return;
     }
-    uint64_t p2p0 = (was_periodic_only && __builtin_expect(vk_profile_on(), 0)) ? vk_profile_ticks_now() : 0ull;
+    uint64_t p2p0 = ((was_periodic_only || b->uploaded) && __builtin_expect(vk_profile_on(), 0)) ? vk_profile_ticks_now() : 0ull;
     uint64_t h = font_prehashed ? font_pre_h
                : font_atlas ? font_atlas_hash_all_slices(mem, total, b->font_slice_hash)
                             : (has_prehash ? pre_h : (fast ? tex_hash_big(mem, total) : hash_full(mem, total)));
-    if (p2p0) vk_profile_add_tex_sub_ticks(VK_TEX_PROF_PERIODIC, vk_profile_ticks_now() - p2p0);
+    if (p2p0) vk_profile_add_tex_sub_ticks(was_periodic_only ? VK_TEX_PROF_PERIODIC : VK_TEX_PROF_HUGE,
+                                           vk_profile_ticks_now() - p2p0);
     if (font_atlas) {
         b->font_slice_valid = true;
         b->font_slice_cursor = 0;
@@ -3928,11 +3757,11 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     if (written && b->uploaded && h != b->data_hash) {  // (a change the samples alone would have missed)
         static int n;
         uint64_t sh = fast ? tex_hash_sample(mem, total) : fnv_sample(mem, total);
-        if (sh == (b->dynamic && total >= DYN_LARGE && fast ? b->dyn_sample : old_sample) && n++ < 12)
+        if (sh == (b->dynamic && total >= (uint64_t)HEAP_TEX_DYN_CALM_MIN_BYTES && fast ? b->dyn_sample : old_sample) && n++ < 12)
             LOG("[tex] CPU-written %ux%u fmt %#x flags %#x (%llu KB): a change its samples missed, uploaded now\n", t->width,
                 t->height, t->format, t->flags, (unsigned long long)(total >> 10));
     }
-    if (b->dynamic && total >= DYN_LARGE && fast) {
+    if (b->dynamic && total >= (uint64_t)HEAP_TEX_DYN_CALM_MIN_BYTES && fast) {
         b->same_run = b->uploaded && h == b->data_hash ? (b->same_run < 0xFFFF ? b->same_run + 1 : b->same_run) : 0;
         b->dyn_sample = tex_hash_sample(mem, total);
     }
@@ -4009,10 +3838,6 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     uint64_t p2u0 = __builtin_expect(vk_profile_on(), 0) ? vk_profile_ticks_now() : 0ull;
     upload_texture_levels_from_mem(t, b, (const uint8_t *)(uintptr_t)t->addr, cb, fi, mf, linear);
     if (p2u0) vk_profile_add_tex_sub_ticks(VK_TEX_PROF_UPLOAD, vk_profile_ticks_now() - p2u0);
-    if (b->dynamic && !b->gpu_owned && !font_atlas && !b->font_atlas_registered &&
-        total > 0ull && total <= (uint64_t)HEAP_DYN_TEX_SNAP_MAX_BYTES) {
-        dyn_tex_register(t, b, total, tex_hash_full(mem, total));
-    }
     if (!font_atlas && total >= (uint64_t)HEAP_TEX_HUGE_PARTIAL_MIN_BYTES)
         tex_huge_bands_seed(t, b, fi, mf, linear, mem, total);
 #ifdef __ANDROID__
@@ -4511,7 +4336,6 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
     }
     if (for_render) {
         b->gpu_owned = true;
-        if (b->dyn_tex_registered) font_atlas_unregister(b);
         __atomic_store_n(&b->validated_frame, 0ull, __ATOMIC_RELEASE);
     } else if (!b->gpu_owned) {
         extern uint64_t prof_up_ns;
@@ -4534,7 +4358,6 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
 void renderer_mark_gpu_owned(NvnTexture *t) {
     TexBackend *b = tex_backend(t);
     b->gpu_owned = true;
-    if (b->dyn_tex_registered) font_atlas_unregister(b);
     __atomic_store_n(&b->validated_frame, 0ull, __ATOMIC_RELEASE);
     b->last_frame = vk_frame_counter();
     b->last_seq = vk_pending_seq();
@@ -4656,8 +4479,6 @@ void backend_pool_written(uint64_t addr, uint64_t size) {
     FontAtlasReg hits[FONT_ATLAS_REG_MAX];
     uint32_t hy0[FONT_ATLAS_REG_MAX], hh[FONT_ATLAS_REG_MAX];
     int nhits = 0;
-    DynTexReg dhits[DYN_TEX_REG_MAX];
-    int ndhits = 0;
     pthread_mutex_lock(&g_fa_mu);
     for (int i = 0; i < g_fa_nreg; i++) {
         uint32_t y0 = 0u, h = 0u;
@@ -4669,20 +4490,10 @@ void backend_pool_written(uint64_t addr, uint64_t size) {
             nhits++;
         }
     }
-    for (int i = 0; i < g_dyn_nreg; i++) {
-        uint64_t a0 = g_dyn_reg[i].addr, sz0 = g_dyn_reg[i].total;
-        if (a0 && sz0 && heap_ubo_range_overlaps(a0, sz0, addr, addr + size))
-            dhits[ndhits++] = g_dyn_reg[i];
-    }
     pthread_mutex_unlock(&g_fa_mu);
     for (int i = 0; i < nhits; i++) {
         FontAtlasSnapState *snap = font_atlas_snap_slot_locked(&hits[i]);
         font_atlas_queue_flush_rows_locked(&hits[i], snap, hy0[i], hh[i], "FlushMappedRange");
-    }
-    for (int i = 0; i < ndhits; i++) {
-        DynTexSnapState *dsnap = dyn_tex_snap_slot_locked(&dhits[i]);
-        FontFlushPkt *pkt = dyn_tex_build_pkt_locked(&dhits[i], dsnap, "FlushMappedRange");
-        font_atlas_emit_pkt(pkt);
     }
     pthread_mutex_unlock(&g_fa_snap_mu);
 }

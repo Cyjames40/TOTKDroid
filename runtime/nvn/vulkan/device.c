@@ -3046,6 +3046,7 @@ void backend_reset(void) {
     if (!g_vk.dev) return;
 #ifdef __ANDROID__
     vk_async_drain();
+    vk_async_reset();
 #endif
     vkDeviceWaitIdle(g_vk.dev);
     extern void vk_textures_reset(void);

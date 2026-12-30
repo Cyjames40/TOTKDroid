@@ -370,13 +370,13 @@ int main(void) {
     assert(async_skip_nodepth_allow(0, false, true, true) == false);
     assert(async_skip_nodepth_allow(2, false, true, false) == true);
 
-    // Program cache keep limit (LARECOMP_PROG_KEEP & placed-heap 800 default).
-    assert(heap_prog_keep_limit(1700, true, NULL) == 800);
-    assert(heap_prog_keep_limit(1700, true, "") == 800);
-    assert(heap_prog_keep_limit(1700, false, NULL) == 1000);
+    // Program cache keep limit (LARECOMP_PROG_KEEP & placed-heap 1000 default).
+    assert(heap_prog_keep_limit(2400, true, NULL) == 1000);
+    assert(heap_prog_keep_limit(2400, true, "") == 1000);
+    assert(heap_prog_keep_limit(2400, false, NULL) == 1000);
     assert(heap_prog_keep_limit(0, true, NULL) == 0);
-    assert(heap_prog_keep_limit(1700, true, "0") == 0);
-    assert(heap_prog_keep_limit(1700, true, "2000") == 2000);
+    assert(heap_prog_keep_limit(2400, true, "0") == 0);
+    assert(heap_prog_keep_limit(2400, true, "2000") == 2000);
 
     // --- 4b. Placed-heap 8 GB transient ring & VMA block policy (Purah Pad map / inventory / pause menu spike fix) ---
     assert(heap_placed_tight_ram(true, 7400ull << 20) == true);       // 8 GB phone with placed heap
@@ -837,9 +837,9 @@ int main(void) {
     assert(heap_cbwin_placed_should_enable(1, false, true, false, false) == true);   // explicit LARECOMP_CB_WINDOW=1
     assert(heap_cbwin_placed_should_enable(1, true, false, false, false) == false);  // neither placed nor copy-mode
 
-    // --- 7. Prompt pipeline LRU burst pruning (<10 GB placed-heap Adreno cap = 1700, +128 burst slack, adaptive slice) ---
-    assert(heap_pipe_keep_limit(false, true, false, true, 7400, NULL) == 1700);      // S22 8 GB placed-heap Adreno
-    assert(heap_pipe_keep_limit(false, true, true, true, 7220, NULL) == 1700);       // S22 8 GB placed-heap + RAM saving on
+    // --- 7. Prompt pipeline LRU burst pruning (<10 GB placed-heap Adreno cap = 2400, +128 burst slack, adaptive slice) ---
+    assert(heap_pipe_keep_limit(false, true, false, true, 7400, NULL) == 2400);      // S22 8 GB placed-heap Adreno
+    assert(heap_pipe_keep_limit(false, true, true, true, 7220, NULL) == 2400);       // S22 8 GB placed-heap + RAM saving on
     assert(heap_pipe_keep_limit(false, true, false, false, 11500, NULL) == 0);       // 12 GB+ Adreno unlimited
     assert(heap_pipe_keep_limit(true, false, false, false, 7400, NULL) == 3800);     // 8 GB Mali
     assert(heap_pipe_keep_limit(false, true, true, false, 3600, NULL) == 1500);      // <= 4 GB legacy non-placed low-RAM Adreno
@@ -847,10 +847,10 @@ int main(void) {
     assert(heap_pipe_keep_limit(false, true, false, true, 7400, "0") == 0);          // env disable
     {
         bool burst = false, cont = false;
-        assert(heap_pipe_should_evict(1700, 1700, false, 20, 10, &burst) == false && !burst);
-        assert(heap_pipe_should_evict(1828, 1700, false, 5, 10, &burst) == false && !burst);  // <= keep+128 waits for 10 s
-        assert(heap_pipe_should_evict(1828, 1700, false, 10, 10, &burst) == true && !burst);  // periodic 10 s prune
-        assert(heap_pipe_should_evict(1829, 1700, false, 2, 10, &burst) == true && burst);    // > keep+128 prunes immediately!
+        assert(heap_pipe_should_evict(2400, 2400, false, 20, 10, &burst) == false && !burst);
+        assert(heap_pipe_should_evict(2528, 2400, false, 5, 10, &burst) == false && !burst);  // <= keep+128 waits for 10 s
+        assert(heap_pipe_should_evict(2528, 2400, false, 10, 10, &burst) == true && !burst);  // periodic 10 s prune
+        assert(heap_pipe_should_evict(2529, 2400, false, 2, 10, &burst) == true && burst);    // > keep+128 prunes immediately!
         assert(heap_pipe_should_evict(400, 0, true, 2, 10, &burst) == true && !burst);        // OOM always prunes
 
         // Time-sliced pipe_evict(): 32 unused pipelines per frame across consecutive frames, uncapped (0) on OOM.
@@ -1198,10 +1198,10 @@ int main(void) {
         assert(heap_pipe_evict_slice_cap_ex(false, 1757, 1500) == 32);
         assert(heap_pipe_evict_slice_cap_ex(false, 2012, 1500) == 32);
         assert(heap_pipe_evict_slice_cap_ex(false, 2013, 1500) == 32);
-        assert(heap_pipe_evict_slice_cap_ex(false, 1800, 1700) == 32);
+        assert(heap_pipe_evict_slice_cap_ex(false, 2500, 2400) == 32);
         assert(heap_pipe_evict_slice_cap_ex(true, 1600, 1500) == 0);
-        assert(heap_pipe_evict_target_count(1700, false) == 1564);
-        assert(heap_pipe_evict_target_count(1700, true) == 1564);
+        assert(heap_pipe_evict_target_count(2400, false) == 2208);
+        assert(heap_pipe_evict_target_count(2400, true) == 2208);
 
         // async.c snap_pool max retained buffer & pipeline cache big-save threshold:
         assert(heap_snap_keep_max_bytes(false, true) == (2ull << 20));
@@ -2331,11 +2331,15 @@ int main(void) {
         assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 4096ull, 4096ull) == true);
         assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 4ull << 20, 4096ull) == true);
 
-        // Async UI/2D submit-snapshot env toggle & smooth periodic full-hash pacing:
-        assert(heap_async_ui_snap_env_on(NULL) == true);
-        assert(heap_async_ui_snap_env_on("") == true);
-        assert(heap_async_ui_snap_env_on("1") == true);
-        assert(heap_async_ui_snap_env_on("0") == false);
+        // Present-tail translation sync & once-per-frame UI font capture toggles + smooth periodic full-hash pacing:
+        assert(heap_async_present_sync_env_on(NULL) == true);
+        assert(heap_async_present_sync_env_on("") == true);
+        assert(heap_async_present_sync_env_on("1") == true);
+        assert(heap_async_present_sync_env_on("0") == false);
+        assert(heap_font_capture_per_frame_env_on(NULL) == true);
+        assert(heap_font_capture_per_frame_env_on("") == true);
+        assert(heap_font_capture_per_frame_env_on("1") == true);
+        assert(heap_font_capture_per_frame_env_on("0") == false);
         assert(heap_tex_periodic_enabled(false, true, NULL) == false);
         assert(heap_tex_periodic_enabled(true, false, NULL) == false);
         assert(heap_tex_periodic_enabled(false, false, NULL) == true);
@@ -2383,8 +2387,72 @@ int main(void) {
         assert(!heap_k1_cache_lookup(&k1c, aaddr, 256ull, 0xAAAAull, true, 43ull, 101ull, &kb, &ko, &kr, &kdir, &kpin, &kcg));
         heap_k1_cache_reset(&k1c);
         assert(!heap_k1_cache_lookup(&k1c, hb + 0x4000ull, 512ull, 0xAAAAull, true, 10ull, 100ull, &kb, &ko, &kr, &kdir, &kpin, &kcg));
+
+        // Strict LDR UI/2D target & draw classification (fixes p9 background flickering & 3D/post-process corruption):
+        assert(heap_tex_is_ldr_ui_format(0x25u) == true);   // RGBA8_UNORM
+        assert(heap_tex_is_ldr_ui_format(0x38u) == true);   // RGBA8_SRGB
+        assert(heap_tex_is_ldr_ui_format(0x3Fu) == false);  // B10G11R11_UFLOAT HDR composition -> MUST be excluded!
+        assert(heap_tex_is_ldr_ui_format(0x29u) == false);  // RGBA16F HDR -> excluded!
+        assert(heap_tex_is_ldr_ui_format(0x36u) == false);  // D32S8 depth -> excluded!
+        // Full-res LDR RS_OUT / DISPLAY -> HEAP_UI_RT_OUT:
+        assert(heap_async_ui_rt_kind(1u, 1u, 0x25u, 1u, 1920u, 1080u, 1u, 1u, 1u, 1u, 2u, true) == HEAP_UI_RT_OUT);
+        assert(heap_async_ui_rt_kind(1u, 1u, 0x38u, 0u, 1920u, 1080u, 1u, 1u, 1u, 1u, 2u, false) == HEAP_UI_RT_OUT);
+        // TOTK 1.4.3 1920x1080 0x3F HDR 3D composition (RS_OUT) -> MUST be HEAP_UI_RT_NONE!
+        assert(heap_async_ui_rt_kind(1u, 1u, 0x3Fu, 0u, 1920u, 1080u, 1u, 1u, 1u, 1u, 2u, false) == HEAP_UI_RT_NONE);
+        // Half-res 960x540 RS_OUT blur/post-process -> HEAP_UI_RT_NONE:
+        assert(heap_async_ui_rt_kind(1u, 1u, 0x25u, 8u, 960u, 540u, 1u, 1u, 1u, 1u, 2u, false) == HEAP_UI_RT_NONE);
+        // 3D RS_SCENE targets (1600x900 / 1280x720) -> HEAP_UI_RT_NONE:
+        assert(heap_async_ui_rt_kind(1u, 1u, 0x25u, 8u, 1600u, 900u, 1u, 1u, 1u, 1u, 1u, false) == HEAP_UI_RT_NONE);
+        // Multi-RT G-buffer, 3D, array, MSAA -> HEAP_UI_RT_NONE:
+        assert(heap_async_ui_rt_kind(3u, 1u, 0x25u, 8u, 1920u, 1080u, 1u, 1u, 1u, 1u, 2u, false) == HEAP_UI_RT_NONE);
+        assert(heap_async_ui_rt_kind(1u, 2u, 0x25u, 8u, 256u, 256u, 32u, 1u, 1u, 1u, 0u, false) == HEAP_UI_RT_NONE);
+        assert(heap_async_ui_rt_kind(1u, 1u, 0x25u, 8u, 512u, 512u, 1u, 4u, 1u, 1u, 0u, false) == HEAP_UI_RT_NONE);
+        assert(heap_async_ui_rt_kind(1u, 1u, 0x25u, 8u, 1920u, 1080u, 1u, 1u, 1u, 4u, 2u, false) == HEAP_UI_RT_NONE);
+        // Offscreen single-mip single-layer LDR RS_NONE layout target -> HEAP_UI_RT_OFFSCREEN_LDR:
+        assert(heap_async_ui_rt_kind(1u, 1u, 0x25u, 8u, 512u, 128u, 1u, 1u, 1u, 1u, 0u, false) == HEAP_UI_RT_OFFSCREEN_LDR);
+
+        // Pipeline eviction active-floor & mid-session evicted-rebuild sync policy (no Link disappearing):
+        assert(heap_pipe_evict_pass_count(false) == 4);
+        assert(heap_pipe_evict_pass_count(true) == 5);
+        assert(heap_pipe_evict_pass_age_s(0) == 180u);
+        assert(heap_pipe_evict_pass_age_s(1) == 60u);
+        assert(heap_pipe_evict_pass_age_s(2) == 30u);
+        assert(heap_pipe_evict_pass_age_s(3) == 15u);
+        assert(heap_pipe_evict_pass_age_s(4) == 0u);  // OOM only!
+        assert(heap_pipe_should_rebuild_sync(true, false) == true);
+        assert(heap_pipe_should_rebuild_sync(true, true) == false);   // stuck shader never blocks
+        assert(heap_pipe_should_rebuild_sync(false, false) == false); // cold new pipeline stays async
+
+        // Progressive dynamic-texture calm backoff & budget gating (eliminates 1 GB/2s wasted hash storm):
+        //   - < 256 KB stays un-calmed (uses 16-slot <=256 KB exact snapshot cache):
+        assert(heap_tex_dyn_calm_stride(128ull << 10, 100u, 4u, false, false, false, true) == 1ull);
+        //   - 256 KB..7.9 MB: first 4 frames full-checked every frame, then progressive 4 -> 16 -> 45 -> 120:
+        assert(heap_tex_dyn_calm_stride(1ull << 20, 3u, 4u, false, false, false, true) == 1ull);
+        assert(heap_tex_dyn_calm_stride(1ull << 20, 4u, 4u, false, false, false, true) == 4ull);
+        assert(heap_tex_dyn_calm_stride(1ull << 20, 8u, 4u, false, false, false, true) == 16ull);
+        assert(heap_tex_dyn_calm_stride(1ull << 20, 16u, 4u, false, false, false, true) == 45ull);
+        assert(heap_tex_dyn_calm_stride(1ull << 20, 32u, 4u, false, false, false, true) == 120ull);
+        //   - Huge >= 8 MB (e.g. 17.4 MB 5120x5120 atlas): calms after 2 unchanged runs -> 12 -> 30 -> 90 -> 300:
+        assert(heap_tex_dyn_calm_stride(17ull << 20, 1u, 4u, false, false, true, true) == 1ull);
+        assert(heap_tex_dyn_calm_stride(17ull << 20, 2u, 4u, false, false, true, true) == 12ull);
+        assert(heap_tex_dyn_calm_stride(17ull << 20, 4u, 4u, false, false, true, true) == 30ull);
+        assert(heap_tex_dyn_calm_stride(17ull << 20, 8u, 4u, false, false, true, true) == 90ull);
+        assert(heap_tex_dyn_calm_stride(17ull << 20, 16u, 4u, false, false, true, true) == 300ull);
+        assert(heap_tex_dyn_calm_stride(17ull << 20, 16u, 4u, false, false, true, false) == 180ull);
+        //   - Non-font linear >= 256 KB waits 16 unchanged frames before gentle calm (capped at 16):
+        assert(heap_tex_dyn_calm_stride(2ull << 20, 15u, 4u, true, false, false, true) == 1ull);
+        assert(heap_tex_dyn_calm_stride(2ull << 20, 16u, 4u, true, false, false, true) == 8ull);
+        assert(heap_tex_dyn_calm_stride(2ull << 20, 32u, 4u, true, false, false, true) == 16ull);
+        //   - Budget gate for settled calm textures (same_run >= 8 for >= 8 MB, >= 16 for < 8 MB):
+        bool calm_huge = false;
+        assert(heap_tex_calm_budget_allow(7u, 500ull, 17ull << 20, 0ull, 1ull << 20, 499ull, true, &calm_huge) == true);
+        assert(heap_tex_calm_budget_allow(8u, 500ull, 17ull << 20, 512ull << 10, 1ull << 20, 0ull, true, &calm_huge) == false);
+        assert(heap_tex_calm_budget_allow(8u, 500ull, 17ull << 20, 1ull << 20, 1ull << 20, 496ull, true, &calm_huge) == false);
+        assert(heap_tex_calm_budget_allow(8u, 504ull, 17ull << 20, 1ull << 20, 1ull << 20, 496ull, true, &calm_huge) == true && calm_huge);
+        assert(heap_tex_calm_budget_allow(15u, 500ull, 1ull << 20, 0ull, 1ull << 20, 499ull, true, &calm_huge) == true);
+        assert(heap_tex_calm_budget_allow(16u, 500ull, 1ull << 20, 512ull << 10, 1ull << 20, 0ull, true, &calm_huge) == false);
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/1700/800 + font_neon_allrow_submit_snap + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/2400/1000 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive, snap_large)\n");
     return 0;
 }
