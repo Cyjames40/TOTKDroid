@@ -229,6 +229,7 @@ static uint64_t stub_frq(uint32_t *s, uint64_t at, uint64_t site, int n) {
 extern char native_patch_gate[];
 // TOTK 1.4.3's fixes (tools/patches.py, there each the C in place of the instruction; the comments there say why)
 uint32_t rt_dynres_scale(uint32_t game);    // nvn/objects.c
+uint32_t rt_dynres_scale_ctl(uint64_t ctl, uint32_t game, bool *out_tier_changed);
 uint32_t rt_dynres_tier(uint64_t ctl, uint32_t cur, uint32_t want);
 float rt_frame_ratio30(float nominal);
 float rt_frame_interval60(float nominal);
@@ -237,7 +238,12 @@ float rt_cloth_ratio(void);
 float rt_render_size(int axis, int32_t game, int32_t output_w);
 static float vget(const Cpu *c, int r) { float f; memcpy(&f, &c->v[r], 4); return f; }
 static void vset(Cpu *c, int r, float f) { c->v[r] = 0; memcpy(&c->v[r], &f, 4); }
-static int fix_dynres_scale(Cpu *c) { c->x[9] = rt_dynres_scale((uint32_t)c->x[23]); return 3; }  // mov w9, w23
+static int fix_dynres_scale(Cpu *c) {
+    bool tier_changed = false;
+    c->x[9] = rt_dynres_scale_ctl(c->x[19], (uint32_t)c->x[23], &tier_changed);
+    if (tier_changed) c->x[8] &= ~(1ull << 33);  // signal same_tier=0 to caller on the single synced switch frame
+    return 3;
+}  // mov w9, w23
 static int dynres_tier(Cpu *c, int reg) {  // str w<reg>, [x19, #0x134]
     uint32_t *p = (uint32_t *)(uintptr_t)(c->x[19] + 0x134);
     *p = rt_dynres_tier(c->x[19], *p, (uint32_t)c->x[reg]);

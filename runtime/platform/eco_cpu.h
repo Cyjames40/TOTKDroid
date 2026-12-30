@@ -8,11 +8,11 @@
 
 enum {
     ECO_CPU_MAX_COMPILE_WORKERS = 2,
-    ECO_CPU_GATE_ONE_MB = 600,           // Turnip MemAvailable floor for 2->1 under eco-cpu (<= 640 MB; Mali stays 300 MB)
+    ECO_CPU_GATE_ONE_MB = 700,           // Turnip MemAvailable floor for 2->1 under eco-cpu (700 MB; Mali stays 300 MB)
     ECO_CPU_GATE_ONE_MALI_MB = 300,
-    ECO_CPU_THERM_DROP_MC = 41500,       // drop background compiler concurrency to 1 worker at >= 41.5 C battery
-    ECO_CPU_THERM_COOL_MC = 40500,       // 1 C cool-down hysteresis before returning to 2 workers
-    ECO_CPU_THERM_STATUS_DROP = 3,       // Android PowerManager THERMAL_STATUS_SEVERE (3); MODERATE (2) stays at 2 workers below 41.5 C
+    ECO_CPU_THERM_DROP_MC = 42000,       // drop background compiler concurrency to 1 worker at >= 42.0 C battery
+    ECO_CPU_THERM_COOL_MC = 41000,       // 1 C cool-down hysteresis before returning to 2 workers
+    ECO_CPU_THERM_STATUS_DROP = 4,       // Android PowerManager THERMAL_STATUS_CRITICAL (4); S22 reports SEVERE (3) at ~38 C
     ECO_CPU_HEADROOM_DROP_MILLI = 900,   // fallback headroom trip when PowerManager thermal status is unavailable
     ECO_CPU_HEADROOM_COOL_MILLI = 800,   // hysteresis cool-down for thermal headroom (<= 0.80)
     ECO_CPU_SHED_PRIME_TEMP_MC = 37500,  // shed Prime core on render thread (0xF0 -> 0x70) at >= 37.5 C battery
@@ -194,7 +194,7 @@ static inline bool eco_cpu_bg_mask(const long *max_freq_khz, int n, uint64_t *ma
 
 // Computes memory-based compile worker cap from MemAvailable (MB).
 // Under eco-cpu on Turnip (8 GB phones with placed heap where MemAvailable sits around 900-1050 MB),
-// workers stay at 2 all the way down to 600 MB (below 640 MB) unless LARECOMP_GATE_ONE_MB overrides it.
+// workers stay at 2 while MemAvailable >= 700 MB unless LARECOMP_GATE_ONE_MB overrides it.
 static inline int eco_cpu_gate_mem_slots(int max_workers, uint64_t avail_mb, bool is_mali, bool eco_cpu,
                                          long env_one_mb) {
     int n = max_workers;
@@ -208,11 +208,11 @@ static inline int eco_cpu_gate_mem_slots(int max_workers, uint64_t avail_mb, boo
     return n;
 }
 
-// Caps background compiler concurrency to at most 2 workers, dropping to 1 only when battery temp >= 41.5 C,
-// Android PowerManager reports SEVERE (>= 3), or fallback headroom >= 0.90 when thermal status is unavailable (< 0).
-// Samsung Galaxy S22 reports PowerManager thermal == 2 (MODERATE) at ~37.8 C battery temp and noisy headroom >= 0.90
-// even when cool, so MODERATE stays at 2 workers as long as battery temp < 41.5 C (with 1 C cool-down hysteresis back
-// to 2 workers at <= 40.5 C and thermal < 3).
+// Caps background compiler concurrency to at most 2 workers, dropping to 1 only when battery temp >= 42.0 C,
+// Android PowerManager reports CRITICAL (>= 4), or fallback headroom >= 0.90 when thermal status is unavailable (< 0).
+// Samsung Galaxy S22 reports PowerManager thermal == 3 (SEVERE) as low as ~38.0 C battery temp, so thermal < 4 stays
+// at 2 nice+10 non-prime workers while battery temp < 42.0 C (with 1 C cool-down hysteresis back to 2 workers at
+// <= 41.0 C and thermal < 4).
 static inline int eco_cpu_compile_slots(int slots, int batt_temp_mc, int therm_status, int headroom_milli,
                                         bool *therm_throttled) {
     if (slots > ECO_CPU_MAX_COMPILE_WORKERS) slots = ECO_CPU_MAX_COMPILE_WORKERS;
@@ -401,6 +401,48 @@ static inline float eco_cpu_thermal_drs_resolve_scale(EcoDrsLatch *l, float game
     l->last_switch_ns = now_ns;
     l->has_switched = true;
     return l->latched_scale;
+}
+
+// p14 Ultrahand/picking DRS tier synchronization:
+//   Selects the TotK DRS controller tier ID ([x19 + 0x134]) that matches EcoDrsLatch's active latched_scale
+//   (1.00x -> -1/0, 0.90x -> matching 0.90 tier node, 0.80x -> matching 0.80 tier node).
+//   Pinning [x19 + 0x134] at -1 (1.00x) while returning 0.80f from rt_dynres_scale() desynchronized TotK's internal
+//   DRS tier from the actual rendered scene RT size, breaking Ultrahand / Recall / Fuse / Camera screen-space picking.
+//   Rules:
+//     1. If cur_id already maps to latched_scale (within 0.005f), keep cur_id unchanged (0 tier-ID churn).
+//     2. Else if want_id maps to latched_scale (within 0.005f), take want_id directly.
+//     3. Else if latched_scale >= 0.995f, return 0xffffffffu (-1: native 1.00x).
+//     4. Else pick the tier in tier_ids[0..ntiers) whose tier_scales[i] is closest to latched_scale (within 0.025f).
+//     5. If no entry matches (e.g. empty/uninitialized list), preserve cur_id safely.
+static inline uint32_t eco_cpu_thermal_drs_select_tier_id(float latched_scale, uint32_t cur_id, float cur_scale,
+                                                          uint32_t want_id, float want_scale,
+                                                          const uint32_t *tier_ids, const float *tier_scales,
+                                                          int ntiers) {
+    if (latched_scale <= 0.0f) latched_scale = 1.0f;
+    float d_cur = cur_scale - latched_scale;
+    if (d_cur < 0.0f) d_cur = -d_cur;
+    if (d_cur <= 0.005f) return cur_id;
+
+    float d_want = want_scale - latched_scale;
+    if (d_want < 0.0f) d_want = -d_want;
+    if (d_want <= 0.005f) return want_id;
+
+    if (latched_scale >= 0.995f) return 0xffffffffu;
+
+    if (tier_ids && tier_scales && ntiers > 0) {
+        int best = -1;
+        float best_d = 0.0251f;
+        for (int i = 0; i < ntiers; i++) {
+            float d = tier_scales[i] - latched_scale;
+            if (d < 0.0f) d = -d;
+            if (d < best_d - 1e-5f || (d <= best_d + 1e-5f && best >= 0 && tier_ids[i] > tier_ids[best])) {
+                best_d = d;
+                best = i;
+            }
+        }
+        if (best >= 0) return tier_ids[best];
+    }
+    return cur_id;
 }
 
 // LARECOMP_ECO_GUEST_WORKERS (default 1): keeps low-priority background Switch guest worker threads (prio >= 48)

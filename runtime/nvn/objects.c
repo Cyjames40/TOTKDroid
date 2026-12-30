@@ -2137,11 +2137,11 @@ static bool dynres_thermal_poll(bool *out_full_dyn) {
 #endif
 }
 
-uint32_t rt_dynres_scale(uint32_t game) {
+static float dynres_step_latch(float game_f, bool *out_full_dyn, bool *out_warm) {
     bool full_dyn = false;
     bool warm = dynres_thermal_poll(&full_dyn);
-    float game_f = 1.0f;
-    memcpy(&game_f, &game, 4);
+    if (out_full_dyn) *out_full_dyn = full_dyn;
+    if (out_warm) *out_warm = warm;
 #ifdef __ANDROID__
     extern uint64_t renderer_present_count(void);
     uint64_t pf = renderer_present_count();
@@ -2153,10 +2153,70 @@ uint32_t rt_dynres_scale(uint32_t game) {
         LOG("[totk] frame %llu: thermal DRS latched scale %.2f -> %.2f (tier %d)\n",
             (unsigned long long)pf, prev_out, out_f, g_drs_latch.thermal_tier);
     }
+    return out_f;
 #else
-    float out_f = full_dyn ? game_f : 1.0f;
-    (void)warm;
+    return full_dyn ? game_f : 1.0f;
 #endif
+}
+
+// The controller's tier as it stores it (tools/patches.py): unless LARECOMP_DYNRES=1, synchronize [x19 + 0x134]
+// with EcoDrsLatch's active latched scale (1.00x / 0.90x / 0.80x) and hold that tier ID steady for the entire
+// >= 180-frame / >= 4.0 s latch window so there is zero ping-ponging and zero tier/scale desync for Ultrahand /
+// Recall / Fuse / Camera screen-space picking.
+static int dynres_read_tiers(uint64_t ctl, uint32_t ids[64], float scales[64]) {
+    if (ctl < GUEST_LO || ctl > GUEST_HI - 0x160) return 0;
+    uint64_t end = ctl + 0x150, node = *(const uint64_t *)(uintptr_t)(ctl + 0x158);
+    int n = 0;
+    for (int i = 0; i < 64 && node != end && node >= GUEST_LO + 0x18 && node < GUEST_HI; i++) {
+        ids[n] = *(const uint32_t *)(uintptr_t)(node - 8);
+        memcpy(&scales[n], (const void *)(uintptr_t)(node - 0x14), 4);
+        n++;
+        node = *(const uint64_t *)(uintptr_t)(node + 8);
+    }
+    return n;
+}
+
+static float dynres_tier_scale(uint64_t ctl, uint32_t tier) {
+    if (tier == 0xffffffffu) return 1.0f;
+    if (ctl < GUEST_LO || ctl > GUEST_HI - 0x160) return 1.0f;
+    uint64_t end = ctl + 0x150, node = *(const uint64_t *)(uintptr_t)(ctl + 0x158);
+    for (int i = 0; i < 64 && node != end && node >= GUEST_LO + 0x18 && node < GUEST_HI; i++) {
+        if (*(const uint32_t *)(uintptr_t)(node - 8) == tier) {
+            float f;
+            memcpy(&f, (const void *)(uintptr_t)(node - 0x14), 4);
+            return f;
+        }
+        node = *(const uint64_t *)(uintptr_t)(node + 8);
+    }
+    return 1.0f;
+}
+
+static uint32_t dynres_sync_tier(uint64_t ctl, uint32_t cur, uint32_t want, float latched_scale) {
+    float now = dynres_tier_scale(ctl, cur);
+    float next = (want == cur) ? now : dynres_tier_scale(ctl, want);
+    uint32_t ids[64];
+    float scales[64];
+    int ntiers = dynres_read_tiers(ctl, ids, scales);
+    return eco_cpu_thermal_drs_select_tier_id(latched_scale, cur, now, want, next, ids, scales, ntiers);
+}
+
+uint32_t rt_dynres_scale_ctl(uint64_t ctl, uint32_t game, bool *out_tier_changed) {
+    if (out_tier_changed) *out_tier_changed = false;
+    bool full_dyn = false, warm = false;
+    float game_f = 1.0f;
+    memcpy(&game_f, &game, 4);
+    float out_f = dynres_step_latch(game_f, &full_dyn, &warm);
+    if (!full_dyn && ctl >= GUEST_LO && ctl <= GUEST_HI - 0x160) {
+        uint32_t *p = (uint32_t *)(uintptr_t)(ctl + 0x134);
+        uint32_t cur = *p;
+        uint32_t target = dynres_sync_tier(ctl, cur, cur, out_f);
+        if (target != cur) {
+            *p = target;
+            if (out_tier_changed) *out_tier_changed = true;
+            LOG("[totk] dynamic resolution tier %d (%.2f) -> %d (%.2f): synced to thermal DRS latch\n",
+                (int)cur, dynres_tier_scale(ctl, cur), (int)target, dynres_tier_scale(ctl, target));
+        }
+    }
     uint32_t out_bits = 0x3f800000u;
     memcpy(&out_bits, &out_f, 4);
     static uint32_t last = 0x3f800000u;
@@ -2173,33 +2233,28 @@ uint32_t rt_dynres_scale(uint32_t game) {
     }
     return out_bits;
 }
-// The controller's tier as it stores it (tools/patches.py): unless LARECOMP_DYNRES=1, keep the stored tier stable
-// (only stepping up toward 100 % if ever below) so TotK never triggers its 1-frame scenery skip on tier-id changes,
-// while rt_dynres_scale() cleanly drives the stepped thermal DRS scale (1.00x / 0.90x / 0.80x) with hold hysteresis.
-static float dynres_tier_scale(uint64_t ctl, uint32_t tier) {
-    if (tier == 0xffffffffu) return 1.0f;
-    uint64_t end = ctl + 0x150, node = *(const uint64_t *)(uintptr_t)(ctl + 0x158);
-    for (int i = 0; i < 64 && node != end && node >= GUEST_LO + 0x18 && node < GUEST_HI; i++) {
-        if (*(const uint32_t *)(uintptr_t)(node - 8) == tier) {
-            float f;
-            memcpy(&f, (const void *)(uintptr_t)(node - 0x14), 4);
-            return f;
-        }
-        node = *(const uint64_t *)(uintptr_t)(node + 8);
-    }
-    return 1.0f;
+
+uint32_t rt_dynres_scale(uint32_t game) {
+    return rt_dynres_scale_ctl(0, game, NULL);
 }
+
 uint32_t rt_dynres_tier(uint64_t ctl, uint32_t cur, uint32_t want) {
-    bool full_dyn = false;
-    bool warm = dynres_thermal_poll(&full_dyn);
-    if (full_dyn || want == cur) return want;
-    float now = dynres_tier_scale(ctl, cur), next = dynres_tier_scale(ctl, want);
-    bool take = next > now + 0.0005f;
-    static int n;
-    if (n++ < 24)
-        LOG("[totk] dynamic resolution tier %d (%.2f) -> %d (%.2f): %s%s\n", (int)cur, now, (int)want, next,
-            take ? "taken" : "kept", warm ? " (thermal DRS latched)" : "");
-    return take ? want : cur;
+    bool full_dyn = false, warm = false;
+    float latched_scale = dynres_step_latch(dynres_tier_scale(ctl, want), &full_dyn, &warm);
+    if (full_dyn) return want;
+    uint32_t target = dynres_sync_tier(ctl, cur, want, latched_scale);
+    if (target != cur) {
+        LOG("[totk] dynamic resolution tier %d (%.2f) -> %d (%.2f): synced (want %d, %.2f)%s\n",
+            (int)cur, dynres_tier_scale(ctl, cur), (int)target, dynres_tier_scale(ctl, target),
+            (int)want, dynres_tier_scale(ctl, want), warm ? " (thermal DRS latched)" : "");
+    } else if (want != cur) {
+        static int n;
+        if (n++ < 24)
+            LOG("[totk] dynamic resolution tier %d (%.2f) -> %d (%.2f): kept%s\n",
+                (int)cur, dynres_tier_scale(ctl, cur), (int)want, dynres_tier_scale(ctl, want),
+                warm ? " (thermal DRS latched)" : "");
+    }
+    return target;
 }
 
 #ifdef __ANDROID__

@@ -16,7 +16,7 @@ enum {
     HEAP_VC_BUDGET_DEFAULT_MB = 768,
     HEAP_PLACED_LOW_RAM_THRESH_GB = 10,   // matches alias_memory.c (< 10 GB disables vk_vamm)
     HEAP_PROG_KEEP_DEFAULT = 1000,        // legacy Mali / low-RAM copy-mode program cap
-    HEAP_PROG_KEEP_PLACED = 1000,         // placed-heap default: keeps active combat/UI/hit-flash programs warm on 8 GB S22
+    HEAP_PROG_KEEP_PLACED = 1250,         // p14 placed-heap default: +250 headroom prevents 1000-cap eviction churn at ~10 min (~12-15 MB host RAM)
     HEAP_RING_CHUNK_DEFAULT_MB = 64,      // normal transient ring chunk size
     HEAP_RING_CHUNK_TIGHT_MB = 16,        // transient ring chunk size on low-RAM or <10 GB GPU-placed heap (avoids +192 MB bursts)
     HEAP_RING_KEEP_DEFAULT = 4,           // normal transient ring kept chunk count
@@ -334,8 +334,8 @@ static inline bool heap_ring_chunk_pinned_for_frame(uint64_t chunk_frame_pin, ui
 // Program cache keep limit (LARECOMP_PROG_KEEP):
 //   - Explicit env var overrides (0 = never evict, >0 = exact cap).
 //   - When pipe_keep <= 0, program eviction stays disabled (0).
-//   - With a GPU-placed guest heap (gmem_placed), raise default from 1000 to 1500 (matching pipe_keep) so hitting
-//     1000 programs during extended open-world sprinting does not evict ~200 active programs and trigger re-compile stutters.
+//   - With a GPU-placed guest heap (gmem_placed), use 1250 so extended open-world traversal & Ultrahand sessions
+//     avoid hitting the 1000-program cap every minute while adding only ~12-15 MB host RAM.
 static inline int heap_prog_keep_limit(int pipe_keep_val, bool gmem_placed, const char *env_val) {
     if (env_val && *env_val) {
         int v = atoi(env_val);
@@ -343,6 +343,12 @@ static inline int heap_prog_keep_limit(int pipe_keep_val, bool gmem_placed, cons
     }
     if (pipe_keep_val <= 0) return 0;
     return gmem_placed ? HEAP_PROG_KEEP_PLACED : HEAP_PROG_KEEP_DEFAULT;
+}
+
+// Gentle program eviction target (90% of keep, matching pipe_evict's 92% instead of dumping 20% in one burst).
+static inline int heap_prog_evict_target_count(int keep) {
+    if (keep <= 0) return 0;
+    return (keep * 90) / 100;
 }
 
 // Transient ring chunk size (LARECOMP_RING_CHUNK_MB overrides when > 0, clamped to 4..256 MB).
@@ -1100,6 +1106,70 @@ static inline uint64_t heap_snap_keep_max_bytes(bool low_ram, bool placed_tight_
 static inline unsigned heap_pcache_big_mb(bool low_ram, bool placed_tight_ram, const char *env_mb) {
     if (env_mb && *env_mb) return (unsigned)strtoul(env_mb, NULL, 10);
     return (low_ram || placed_tight_ram) ? 12u : 32u;
+}
+
+// p14 Pipeline cache file limit (vk_pipelines.bin binary format unchanged):
+//   - <= 6 GB RAM (or unknown): 64 MiB (legacy cap)
+//   - > 6 GB .. <= 8 GB RAM (e.g. Galaxy S22 7220 MB): 160 MiB (prevents 64 MiB save-skip after ~12 min)
+//   - > 8 GB RAM: 192 MiB
+//   - LARECOMP_PCACHE_MAX_MB overrides (> 0, clamped to 16..512 MiB).
+enum {
+    HEAP_PCACHE_MAX_LOW_MB = 64u,
+    HEAP_PCACHE_MAX_8GB_MB = 160u,
+    HEAP_PCACHE_MAX_HIGH_MB = 192u,
+    HEAP_PCACHE_SAVE_MIN_AVAIL_MB = 600u,
+    HEAP_PCACHE_BG_DIRTY_BYTES = 65536u,
+    HEAP_SCUDO_PURGE_PERIOD_MS = 60000u,
+    HEAP_SCUDO_PURGE_LOW_MEM_MB = 1100u,
+    HEAP_SCUDO_PURGE_LOW_MEM_GAP_MS = 20000u,
+    HEAP_SCUDO_PURGE_EVICT_GAP_MS = 15000u,
+    HEAP_SCUDO_PURGE_FORCE_GAP_MS = 2000u,
+};
+
+static inline size_t heap_pcache_max_bytes(uint64_t total_ram_bytes, const char *env_max_mb) {
+    if (env_max_mb && *env_max_mb) {
+        long mb = atol(env_max_mb);
+        if (mb > 0) {
+            if (mb < 16L) mb = 16L;
+            if (mb > 512L) mb = 512L;
+            return (size_t)mb << 20;
+        }
+    }
+    if (total_ram_bytes > (8ull << 30)) return (size_t)HEAP_PCACHE_MAX_HIGH_MB << 20;
+    if (total_ram_bytes > (6ull << 30)) return (size_t)HEAP_PCACHE_MAX_8GB_MB << 20;
+    return (size_t)HEAP_PCACHE_MAX_LOW_MB << 20;
+}
+
+// Guard vk_pipeline_cache_save() against triggering Android lmkd under acute low memory (< 600 MB MemAvailable).
+// avail_mb == 0 means /proc/meminfo could not be read -> allow save.
+static inline bool heap_pcache_save_mem_ok(uint64_t avail_mb) {
+    return avail_mb == 0ull || avail_mb >= (uint64_t)HEAP_PCACHE_SAVE_MIN_AVAIL_MB;
+}
+
+// True when a background transition (SDL_EVENT_WILL_ENTER_BACKGROUND) has enough new compiled pipelines (> 64 KB)
+// to justify persisting vk_pipelines.bin immediately (bypassing the 150 s periodic big-cache throttle).
+static inline bool heap_pcache_bg_save_dirty(size_t cur_bytes, size_t saved_bytes) {
+    return cur_bytes > saved_bytes && (cur_bytes - saved_bytes) > (size_t)HEAP_PCACHE_BG_DIRTY_BYTES;
+}
+
+// Rate-limiting for Android Scudo allocator purging (M_PURGE_ALL with M_PURGE fallback):
+//   - Forced purges (after vk-cache save, backgrounding, prog_evict, emergency eviction): >= 2 s gap.
+//   - Normal eviction purges: >= 15 s gap.
+static inline bool heap_scudo_purge_allowed(uint64_t now_ms, uint64_t last_purge_ms, bool force) {
+    uint64_t min_gap = force ? (uint64_t)HEAP_SCUDO_PURGE_FORCE_GAP_MS : (uint64_t)HEAP_SCUDO_PURGE_EVICT_GAP_MS;
+    if (!last_purge_ms || now_ms < last_purge_ms) return true;
+    return (now_ms - last_purge_ms) >= min_gap;
+}
+
+// Periodic background Scudo purge cadence:
+//   - Every ~60 s during normal gameplay to return freed scudo:secondary large blocks back to the OS.
+//   - Every ~20 s whenever MemAvailable drops below 1100 MB to keep RSS safely away from Android lmkd.
+static inline bool heap_scudo_periodic_purge_due(uint64_t now_ms, uint64_t last_purge_ms, uint64_t avail_mb) {
+    uint64_t period = (avail_mb > 0ull && avail_mb < (uint64_t)HEAP_SCUDO_PURGE_LOW_MEM_MB)
+                          ? (uint64_t)HEAP_SCUDO_PURGE_LOW_MEM_GAP_MS
+                          : (uint64_t)HEAP_SCUDO_PURGE_PERIOD_MS;
+    if (!last_purge_ms || now_ms < last_purge_ms) return now_ms >= period;
+    return (now_ms - last_purge_ms) >= period;
 }
 
 // Async submission cadence on tight RAM: 4.5 ms pass-boundary chunks / 7.5 ms mid-pass splits keep CPU+GPU

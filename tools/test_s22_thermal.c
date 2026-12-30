@@ -303,29 +303,28 @@ int main(void) {
     assert(eco_cpu_big_only_mask(two_cluster, 8, &big_mask, &bmin_mhz, &bmax_mhz, &bcnt) == false);
     assert(eco_cpu_bg_mask(two_cluster, 8, &mask, &cnt) == false);
 
-    // Compiler concurrency throttling: capped at 2, stays at 2 during thermal == 2 (MODERATE) while batt < 41.5 C
-    // (Samsung S22 reports MODERATE at 37.8 C), dropping to 1 only at batt >= 41.5 C, thermal >= 3 (SEVERE),
+    // Compiler concurrency throttling (p14): capped at 2, stays at 2 while batt < 42.0 C && thermal < 4
+    // (Samsung S22 reports SEVERE (3) at ~38.0 C), dropping to 1 only at batt >= 42.0 C, thermal >= 4 (CRITICAL),
     // or fallback headroom >= 0.90 when thermal status is unavailable (< 0).
     bool hot = false;
-    assert(eco_cpu_compile_slots(4, 37800, 2, 950, &hot) == 2 && !hot);  // S22 37.8 C + MODERATE + noisy headroom -> stays 2!
-    assert(eco_cpu_compile_slots(2, 41400, 2, 950, &hot) == 2 && !hot);  // 41.4 C + MODERATE -> still 2!
-    assert(eco_cpu_compile_slots(4, 41500, 2, 700, &hot) == 1 && hot);   // 41.5 C -> drops to 1
-    assert(eco_cpu_compile_slots(4, 41000, 2, 700, &hot) == 1 && hot);   // 1 C hysteresis holds 1 worker
-    assert(eco_cpu_compile_slots(4, 40500, 2, 950, &hot) == 2 && !hot);  // cooled to 40.5 C + MODERATE (even noisy headroom) -> back to 2
-    assert(eco_cpu_compile_slots(4, 39000, 3, 700, &hot) == 1 && hot);   // PowerManager SEVERE (3) drops to 1
-    assert(eco_cpu_compile_slots(4, 39000, 3, 500, &hot) == 1 && hot);   // stays 1 while still SEVERE
-    assert(eco_cpu_compile_slots(4, 39000, 2, 950, &hot) == 2 && !hot);  // drops below SEVERE while temp <= 40.5 C -> back to 2
+    assert(eco_cpu_compile_slots(4, 38000, 3, 950, &hot) == 2 && !hot);  // S22 38.0 C + SEVERE (3) + noisy headroom -> stays 2!
+    assert(eco_cpu_compile_slots(2, 41900, 3, 950, &hot) == 2 && !hot);  // 41.9 C + SEVERE (3) -> still 2!
+    assert(eco_cpu_compile_slots(4, 42000, 3, 700, &hot) == 1 && hot);   // 42.0 C -> drops to 1
+    assert(eco_cpu_compile_slots(4, 41500, 3, 700, &hot) == 1 && hot);   // 1 C hysteresis holds 1 worker
+    assert(eco_cpu_compile_slots(4, 41000, 3, 950, &hot) == 2 && !hot);  // cooled to 41.0 C + thermal < 4 -> back to 2
+    assert(eco_cpu_compile_slots(4, 39000, 4, 700, &hot) == 1 && hot);   // PowerManager CRITICAL (4) drops to 1
+    assert(eco_cpu_compile_slots(4, 39000, 4, 500, &hot) == 1 && hot);   // stays 1 while still CRITICAL
+    assert(eco_cpu_compile_slots(4, 39000, 3, 950, &hot) == 2 && !hot);  // drops below CRITICAL while temp <= 41.0 C -> back to 2
     assert(eco_cpu_compile_slots(2, 36400, -1, 920, &hot) == 1 && hot);  // fallback when thermal status unavailable (-1)
     assert(eco_cpu_compile_slots(2, 36400, -1, 850, &hot) == 1 && hot);  // fallback headroom > 0.80 holds 1
     assert(eco_cpu_compile_slots(2, 36400, -1, 800, &hot) == 2 && !hot); // fallback headroom <= 0.80 clears
     assert(eco_cpu_compile_slots(1, 35000, 0, 200, &hot) == 1 && !hot);  // respects lower memory/maps cap of 1
 
-    // MemAvailable gate under eco-cpu: keeps 2 workers at 930-1050 MB and 640 MB, drops to 1 below 600 MB (Turnip) / 300 MB (Mali).
+    // MemAvailable gate under eco-cpu (p14): keeps 2 workers while MemAvailable >= 700 MB (Turnip) / >= 300 MB (Mali).
     assert(eco_cpu_gate_mem_slots(2, 1050, false, true, 0) == 2);
     assert(eco_cpu_gate_mem_slots(2, 930, false, true, 0) == 2);
-    assert(eco_cpu_gate_mem_slots(2, 640, false, true, 0) == 2);
-    assert(eco_cpu_gate_mem_slots(2, 600, false, true, 0) == 2);
-    assert(eco_cpu_gate_mem_slots(2, 599, false, true, 0) == 1);
+    assert(eco_cpu_gate_mem_slots(2, 700, false, true, 0) == 2);
+    assert(eco_cpu_gate_mem_slots(2, 699, false, true, 0) == 1);
     assert(eco_cpu_gate_mem_slots(2, 400, true, true, 0) == 2);
     assert(eco_cpu_gate_mem_slots(2, 299, true, true, 0) == 1);
     assert(eco_cpu_gate_mem_slots(2, 700, false, true, 750) == 1);      // LARECOMP_GATE_ONE_MB override
@@ -370,13 +369,16 @@ int main(void) {
     assert(async_skip_nodepth_allow(0, false, true, true) == false);
     assert(async_skip_nodepth_allow(2, false, true, false) == true);
 
-    // Program cache keep limit (LARECOMP_PROG_KEEP & placed-heap 1000 default).
-    assert(heap_prog_keep_limit(2400, true, NULL) == 1000);
-    assert(heap_prog_keep_limit(2400, true, "") == 1000);
+    // Program cache keep limit (p14: 1250 default on placed-heap, 1000 legacy; 90% gentle evict target).
+    assert(heap_prog_keep_limit(2400, true, NULL) == 1250);
+    assert(heap_prog_keep_limit(2400, true, "") == 1250);
     assert(heap_prog_keep_limit(2400, false, NULL) == 1000);
     assert(heap_prog_keep_limit(0, true, NULL) == 0);
     assert(heap_prog_keep_limit(2400, true, "0") == 0);
     assert(heap_prog_keep_limit(2400, true, "2000") == 2000);
+    assert(heap_prog_evict_target_count(1250) == 1125);
+    assert(heap_prog_evict_target_count(1000) == 900);
+    assert(heap_prog_evict_target_count(0) == 0);
 
     // --- 4b. Placed-heap 8 GB transient ring & VMA block policy (Purah Pad map / inventory / pause menu spike fix) ---
     assert(heap_placed_tight_ram(true, 7400ull << 20) == true);       // 8 GB phone with placed heap
@@ -2698,8 +2700,69 @@ int main(void) {
             assert(heap_vk_should_coalesce_list(true, 100ull * MS, 113ull * MS, 12000L, 12u) == true);   // < 64 ops
             assert(heap_vk_should_coalesce_list(true, 100ull * MS, 113ull * MS, 12000L, 64u) == false);  // flush chunk
         }
+        // p14 Ultrahand / picking DRS tier-ID synchronization with EcoDrsLatch:
+        {
+            // TotK 1.4.3 tier table (-1/0 = 1.00x, 1/2 = 0.90x, 3/4 = 0.80x):
+            const uint32_t tids[5] = {0u, 1u, 2u, 3u, 4u};
+            const float tscales[5] = {1.00f, 0.90f, 0.90f, 0.80f, 0.80f};
+            // Latched 1.00x keeps -1 steady even if game asks for tier 4 (0.80) or tier 0 (1.00):
+            assert(eco_cpu_thermal_drs_select_tier_id(1.00f, 0xffffffffu, 1.00f, 4u, 0.80f, tids, tscales, 5) == 0xffffffffu);
+            assert(eco_cpu_thermal_drs_select_tier_id(1.00f, 0xffffffffu, 1.00f, 0u, 1.00f, tids, tscales, 5) == 0xffffffffu);
+            // Latched 0.80x with cur=-1 (1.00x) and want=4 (0.80x) takes tier 4 (fixes Ultrahand picking desync!):
+            assert(eco_cpu_thermal_drs_select_tier_id(0.80f, 0xffffffffu, 1.00f, 4u, 0.80f, tids, tscales, 5) == 4u);
+            // Latched 0.80x with cur=-1 even when game did NOT step (want=-1) syncs via table scan -> tier 4:
+            assert(eco_cpu_thermal_drs_select_tier_id(0.80f, 0xffffffffu, 1.00f, 0xffffffffu, 1.00f, tids, tscales, 5) == 4u);
+            // Once synced at tier 4 (0.80x), holds tier 4 steady even if game ping-pongs want=-1 or want=3:
+            assert(eco_cpu_thermal_drs_select_tier_id(0.80f, 4u, 0.80f, 0xffffffffu, 1.00f, tids, tscales, 5) == 4u);
+            assert(eco_cpu_thermal_drs_select_tier_id(0.80f, 4u, 0.80f, 3u, 0.80f, tids, tscales, 5) == 4u);
+            // Latched 0.90x from tier 4 syncs to 0.90x tier (want=2 preferred, or table scan -> 2):
+            assert(eco_cpu_thermal_drs_select_tier_id(0.90f, 4u, 0.80f, 1u, 0.90f, tids, tscales, 5) == 1u);
+            assert(eco_cpu_thermal_drs_select_tier_id(0.90f, 4u, 0.80f, 4u, 0.80f, tids, tscales, 5) == 2u);
+            // Returning to 1.00x from tier 2 restores -1 (0xffffffffu):
+            assert(eco_cpu_thermal_drs_select_tier_id(1.00f, 2u, 0.90f, 2u, 0.90f, tids, tscales, 5) == 0xffffffffu);
+            // Empty/uninitialized list preserves cur safely:
+            assert(eco_cpu_thermal_drs_select_tier_id(0.80f, 0xffffffffu, 1.00f, 0xffffffffu, 1.00f, NULL, NULL, 0) == 0xffffffffu);
+        }
+
+        // p14 Pipeline cache limit, low-memory save guard, background dirty check, & Scudo M_PURGE_ALL cadence:
+        {
+            const uint64_t GB = 1ull << 30;
+            const size_t MB = 1u << 20;
+            // Cache file limit tiers: <= 6 GB -> 64 MB, 6..8 GB (S22 7220 MB) -> 160 MB, > 8 GB -> 192 MB, env clamps 16..512 MB:
+            assert(heap_pcache_max_bytes(0ull, NULL) == 64u * MB);
+            assert(heap_pcache_max_bytes(6ull * GB, NULL) == 64u * MB);
+            assert(heap_pcache_max_bytes(7220ull << 20, NULL) == 160u * MB);
+            assert(heap_pcache_max_bytes(8ull * GB, NULL) == 160u * MB);
+            assert(heap_pcache_max_bytes(12ull * GB, NULL) == 192u * MB);
+            assert(heap_pcache_max_bytes(7220ull << 20, "128") == 128u * MB);
+            assert(heap_pcache_max_bytes(7220ull << 20, "4") == 16u * MB);
+            assert(heap_pcache_max_bytes(7220ull << 20, "999") == 512u * MB);
+
+            // Low-memory save guard (< 600 MB MemAvailable defers save; 0 = unreadable -> allow):
+            assert(heap_pcache_save_mem_ok(0ull) == true);
+            assert(heap_pcache_save_mem_ok(600ull) == true);
+            assert(heap_pcache_save_mem_ok(599ull) == false);
+
+            // Background save dirty check (> 64 KB growth):
+            assert(heap_pcache_bg_save_dirty(64u * MB, 64u * MB) == false);
+            assert(heap_pcache_bg_save_dirty(64u * MB + 65536u, 64u * MB) == false);
+            assert(heap_pcache_bg_save_dirty(64u * MB + 65537u, 64u * MB) == true);
+
+            // Scudo purge throttling (force >= 2 s, normal >= 15 s) & periodic cadence (60 s normal, 20 s when MemAvailable < 1100 MB):
+            assert(heap_scudo_purge_allowed(5000ull, 0ull, false) == true);
+            assert(heap_scudo_purge_allowed(15000ull, 10000ull, false) == false);
+            assert(heap_scudo_purge_allowed(25000ull, 10000ull, false) == true);
+            assert(heap_scudo_purge_allowed(11999ull, 10000ull, true) == false);
+            assert(heap_scudo_purge_allowed(12000ull, 10000ull, true) == true);
+            assert(heap_scudo_periodic_purge_due(59999ull, 0ull, 1500ull) == false);
+            assert(heap_scudo_periodic_purge_due(60000ull, 0ull, 1500ull) == true);
+            assert(heap_scudo_periodic_purge_due(69999ull, 10000ull, 1100ull) == false);
+            assert(heap_scudo_periodic_purge_due(70000ull, 10000ull, 1100ull) == true);
+            assert(heap_scudo_periodic_purge_due(29999ull, 10000ull, 1099ull) == false);
+            assert(heap_scudo_periodic_purge_due(30000ull, 10000ull, 1099ull) == true);
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/2400/1000 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix, eco_cpu + guest_workers + thermal_drs + p14_drs_tier_sync_and_workers, heap_vb_policy 96/330/2400/1250 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge, snap_large)\n");
     return 0;
 }

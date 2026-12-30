@@ -3297,7 +3297,7 @@ static void start_workers(void) {
     const char *gate = getenv("LARECOMP_COMPILE_GATE");  // (=0: off; an explicit worker count wins too)
     g_gate_off = n < 2 || workers || (gate && atoi(gate) == 0);
     if (eco_cpu)
-        LOG("[vk] eco-cpu: %d background compiler worker%s (nice +10, non-prime affinity, thermal drop to 1 at >= 42 C / thermal >= 2)\n",
+        LOG("[vk] eco-cpu: %d background compiler worker%s (nice +10, non-prime affinity, thermal drop to 1 at >= 42.0 C / thermal >= 4 / MemAvailable < 700 MB)\n",
             n, n == 1 ? "" : "s");
 #endif
     for (int i = 0; i < n; i++) { pthread_t t; if (pthread_create(&t, NULL, worker, NULL) == 0) pthread_detach(t); }
@@ -5856,11 +5856,13 @@ static void translate_program(void *arg) {
     pthread_mutex_unlock(&translate_lock);
     if (!p->vi->msl) {
         LOG("[shader] VS translate failed: %s (code %llx)\n", p->vi->error, (unsigned long long)p->code[0]);
+        prog_release_glsl(p);
         signal_build_done(&p->state, 2);
         return;
     }
     if (!p->fi->msl) {
         LOG("[shader] FS translate failed: %s\n", p->fi->error);
+        prog_release_glsl(p);
         signal_build_done(&p->state, 2);
         return;
     }
@@ -5912,6 +5914,7 @@ static void translate_program(void *arg) {
         char *g = glsl_input_att(p->fi->msl, p->fetch_slot, p->fetch_att, p->fetch_n, why, sizeof why);
         if (!g) {
             LOG("[shader] fs %llx: not readable as input attachments: %s\n", (unsigned long long)p->code[1], why);
+            prog_release_glsl(p);
             signal_build_done(&p->state, 2);
             return;
         }
@@ -6567,7 +6570,7 @@ static void pipe_evict(void) {
         if (slice_cap && gone >= slice_cap && live > target) return;  // continue next frame
         pipe_evict_draining = false;
         pipe_evict_next_s = g_exec_s + 10;
-        if (pipe_evict_drain_gone >= 128) vk_malloc_purge_request(false);
+        if (pipe_evict_drain_gone >= 32) vk_malloc_purge_request(false);
         static int nlog;
         if (pipe_evict_drain_gone && nlog++ < 24)
             LOG("[vk] pipelines: %d %s ones destroyed (%d slices, max %d/frame), %d kept (cap %d)\n",
@@ -6691,7 +6694,7 @@ static void prog_evict(void) {
     if (keep <= 0 || g_exec_s < next || live <= keep) return;
     next = g_exec_s + 10;  // (every 10 s)
     uint64_t done = vk_completed_seq();
-    int target = keep * 4 / 5, freed = 0, fpipes = 0;
+    int target = heap_prog_evict_target_count(keep), freed = 0, fpipes = 0;
     int prog_slice_budget = 32;  // cap single-frame program/pipeline teardown to avoid frame stalls
     static uint32_t ages[4];
     static int npasses;
@@ -6701,17 +6704,18 @@ static void prog_evict(void) {
             ages[0] = ages[1] = (uint32_t)atoi(e);
             npasses = 2;
         } else {
-            // 10 min -> 3 min down to 80% of keep; then 60 s down to keep, and 30 s only during >+128 bursts.
+            // 10 min -> 3 min down to 90% of keep; then 2 min down to keep, and 60 s only during >+64 bursts
+            // (protects recently-used Ultrahand/area programs from premature eviction and synchronous rebuilds).
             ages[0] = 600;
             ages[1] = 180;
-            ages[2] = 60;
-            ages[3] = 30;
+            ages[2] = 120;
+            ages[3] = 60;
             npasses = 4;
         }
     }
     for (int pass = 0; pass < npasses && live > target && freed < prog_slice_budget && fpipes < HEAP_PIPE_EVICT_SLICE_MAX; pass++) {
         int pass_target = pass < 2 ? target : keep;
-        if (pass == 3 && live <= keep + 128) break;
+        if (pass == 3 && live <= keep + 64) break;
         if (live <= pass_target) break;
         int want = live - pass_target;
         if (want > prog_slice_budget - freed) want = prog_slice_budget - freed;
@@ -6738,7 +6742,7 @@ static void prog_evict(void) {
         cache_drop(&prog_cache, prog_gone);
         freed += marked, live -= marked;
     }
-    if (freed > 0) vk_malloc_purge_request(false);
+    if (freed > 0) vk_malloc_purge_request(true);
     static int nlog;
     if (freed && nlog++ < 20) LOG("[vk] programs: %d unused ones freed with %d pipeline keys, %d kept\n", freed, fpipes, live);
 }
@@ -9949,8 +9953,8 @@ placed_ahb:  // (MEMFD_FAILED: the heap as an Android hardware buffer)
     gmem_coherent = type >= 0 && (mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     gmem_placed = true;
     atomic_store_explicit(&g_heap_place_done, true, memory_order_relaxed);
-    pipe_keep_val = -1;  // re-evaluate pipe_keep() with gmem_placed == true (1500 default on <10 GB)
-    prog_keep_val = -1;  // re-evaluate prog_keep() with gmem_placed == true (1500 default)
+    pipe_keep_val = -1;  // re-evaluate pipe_keep() with gmem_placed == true (2400 default on <10 GB)
+    prog_keep_val = -1;  // re-evaluate prog_keep() with gmem_placed == true (1250 default)
     gmem_file = memfd;
     gcopy_mode = false;
     gmem_bda = 0;

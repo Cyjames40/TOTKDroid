@@ -16,6 +16,9 @@
 #ifndef M_PURGE
 #define M_PURGE (-101)
 #endif
+#ifndef M_PURGE_ALL
+#define M_PURGE_ALL (-104)
+#endif
 #ifndef M_CACHE_COUNT_MAX
 #define M_CACHE_COUNT_MAX (-200)
 #endif
@@ -46,6 +49,42 @@ static VkDebugUtilsMessengerEXT messenger;
 static pthread_mutex_t g_pcache_io_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef __ANDROID__
 static size_t g_pcache_loaded_bytes;
+
+static size_t pcache_max_bytes(void) {
+    static size_t cached;
+    if (!cached) {
+        extern bool vk_low_ram_auto(long *total_mb);
+        long total_mb = 0;
+        vk_low_ram_auto(&total_mb);
+        uint64_t ram_bytes = total_mb > 0 ? ((uint64_t)total_mb << 20) : 0ull;
+        cached = heap_pcache_max_bytes(ram_bytes, getenv("LARECOMP_PCACHE_MAX_MB"));
+    }
+    return cached;
+}
+
+static uint64_t pcache_mem_avail_mb(void) {
+    char b[2048];
+    FILE *f = fopen("/proc/meminfo", "re");
+    if (!f) return 0;
+    size_t n = fread(b, 1, sizeof b - 1, f);
+    fclose(f);
+    b[n] = 0;
+    const char *p = strstr(b, "MemAvailable:");
+    return p ? (uint64_t)(atoll(p + 13) / 1024) : 0;
+}
+
+// Safely purges Android Scudo primary + secondary large-block caches (M_PURGE_ALL on API 34+, falling back to M_PURGE).
+static void scudo_purge_now(void) {
+    if (getenv("LARECOMP_NO_MALLOC_TRIM")) return;
+    bool ok = false;
+#ifdef M_PURGE_ALL
+    ok = mallopt(M_PURGE_ALL, 0) != 0;
+#endif
+#ifdef M_PURGE
+    if (!ok) (void)mallopt(M_PURGE, 0);
+#endif
+    (void)ok;
+}
 #endif
 
 // Diagnostic byte search helper used on request (e.g. LARECOMP_FIND_HEX).
@@ -1133,18 +1172,35 @@ static void create_device(void) {
     // read nor written - every pipeline compiled cold, for measuring)
     size_t sz = 0;
     void *data = NULL;
+#ifdef __ANDROID__
+    bool load_used_mmap = false;
+    size_t load_alloc_sz = 0;
+    size_t cache_cap = pcache_max_bytes();
+#endif
     FILE *fp = getenv("LARECOMP_VK_NO_PIPELINE_CACHE") ? NULL : fopen("cache/vk_pipelines.bin", "rb");
     if (fp) {
 #ifdef __ANDROID__  // (a size cap and the public header checked: a file from another driver or a cut-off write)
         long length = -1;
         if (!fseek(fp, 0, SEEK_END)) length = ftell(fp);
-        if (length >= 32 && (unsigned long)length <= VK_BACKEND_PIPELINE_CACHE_MAX && !fseek(fp, 0, SEEK_SET)) {
-            data = malloc((size_t)length);
-            if (data && fread(data, 1, (size_t)length, fp) == (size_t)length &&
-                vk_backend_cache_compatible(data, (size_t)length, &g_vk.props)) sz = (size_t)length;
+        if (length >= 32 && (size_t)length <= cache_cap && !fseek(fp, 0, SEEK_SET)) {
+            load_alloc_sz = (size_t)length;
+            data = mmap(NULL, load_alloc_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (data != MAP_FAILED) load_used_mmap = true;
+            else data = malloc(load_alloc_sz);
+            if (data && fread(data, 1, load_alloc_sz, fp) == load_alloc_sz &&
+                vk_backend_cache_compatible_ex(data, load_alloc_sz, cache_cap, &g_vk.props))
+                sz = load_alloc_sz;
         }
-        if (!sz) { LOG("[vk-cache] ignoring unreadable, malformed or incompatible pipeline cache; starting empty\n");
-            free(data); data = NULL; }
+        if (!sz) {
+            LOG("[vk-cache] ignoring unreadable, malformed or incompatible pipeline cache; starting empty\n");
+            if (data) {
+                if (load_used_mmap) munmap(data, load_alloc_sz);
+                else free(data);
+                data = NULL;
+            }
+            load_used_mmap = false;
+            load_alloc_sz = 0;
+        }
 #else
         fseek(fp, 0, SEEK_END);
         sz = (size_t)ftell(fp);
@@ -1167,25 +1223,54 @@ static void create_device(void) {
     }
 #ifdef __ANDROID__
     g_pcache_loaded_bytes = sz;
-#endif
+    if (data) {
+        if (load_used_mmap) munmap(data, load_alloc_sz);
+        else free(data);
+    }
+    if (sz > 0) {
+        LOG("[vk-cache] loaded %zu KB (limit %zu MB)\n", sz >> 10, cache_cap >> 20);
+        scudo_purge_now();
+    }
+#else
     free(data);
+#endif
 }
 
-void vk_pipeline_cache_save(void) {
-    if (!g_vk.dev || !g_vk.pcache || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return;
+static bool vk_pipeline_cache_save_ex(bool check_mem, bool request_purge, size_t *out_saved_bytes) {
+    if (out_saved_bytes) *out_saved_bytes = 0;
+    if (!g_vk.dev || !g_vk.pcache || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return false;
     pthread_mutex_lock(&g_pcache_io_lock);
     size_t sz = 0;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) {
         pthread_mutex_unlock(&g_pcache_io_lock);
-        return;
+        return false;
     }
 #ifdef __ANDROID__
-    if (sz > VK_BACKEND_PIPELINE_CACHE_MAX) {
+    size_t max_bytes = pcache_max_bytes();
+    if (sz > max_bytes) {
         static bool told;
-        if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit\n", sz); }
+        if (!told) {
+            told = true;
+            LOG("[vk-cache] save skipped: %zu bytes exceeds the %zu MB cache file limit\n", sz, max_bytes >> 20);
+        }
         pthread_mutex_unlock(&g_pcache_io_lock);
-        return;
+        return false;
     }
+    if (check_mem) {
+        uint64_t av = pcache_mem_avail_mb();
+        if (!heap_pcache_save_mem_ok(av)) {
+            static bool told_mem;
+            if (!told_mem) {
+                told_mem = true;
+                LOG("[vk-cache] save deferred: MemAvailable %llu MB < %u MB safety floor\n",
+                    (unsigned long long)av, (unsigned)HEAP_PCACHE_SAVE_MIN_AVAIL_MB);
+            }
+            pthread_mutex_unlock(&g_pcache_io_lock);
+            return false;
+        }
+    }
+#else
+    (void)check_mem;
 #endif
     void *data = NULL;
 #ifdef __ANDROID__
@@ -1199,15 +1284,20 @@ void vk_pipeline_cache_save(void) {
     if (!data) {
         LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", sz);
         pthread_mutex_unlock(&g_pcache_io_lock);
-        return;
+        return false;
     }
+    bool saved_ok = false;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
         mkdir("cache", 0755);
         FILE *f = fopen("cache/vk_pipelines.bin.tmp", "wb");
         if (f) {
             bool ok = fwrite(data, 1, sz, f) == sz;
             fclose(f);
-            if (ok) { remove("cache/vk_pipelines.bin"); rename("cache/vk_pipelines.bin.tmp", "cache/vk_pipelines.bin"); }
+            if (ok) {
+                remove("cache/vk_pipelines.bin");
+                rename("cache/vk_pipelines.bin.tmp", "cache/vk_pipelines.bin");
+                saved_ok = true;
+            }
         }
     }
 #ifdef __ANDROID__
@@ -1217,6 +1307,17 @@ void vk_pipeline_cache_save(void) {
     free(data);
 #endif
     pthread_mutex_unlock(&g_pcache_io_lock);
+    if (saved_ok && out_saved_bytes) *out_saved_bytes = sz;
+#ifdef __ANDROID__
+    if (saved_ok && request_purge) vk_malloc_purge_request(true);
+#else
+    (void)request_purge;
+#endif
+    return saved_ok;
+}
+
+void vk_pipeline_cache_save(void) {
+    (void)vk_pipeline_cache_save_ex(true, true, NULL);
 }
 
 // ================================================================== swapchain
@@ -3074,14 +3175,15 @@ void vk_wait_ready(void) {
 #ifdef __ANDROID__
 // The pipeline cache to disk off the UI thread (from BOTWRecomp 5082a5e): vkGetPipelineCacheData and the file write
 // stalled touch/window events and held the driver's cache lock against pipeline creation.
-// Also services rate-limited async Scudo M_PURGE requests off the render thread on tight RAM.
+// Also services rate-limited async Scudo M_PURGE_ALL / M_PURGE requests off the render thread to reclaim dead RSS.
 static pthread_mutex_t pcs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t pcs_pipe_idle = PTHREAD_COND_INITIALIZER;
-static bool pcs_req, pcs_up, pcs_purge_req, pcs_purge_force, pcs_pipe_busy;
+static bool pcs_req, pcs_bg_req, pcs_up, pcs_purge_req, pcs_purge_force, pcs_pipe_busy;
 enum { PCS_PIPE_Q_CAP = 1024 };
 static VkPipeline pcs_pipe_q[PCS_PIPE_Q_CAP];
 static uint32_t pcs_pipe_head, pcs_pipe_tail;
+static uint32_t pcs_pipes_destroyed_since_purge;
 static size_t pcs_saved;      // (the cache's size at the last read or save)
 static uint64_t pcs_saved_ms, pcs_last_purge_ms;
 static unsigned pcs_big_mb(void) {
@@ -3092,7 +3194,7 @@ static uint64_t pcs_big_wait_ms(void) {
     const char *e = getenv("LARECOMP_PCACHE_SAVE_BIG_S");
     return (e && *e ? (uint64_t)strtoull(e, NULL, 10) : 150ull) * 1000ull;
 }
-static void pcs_save_if_grown(void) {
+static void pcs_save_if_grown(bool bg_urgent) {
     if (!g_vk.dev || !g_vk.pcache || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return;
     uint64_t t0 = SDL_GetTicks();
     size_t sz = 0;
@@ -3102,15 +3204,17 @@ static void pcs_save_if_grown(void) {
         if (!pcs_saved_ms && (pcs_saved >> 20) >= pcs_big_mb())
             pcs_saved_ms = t0 ? t0 : 1ull;  // pre-loaded large cache: wait for >= 1 MB growth or pcs_big_wait_ms
     }
-    size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
-    if (grown <= 65536) return;
-    // (a large cache with little new in it: later, a rewrite is all of it)
-    if (pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < (1u << 20) && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
-    vk_pipeline_cache_save();
-    pcs_saved = sz;
+    if (!heap_pcache_bg_save_dirty(sz, pcs_saved)) return;
+    size_t grown = sz - pcs_saved;
+    // (a large cache with little new in it: later, a rewrite is all of it — except on app backgrounding where Android lmkd may kill us)
+    if (!bg_urgent && pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < (1u << 20) && t0 - pcs_saved_ms < pcs_big_wait_ms())
+        return;
+    size_t written = 0;
+    if (!vk_pipeline_cache_save_ex(true, false, &written)) return;
+    pcs_saved = written ? written : sz;
     pcs_saved_ms = SDL_GetTicks();
-    LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", sz >> 10, grown >> 10,
-        (unsigned long long)(pcs_saved_ms - t0), (int)pcs_up);
+    LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (%s, thread %d)\n", pcs_saved >> 10, grown >> 10,
+        (unsigned long long)(pcs_saved_ms - t0), bg_urgent ? "background" : "autosave", (int)pcs_up);
 }
 static void *pcache_saver(void *a) {
     (void)a;
@@ -3118,7 +3222,7 @@ static void *pcache_saver(void *a) {
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
     for (;;) {
         pthread_mutex_lock(&pcs_lock);
-        while (!pcs_req && !pcs_purge_req && pcs_pipe_head == pcs_pipe_tail)
+        while (!pcs_req && !pcs_bg_req && !pcs_purge_req && pcs_pipe_head == pcs_pipe_tail)
             pthread_cond_wait(&pcs_cond, &pcs_lock);
         VkPipeline batch[32];
         int nbatch = 0;
@@ -3127,9 +3231,11 @@ static void *pcache_saver(void *a) {
         }
         if (nbatch > 0) pcs_pipe_busy = true;
         bool do_save = pcs_req;
+        bool do_bg_save = pcs_bg_req;
         bool do_purge = pcs_purge_req;
         bool force_purge = pcs_purge_force;
         pcs_req = false;
+        pcs_bg_req = false;
         pcs_purge_req = false;
         pcs_purge_force = false;
         pthread_mutex_unlock(&pcs_lock);
@@ -3137,18 +3243,35 @@ static void *pcache_saver(void *a) {
             for (int i = 0; i < nbatch; i++) {
                 if (batch[i] && g_vk.dev) vkDestroyPipeline(g_vk.dev, batch[i], NULL);
             }
+            pcs_pipes_destroyed_since_purge += (uint32_t)nbatch;
             pthread_mutex_lock(&pcs_lock);
             pcs_pipe_busy = false;
-            if (pcs_pipe_head == pcs_pipe_tail) pthread_cond_broadcast(&pcs_pipe_idle);
+            bool queue_empty = (pcs_pipe_head == pcs_pipe_tail);
+            if (queue_empty) pthread_cond_broadcast(&pcs_pipe_idle);
             pthread_mutex_unlock(&pcs_lock);
+            if (queue_empty && pcs_pipes_destroyed_since_purge >= 32u) {
+                pcs_pipes_destroyed_since_purge = 0;
+                do_purge = true;
+            }
         }
-        if (do_save) pcs_save_if_grown();
+        if (do_bg_save) {
+            pcs_save_if_grown(true);
+            do_purge = true;
+            force_purge = true;
+        } else if (do_save) {
+            size_t before = pcs_saved;
+            pcs_save_if_grown(false);
+            if (pcs_saved != before) {
+                do_purge = true;
+                force_purge = true;
+            }
+        }
         if (do_purge && !getenv("LARECOMP_NO_MALLOC_TRIM")) {
             uint64_t now_ms = SDL_GetTicks();
-            uint64_t min_gap = force_purge ? 2000ull : 15000ull;
-            if (!pcs_last_purge_ms || now_ms < pcs_last_purge_ms || now_ms - pcs_last_purge_ms >= min_gap) {
-                pcs_last_purge_ms = now_ms ? now_ms : 1ull;
-                mallopt(M_PURGE, 0);
+            uint64_t last_ms = __atomic_load_n(&pcs_last_purge_ms, __ATOMIC_RELAXED);
+            if (heap_scudo_purge_allowed(now_ms, last_ms, force_purge)) {
+                __atomic_store_n(&pcs_last_purge_ms, now_ms ? now_ms : 1ull, __ATOMIC_RELAXED);
+                scudo_purge_now();
             }
         }
     }
@@ -3171,14 +3294,38 @@ static bool pcache_saver_ensure_thread(void) {
     return up;
 }
 void vk_malloc_purge_request(bool immediate) {
-    extern bool vk_low_ram(void), vk_placed_tight_ram(void);
-    if (!(vk_low_ram() || vk_placed_tight_ram()) || getenv("LARECOMP_NO_MALLOC_TRIM")) return;
-    if (!pcache_saver_ensure_thread()) return;
+    if (getenv("LARECOMP_NO_MALLOC_TRIM")) return;
+    if (!pcache_saver_ensure_thread()) {
+        uint64_t now_ms = SDL_GetTicks();
+        uint64_t last_ms = __atomic_load_n(&pcs_last_purge_ms, __ATOMIC_RELAXED);
+        if (heap_scudo_purge_allowed(now_ms, last_ms, immediate)) {
+            __atomic_store_n(&pcs_last_purge_ms, now_ms ? now_ms : 1ull, __ATOMIC_RELAXED);
+            scudo_purge_now();
+        }
+        return;
+    }
     pthread_mutex_lock(&pcs_lock);
     pcs_purge_req = true;
     if (immediate) pcs_purge_force = true;
     pthread_cond_signal(&pcs_cond);
     pthread_mutex_unlock(&pcs_lock);
+}
+static void pcache_request_background_save(void) {
+    if (!g_vk.dev || !g_vk.pcache || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) {
+        vk_malloc_purge_request(true);
+        return;
+    }
+    if (pcache_saver_ensure_thread()) {
+        pthread_mutex_lock(&pcs_lock);
+        pcs_bg_req = true;
+        pcs_purge_req = true;
+        pcs_purge_force = true;
+        pthread_cond_signal(&pcs_cond);
+        pthread_mutex_unlock(&pcs_lock);
+    } else {
+        pcs_save_if_grown(true);
+        scudo_purge_now();
+    }
 }
 void vk_defer_destroy_pipeline(VkPipeline pipe) {
     if (!pipe || !g_vk.dev) return;
@@ -3210,17 +3357,28 @@ void vk_defer_destroy_pipeline_drain(void) {
     pthread_mutex_unlock(&pcs_lock);
 }
 static void pcache_autosave_poll(void) {
-    static uint64_t last;
+    static uint64_t last_save_poll, last_mem_poll;
     uint64_t now = SDL_GetTicks();
-    if (!g_vk.dev || !g_vk.pcache || now - last <= 30000 || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return;
-    last = now;
-    if (pcache_saver_ensure_thread()) {
-        pthread_mutex_lock(&pcs_lock);
-        pcs_req = true;
-        pthread_cond_signal(&pcs_cond);
-        pthread_mutex_unlock(&pcs_lock);
-    } else {
-        pcs_save_if_grown();
+    if (!g_vk.dev) return;
+    if (g_vk.pcache && now - last_save_poll > 30000 && !getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) {
+        last_save_poll = now;
+        if (pcache_saver_ensure_thread()) {
+            pthread_mutex_lock(&pcs_lock);
+            pcs_req = true;
+            pthread_cond_signal(&pcs_cond);
+            pthread_mutex_unlock(&pcs_lock);
+        } else {
+            pcs_save_if_grown(false);
+        }
+    }
+    // Periodic Scudo M_PURGE_ALL sweep (~every 60 s, or every 20 s when MemAvailable < 1100 MB) to return
+    // freed scudo:secondary large blocks back to Android and avoid lmkd kills over 20+ min sessions.
+    if (!getenv("LARECOMP_NO_MALLOC_TRIM") && now - last_mem_poll >= 10000) {
+        last_mem_poll = now;
+        uint64_t av = pcache_mem_avail_mb();
+        uint64_t last_ms = __atomic_load_n(&pcs_last_purge_ms, __ATOMIC_RELAXED);
+        if (heap_scudo_periodic_purge_due(now, last_ms, av))
+            vk_malloc_purge_request(false);
     }
 }
 #else
@@ -3246,7 +3404,7 @@ int ui_run(void) {
         while (SDL_WaitEventTimeout(&e, 16)) {
 #endif
 #ifdef __ANDROID__
-            if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) vk_pipeline_cache_save();  // (may not come back)
+            if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) pcache_request_background_save();  // (non-blocking dirty save + Scudo purge before lmkd)
 #endif
             if (e.type == SDL_EVENT_QUIT) rt_window_closed();
             extern bool input_user_blocked(const SDL_Event *e);
