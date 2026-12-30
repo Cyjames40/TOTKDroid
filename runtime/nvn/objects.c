@@ -377,7 +377,8 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         }
         extern uint64_t vk_scene_frame(void), renderer_present_count(void);
         static uint64_t world_since, away_since_ns;
-        static bool prev_in_menu;
+        static bool prev_in_menu, post_load_purged;
+        extern void rt_world_back_set(bool back);
         uint64_t now = renderer_present_count(), seen = vk_scene_frame(), now_ns = plat_now_ns();
         bool on_title = framepace_on_title();
         bool in_menu = framepace_in_menu();
@@ -390,6 +391,8 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
                 LOG("[synclag] off until the world has been back for %d frames (away %d s: title %d, scene %llu frames "
                     "ago)\n", (int)LAG_SETTLE, away_s, on_title, (unsigned long long)(seen && now >= seen ? now - seen : 0));
                 world_since = 0;
+                post_load_purged = false;
+                rt_world_back_set(false);
 #ifdef __ANDROID__
                 texreg_retire_out();
                 vk_note_reload_trim();
@@ -398,14 +401,44 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
             }
         } else {
             away_since_ns = 0;
-            if (!world_since) world_since = now;
+            if (!world_since) { world_since = now; post_load_purged = false; }
         }
         if (!heap_synclag_hold_allow(menu_hold != 0, on_title, world_since, now, seen, (uint64_t)LAG_SETTLE, world))
             lag = 0;
         static bool was_on;
-        if ((lag > 0) != was_on && (was_on = lag > 0))
+        if ((lag > 0) != was_on && (was_on = lag > 0)) {
             LOG("[synclag] on at frame %llu (the world back since frame %llu)\n", (unsigned long long)now,
                 (unsigned long long)world_since);
+            rt_world_back_set(true);
+#ifdef __ANDROID__
+            extern void vk_malloc_purge_request(bool immediate);
+            vk_malloc_purge_request(true);  // p15: immediate off-render-thread M_PURGE_ALL right after loading screen
+#endif
+        }
+        if (lag > 0 && world_since && !post_load_purged && now >= world_since &&
+            now - world_since >= (uint64_t)ECO_CPU_LOAD_SETTLE_FRAMES) {
+            post_load_purged = true;
+#ifdef __ANDROID__
+            extern void vk_malloc_purge_request(bool immediate);
+            vk_malloc_purge_request(true);  // p15: follow-up M_PURGE_ALL after first 60 settled world frames
+#endif
+        }
+    } else {
+        // Fallback when sync_lag is disabled or forced via env: still unlock 2 gameplay compiler workers once
+        // 3D world frames are live (30 frames after first scene frame), and trigger post-load Scudo purge.
+        extern uint64_t vk_scene_frame(void), renderer_present_count(void);
+        extern void rt_world_back_set(bool back);
+        extern bool rt_world_back(void);
+        uint64_t seen = vk_scene_frame(), now = renderer_present_count();
+        if (seen && !framepace_on_title() && now >= seen && now - seen < 20) {
+            if (!rt_world_back() && now >= seen + 30) {
+                rt_world_back_set(true);
+#ifdef __ANDROID__
+                extern void vk_malloc_purge_request(bool immediate);
+                vk_malloc_purge_request(true);
+#endif
+            }
+        }
     }
     extern int vk_ab(const char *what);
     int ab = vk_ab("synclag");
@@ -2089,22 +2122,36 @@ float rt_render_size(int axis, int32_t game, int32_t output_w) {
     float k = output_w > 1920 ? output_w / 1920.0f : 1.0f;
     return w ? (axis ? h : w) / k : (float)game;
 }
-// The dynamic resolution controller's scale (a float's bits, its tier): held at 100 % by default for maximum sharpness,
-// or opt-in thermally stepped under LARECOMP_THERMAL_DRS=1 (default 0) with clean 3-tier thermal ceiling
-// (1.00x <39.0C -> 0.90x >=39.0C -> 0.80x >=41.5C / thermal>=3, 1.2C cool hysteresis) AND >= 180-frame / >= 4.0 s
-// latch hysteresis so TotK never 1-frame ping-pongs between resolutions or thrashes RTs/S2NFG.
-// LARECOMP_DYNRES=1: unrestricted game DRS at all temperatures.
+// p15: world-ready state (false during initial boot / save-reload loading screens, true once [synclag] turns on).
+// Used by exec.c gate_refresh() to keep background shader compilation at 1 worker during loading screens (avoiding
+// the 2-worker loading-screen RAM spike) while keeping 2 workers active throughout normal gameplay.
+static _Atomic bool g_world_back_live;
+void rt_world_back_set(bool back) { atomic_store_explicit(&g_world_back_live, back, memory_order_relaxed); }
+bool rt_world_back(void) { return atomic_load_explicit(&g_world_back_live, memory_order_relaxed); }
+
+// p15 Ultrahand-safe thermal DRS:
+//   - TotK's internal dynamic resolution controller (rt_dynres_scale_ctl / rt_dynres_tier) stays 100% pinned at
+//     1.00x (tier -1) unless LARECOMP_DYNRES=1 is explicitly requested, so TotK's internal depth/object-ID picking,
+//     Ultrahand, Fuse, Recall, and Camera coordinate spaces are NEVER desynchronized.
+//   - Opt-in LARECOMP_THERMAL_DRS=1 (default 0) drives TOTKDroid's transparent Vulkan RS_SCENE resolution scale
+//     (output_scale.c -> renderer_set_scene_scale) via rt_thermal_drs_scene_factor(), using the same clean 3-tier
+//     thermal ceiling (1.00x <39.0C -> 0.90x >=39.0C -> 0.80x >=41.5C / thermal>=3, 1.2C cool hysteresis) AND
+//     >= 180-frame / >= 4.0 s latch hysteresis.
 static EcoDrsLatch g_drs_latch = { .thermal_tier = 0, .latched_scale = 1.0f };
 RT_ON_RESET(dynres_thermal_reset) {
     eco_cpu_thermal_drs_latch_reset(&g_drs_latch);
+    atomic_store_explicit(&g_world_back_live, false, memory_order_relaxed);
 }
 
-static bool dynres_thermal_poll(bool *out_full_dyn) {
+static bool dynres_full_env(void) {
     static int dyn = -1;
     if (dyn < 0) dyn = getenv("LARECOMP_DYNRES") && atoi(getenv("LARECOMP_DYNRES"));
-    if (out_full_dyn) *out_full_dyn = dyn != 0;
-    if (dyn) return true;
+    return dyn != 0;
+}
+
+float rt_thermal_drs_scene_factor(void) {
 #ifdef __ANDROID__
+    if (dynres_full_env()) return 1.0f;
     static int drs_on = -1;
     if (drs_on < 0) {
         extern bool vk_low_ram_auto(long *total_mb);
@@ -2112,10 +2159,10 @@ static bool dynres_thermal_poll(bool *out_full_dyn) {
         vk_low_ram_auto(&total_mb);
         bool under_10gb = total_mb > 0 && total_mb < 10 * 1024;
         drs_on = eco_cpu_thermal_drs_env_on(getenv("LARECOMP_THERMAL_DRS"), under_10gb) ? 1 : 0;
-        LOG("[totk] thermal DRS: %s (LARECOMP_THERMAL_DRS, default 0 opt-in, RAM %ld MB; cool 1.00x <39.0C, warm 0.90x >=39.0C, hot 0.80x >=41.5C / thermal>=3, hold >=180f & >=4s)\n",
+        LOG("[totk] thermal DRS (RS_SCENE): %s (LARECOMP_THERMAL_DRS, default 0 opt-in, RAM %ld MB; TotK internal DRS pinned 1.00x; cool 1.00x <39.0C, warm 0.90x >=39.0C, hot 0.80x >=41.5C / thermal>=3, hold >=180f & >=4s)\n",
             drs_on ? "enabled" : "disabled", total_mb);
     }
-    if (!drs_on) return false;
+    if (!drs_on) return 1.0f;
     static uint64_t poll_frame = ~0ull;
     extern uint64_t renderer_present_count(void);
     uint64_t pf = renderer_present_count();
@@ -2126,54 +2173,23 @@ static bool dynres_thermal_poll(bool *out_full_dyn) {
         int tstat = plat_thermal_status();
         int next_tier = eco_cpu_thermal_drs_tier_step(true, batt_mc, tstat, &g_drs_latch.thermal_tier);
         if (next_tier != prev_tier) {
-            LOG("[totk] thermal DRS ceiling: %.2fx -> %.2fx (batt %.1fC, thermal %d)\n",
+            LOG("[totk] thermal DRS (RS_SCENE) ceiling: %.2fx -> %.2fx (batt %.1fC, thermal %d)\n",
                 eco_cpu_thermal_drs_tier_scale(prev_tier), eco_cpu_thermal_drs_tier_scale(next_tier),
                 batt_mc >= 0 ? batt_mc / 1000.0 : -1.0, tstat);
         }
     }
-    return g_drs_latch.thermal_tier > 0;
-#else
-    return false;
-#endif
-}
-
-static float dynres_step_latch(float game_f, bool *out_full_dyn, bool *out_warm) {
-    bool full_dyn = false;
-    bool warm = dynres_thermal_poll(&full_dyn);
-    if (out_full_dyn) *out_full_dyn = full_dyn;
-    if (out_warm) *out_warm = warm;
-#ifdef __ANDROID__
-    extern uint64_t renderer_present_count(void);
-    uint64_t pf = renderer_present_count();
     float prev_out = g_drs_latch.latched_scale > 0.0f ? g_drs_latch.latched_scale : 1.0f;
-    float out_f = eco_cpu_thermal_drs_resolve_scale(&g_drs_latch, game_f, full_dyn, pf, plat_now_ns());
-    if (!full_dyn && (out_f < prev_out - 0.0005f || out_f > prev_out + 0.0005f)) {
+    float out_f = eco_cpu_thermal_drs_resolve_scale(&g_drs_latch, 1.0f, false, pf, plat_now_ns());
+    if (out_f < prev_out - 0.0005f || out_f > prev_out + 0.0005f) {
         extern void vk_note_drs_scale_change(uint64_t frame);
-        vk_note_drs_scale_change(pf);
-        LOG("[totk] frame %llu: thermal DRS latched scale %.2f -> %.2f (tier %d)\n",
+        vk_note_drs_scale_change(0);  // stamp render thread's vk_frame_counter() clock domain
+        LOG("[totk] frame %llu: thermal DRS RS_SCENE factor %.2f -> %.2f (tier %d)\n",
             (unsigned long long)pf, prev_out, out_f, g_drs_latch.thermal_tier);
     }
     return out_f;
 #else
-    return full_dyn ? game_f : 1.0f;
+    return 1.0f;
 #endif
-}
-
-// The controller's tier as it stores it (tools/patches.py): unless LARECOMP_DYNRES=1, synchronize [x19 + 0x134]
-// with EcoDrsLatch's active latched scale (1.00x / 0.90x / 0.80x) and hold that tier ID steady for the entire
-// >= 180-frame / >= 4.0 s latch window so there is zero ping-ponging and zero tier/scale desync for Ultrahand /
-// Recall / Fuse / Camera screen-space picking.
-static int dynres_read_tiers(uint64_t ctl, uint32_t ids[64], float scales[64]) {
-    if (ctl < GUEST_LO || ctl > GUEST_HI - 0x160) return 0;
-    uint64_t end = ctl + 0x150, node = *(const uint64_t *)(uintptr_t)(ctl + 0x158);
-    int n = 0;
-    for (int i = 0; i < 64 && node != end && node >= GUEST_LO + 0x18 && node < GUEST_HI; i++) {
-        ids[n] = *(const uint32_t *)(uintptr_t)(node - 8);
-        memcpy(&scales[n], (const void *)(uintptr_t)(node - 0x14), 4);
-        n++;
-        node = *(const uint64_t *)(uintptr_t)(node + 8);
-    }
-    return n;
 }
 
 static float dynres_tier_scale(uint64_t ctl, uint32_t tier) {
@@ -2191,32 +2207,17 @@ static float dynres_tier_scale(uint64_t ctl, uint32_t tier) {
     return 1.0f;
 }
 
-static uint32_t dynres_sync_tier(uint64_t ctl, uint32_t cur, uint32_t want, float latched_scale) {
-    float now = dynres_tier_scale(ctl, cur);
-    float next = (want == cur) ? now : dynres_tier_scale(ctl, want);
-    uint32_t ids[64];
-    float scales[64];
-    int ntiers = dynres_read_tiers(ctl, ids, scales);
-    return eco_cpu_thermal_drs_select_tier_id(latched_scale, cur, now, want, next, ids, scales, ntiers);
-}
-
 uint32_t rt_dynres_scale_ctl(uint64_t ctl, uint32_t game, bool *out_tier_changed) {
     if (out_tier_changed) *out_tier_changed = false;
-    bool full_dyn = false, warm = false;
+    bool full_dyn = dynres_full_env();
+    if (!full_dyn && ctl >= GUEST_LO && ctl <= GUEST_HI - 0x160) {
+        // Respect TotK's own DRS-disabled state ([ctl + 0x148] bit 0 == 0, main+0x5843dc -> 0x584c3c).
+        uint32_t ctl_flags = *(const uint32_t *)(uintptr_t)(ctl + 0x148);
+        if (!eco_cpu_thermal_drs_ctl_enabled(ctl_flags)) return game;
+    }
     float game_f = 1.0f;
     memcpy(&game_f, &game, 4);
-    float out_f = dynres_step_latch(game_f, &full_dyn, &warm);
-    if (!full_dyn && ctl >= GUEST_LO && ctl <= GUEST_HI - 0x160) {
-        uint32_t *p = (uint32_t *)(uintptr_t)(ctl + 0x134);
-        uint32_t cur = *p;
-        uint32_t target = dynres_sync_tier(ctl, cur, cur, out_f);
-        if (target != cur) {
-            *p = target;
-            if (out_tier_changed) *out_tier_changed = true;
-            LOG("[totk] dynamic resolution tier %d (%.2f) -> %d (%.2f): synced to thermal DRS latch\n",
-                (int)cur, dynres_tier_scale(ctl, cur), (int)target, dynres_tier_scale(ctl, target));
-        }
-    }
+    float out_f = full_dyn ? game_f : 1.0f;
     uint32_t out_bits = 0x3f800000u;
     memcpy(&out_bits, &out_f, 4);
     static uint32_t last = 0x3f800000u;
@@ -2228,7 +2229,7 @@ uint32_t rt_dynres_scale_ctl(uint64_t ctl, uint32_t game, bool *out_tier_changed
         if (changes++ < 40)
             LOG("[totk] frame %llu: the game's dynamic resolution %.2f -> %.2f (%s %.2f)\n",
                 (unsigned long long)renderer_present_count(), was, game_f,
-                full_dyn ? "taken" : warm ? "thermal DRS" : "held at", out_f);
+                full_dyn ? "taken" : "held at", out_f);
         last = game;
     }
     return out_bits;
@@ -2239,22 +2240,14 @@ uint32_t rt_dynres_scale(uint32_t game) {
 }
 
 uint32_t rt_dynres_tier(uint64_t ctl, uint32_t cur, uint32_t want) {
-    bool full_dyn = false, warm = false;
-    float latched_scale = dynres_step_latch(dynres_tier_scale(ctl, want), &full_dyn, &warm);
-    if (full_dyn) return want;
-    uint32_t target = dynres_sync_tier(ctl, cur, want, latched_scale);
-    if (target != cur) {
-        LOG("[totk] dynamic resolution tier %d (%.2f) -> %d (%.2f): synced (want %d, %.2f)%s\n",
-            (int)cur, dynres_tier_scale(ctl, cur), (int)target, dynres_tier_scale(ctl, target),
-            (int)want, dynres_tier_scale(ctl, want), warm ? " (thermal DRS latched)" : "");
-    } else if (want != cur) {
+    if (dynres_full_env()) return want;
+    if (want != cur) {
         static int n;
         if (n++ < 24)
-            LOG("[totk] dynamic resolution tier %d (%.2f) -> %d (%.2f): kept%s\n",
-                (int)cur, dynres_tier_scale(ctl, cur), (int)want, dynres_tier_scale(ctl, want),
-                warm ? " (thermal DRS latched)" : "");
+            LOG("[totk] dynamic resolution tier %d (%.2f) -> %d (%.2f): kept\n",
+                (int)cur, dynres_tier_scale(ctl, cur), (int)want, dynres_tier_scale(ctl, want));
     }
-    return target;
+    return cur;
 }
 
 #ifdef __ANDROID__

@@ -56,6 +56,13 @@ uint32_t *vk_spirv_load_cached(uint64_t h, size_t *nwords) {
     if (getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL) return NULL;
     return cache_load(h, nwords);
 }
+bool vk_spirv_cached_exists(uint64_t h) {
+    if (!h || getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL) return false;
+    char path[64];
+    snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)h);
+    struct stat st;
+    return stat(path, &st) == 0 && st.st_size > 20 && st.st_size <= 16 * 1024 * 1024 && (st.st_size % 4) == 0;
+}
 static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords) {
     pthread_once(&cache_dirs_once, cache_dirs_init);
     char path[64], tmp[80];
@@ -156,8 +163,19 @@ uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size
     bool nocache = getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
     uint32_t *out = nocache ? NULL : cache_load(h, nwords);
     if (out) return out;
+#ifdef __ANDROID__
+    // p15: warm runs hit .smeta/.spv >95% of the time (~1.5 cold GLSL compiles/min); create & release shaderc_compiler_t
+    // per cold compile (locking only init/release, keeping shaderc_compile_into_spv 100% parallel across workers) so
+    // glslang/shaderc arenas are never permanently pinned on every thread.
+    static pthread_mutex_t shaderc_init_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&shaderc_init_lock);
+    shaderc_compiler_t comp = shaderc_compiler_initialize();
+    pthread_mutex_unlock(&shaderc_init_lock);
+    if (!comp) return NULL;
+#else
     static __thread shaderc_compiler_t comp;
     if (!comp) comp = shaderc_compiler_initialize();
+#endif
     shaderc_compile_options_t o = shaderc_compile_options_initialize();
 #ifdef __ANDROID__  // (SPIR-V 1.6 for 1.3; 1.5 / 1.3 for a device below it, device.c COMPAT_EXT)
     shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan,
@@ -186,6 +204,11 @@ uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size
         if (!nocache) cache_store(h, out, *nwords);
     }
     shaderc_result_release(r);
+#ifdef __ANDROID__
+    pthread_mutex_lock(&shaderc_init_lock);
+    shaderc_compiler_release(comp);
+    pthread_mutex_unlock(&shaderc_init_lock);
+#endif
     return out;
 }
 

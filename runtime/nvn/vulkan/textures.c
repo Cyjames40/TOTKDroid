@@ -528,7 +528,13 @@ void renderer_set_scale(float sx, float sy) {
 }
 void renderer_get_scene_scale(float *sx, float *sy) { *sx = g_rs[RS_SCENE][0]; *sy = g_rs[RS_SCENE][1]; }
 void renderer_set_scene_scale(float sx, float sy) {
-    if (g_rs[RS_SCENE][0] != sx || g_rs[RS_SCENE][1] != sy) { g_rs[RS_SCENE][0] = sx; g_rs[RS_SCENE][1] = sy; g_tex_scale_epoch++; }
+    if (g_rs[RS_SCENE][0] != sx || g_rs[RS_SCENE][1] != sy) {
+        bool was_init = g_tex_scale_epoch > 1;
+        g_rs[RS_SCENE][0] = sx;
+        g_rs[RS_SCENE][1] = sy;
+        g_tex_scale_epoch++;
+        if (was_init) vk_note_drs_scale_change(0);
+    }
 }
 uint64_t vk_tex_validation_epoch(void) {
     return ((vk_frame_counter() + 1ull) << 16) | (uint64_t)(g_tex_scale_epoch & 0xFFFFu);
@@ -991,6 +997,32 @@ static uint64_t tex_est_image_bytes(const NvnTexture *t, uint32_t tw, uint32_t t
     return total;
 }
 
+static VmaPool g_rt_vma_pool;
+static uint32_t g_rt_vma_pool_mem_type;
+static bool g_rt_vma_pool_tried;
+
+// p15: Isolate non-dedicated <= 2 MB render targets into their own 2 MB VMA pool so transient UI/blur/DRS RTs
+// never punch holes in permanent < 256 KB sampled-texture VMA blocks (cutting 68-109 MB VMA slack).
+static VmaPool tex_rt_vma_pool_for(const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai) {
+    uint32_t mem_type = 0;
+    if (vmaFindMemoryTypeIndexForImageInfo(g_vk.vma, ci, ai, &mem_type) != VK_SUCCESS) return NULL;
+    if (!g_rt_vma_pool_tried) {
+        g_rt_vma_pool_tried = true;
+        extern bool vk_low_ram(void);
+        const char *blk_env = getenv("LARECOMP_VMA_BLOCK_MB");
+        VmaPoolCreateInfo pci = {
+            .memoryTypeIndex = mem_type,
+            .blockSize = heap_vma_block_size_bytes(vk_low_ram(), vk_placed_tight_ram(),
+                                                   blk_env ? atol(blk_env) : 0L),
+        };
+        if (vmaCreatePool(g_vk.vma, &pci, &g_rt_vma_pool) == VK_SUCCESS)
+            g_rt_vma_pool_mem_type = mem_type;
+        else
+            g_rt_vma_pool = NULL;
+    }
+    return (g_rt_vma_pool != NULL && mem_type == g_rt_vma_pool_mem_type) ? g_rt_vma_pool : NULL;
+}
+
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
     b->scalable = b->rs_group != RS_NONE;
@@ -1128,8 +1160,14 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     bool dedicated = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_placed_tight_ram(), is_rt, est_bytes);
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                   .flags = dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
+    if (heap_rt_vma_pool_should_use(vk_low_ram(), vk_placed_tight_ram(), is_rt, dedicated))
+        ai.pool = tex_rt_vma_pool_for(&ci, &ai);
     VmaAllocationInfo alloc_info = {0};
     VkResult r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &alloc_info);
+    if (r != VK_SUCCESS && ai.pool != NULL) {
+        ai.pool = NULL;
+        r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &alloc_info);
+    }
     if (r != VK_SUCCESS) {
         LOG("[vk] image creation failed (%d): nvn fmt %#x %ux%ux%u target %u\n", r, t->format, t->width, t->height, t->depth, t->target);
         ci.format = vf = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1145,6 +1183,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
             vk_textures_evict_oom();
         else
             vk_textures_evict_prealloc(est_bytes);
+        ai.pool = NULL;
         ai.flags = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_placed_tight_ram(), is_rt, est_bytes)
                        ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &alloc_info));
@@ -2277,6 +2316,12 @@ void vk_textures_reset(void) {
     tex_discarded_bytes = 0;
     texture_scratch_trim(true);
     vk_collect_dead();
+    if (g_rt_vma_pool != NULL) {
+        vmaDestroyPool(g_vk.vma, g_rt_vma_pool);
+        g_rt_vma_pool = NULL;
+    }
+    g_rt_vma_pool_mem_type = 0;
+    g_rt_vma_pool_tried = false;
     LOG("[vk] reboot: %d textures released\n", n);
 }
 

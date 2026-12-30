@@ -241,12 +241,14 @@ static void vset(Cpu *c, int r, float f) { c->v[r] = 0; memcpy(&c->v[r], &f, 4);
 static int fix_dynres_scale(Cpu *c) {
     bool tier_changed = false;
     c->x[9] = rt_dynres_scale_ctl(c->x[19], (uint32_t)c->x[23], &tier_changed);
-    if (tier_changed) c->x[8] &= ~(1ull << 33);  // signal same_tier=0 to caller on the single synced switch frame
+    if (tier_changed) c->x[8] = 0;  // unambiguous status=0 (same_tier=0) on synced switch frame
     return 3;
 }  // mov w9, w23
 static int dynres_tier(Cpu *c, int reg) {  // str w<reg>, [x19, #0x134]
     uint32_t *p = (uint32_t *)(uintptr_t)(c->x[19] + 0x134);
-    *p = rt_dynres_tier(c->x[19], *p, (uint32_t)c->x[reg]);
+    uint32_t res = rt_dynres_tier(c->x[19], *p, (uint32_t)c->x[reg]);
+    *p = res;
+    c->x[reg] = res;  // keep w0/w24 synced across main+0x584b70 -> 0x58483c (which skips ldr w0, [x19, #0x134])
     return 3;
 }
 static int fix_dynres_tier24(Cpu *c) { return dynres_tier(c, 24); }

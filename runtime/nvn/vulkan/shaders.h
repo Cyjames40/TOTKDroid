@@ -11,6 +11,7 @@ void vk_shader_cache_ensure_dirs(void);  // (cache/spirv exists: from BOTWRecomp
 uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords);  // malloc'd, NULL on error
 uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size_t *nwords, uint64_t *out_hash);
 uint32_t *vk_spirv_load_cached(uint64_t h, size_t *nwords);  // a cache/spirv module by its hash, NULL if absent / malformed
+bool vk_spirv_cached_exists(uint64_t h);                     // true when cache/spirv/<h>.spv is readable on disk
 VkShaderModule vk_module(const uint32_t *spv, size_t nwords);
 // Descriptor bindings declared by a SPIR-V module.
 int vk_reflect(const uint32_t *spv, size_t nwords, VkBindingInfo *out, int max);

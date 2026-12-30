@@ -404,6 +404,7 @@ static void prewarm_tick(void) {
             p->seq = vk_pending_seq();
             p->prewarmed = true;
             vk_object_slot(&pipe_cache, ph)->object = p;
+            pr->pipe_build_s = g_exec_s;
             run_job(build_pipeline, p);  // (workers idle: checked above; the gate and the watchdog as for any build)
             pr->used_s = g_exec_s;
             pr->used_seq = vk_pending_seq();
@@ -428,6 +429,7 @@ static void prewarm_first_draw(Pipe *pp) {
         }
     } else if (st == 2) {
         atomic_store(&pp->state, 0);
+        if (pp->k.prog) pp->k.prog->pipe_build_s = g_exec_s;
         run_job(build_pipeline, pp);
     }
 }
@@ -447,6 +449,7 @@ static bool prewarm_resolve_collision(Pipe *pp, const PipeKey *k) {
     pp->used_s = g_exec_s;
     pp->seq = vk_pending_seq();
     atomic_store(&pp->state, 0);
+    if (pp->k.prog) pp->k.prog->pipe_build_s = g_exec_s;
     run_job(build_pipeline, pp);
     return true;
 }

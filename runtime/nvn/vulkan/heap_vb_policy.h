@@ -11,20 +11,21 @@
 #endif
 
 enum {
-    HEAP_VC_BUDGET_PLACED_8GB_MB = 96,    // tight vcache cap on <10 GB RAM when guest heap is already placed (ref uploads run at ~0.0 MB)
+    HEAP_VC_BUDGET_PLACED_8GB_MB = 64,    // p15: tight 64 MB vcache cap on <10 GB placed-heap (-32 MB GPU VMA; ref uploads ~0.0 MB on 89% of intervals)
     HEAP_VC_BUDGET_IMPORT_MB = 512,
     HEAP_VC_BUDGET_DEFAULT_MB = 768,
     HEAP_PLACED_LOW_RAM_THRESH_GB = 10,   // matches alias_memory.c (< 10 GB disables vk_vamm)
     HEAP_PROG_KEEP_DEFAULT = 1000,        // legacy Mali / low-RAM copy-mode program cap
-    HEAP_PROG_KEEP_PLACED = 1250,         // p14 placed-heap default: +250 headroom prevents 1000-cap eviction churn at ~10 min (~12-15 MB host RAM)
+    HEAP_PROG_KEEP_PLACED = 1000,         // p15: 1000 placed-heap program cap (90% gentle eviction target -> 900; -15-20 MB host RAM)
     HEAP_RING_CHUNK_DEFAULT_MB = 64,      // normal transient ring chunk size
     HEAP_RING_CHUNK_TIGHT_MB = 16,        // transient ring chunk size on low-RAM or <10 GB GPU-placed heap (avoids +192 MB bursts)
     HEAP_RING_KEEP_DEFAULT = 4,           // normal transient ring kept chunk count
     HEAP_RING_KEEP_TIGHT = 2,             // kept chunk count on low-RAM or <10 GB GPU-placed heap (32 MB steady state vs 256 MB)
     HEAP_RING_IDLE_FRAMES_DEFAULT = 300,  // ~10 s at 30 fps
-    HEAP_RING_IDLE_FRAMES_TIGHT = 150,    // ~5 s at 30 fps (~2.5 s at 60 fps menus) to reclaim menu bursts promptly
-    HEAP_VMA_BLOCK_TIGHT_MB = 4,          // 4 MB VMA blocks on low-RAM / <10 GB GPU-placed heap (prevents 150+ MB pinned slack)
-    HEAP_TEX_BUDGET_PLACED_8GB_MB = 330,  // default 330 MB GPU texture/RT cap on <10 GB placed-heap (+15 MB world textures vs 315 MB; VC+TEX ceiling -17 MB)
+    HEAP_RING_IDLE_FRAMES_TIGHT = 150,    // ~5 s at 30 fps (~2.5 s at 60 fps menus) for oversized chunks
+    HEAP_RING_OVERFLOW_IDLE_FRAMES_TIGHT = 60, // p15: ~2 s at 30 fps fast-reclaim for chunk #3+ above keep=2
+    HEAP_VMA_BLOCK_TIGHT_MB = 2,          // p15: 2 MB VMA blocks on low-RAM / <10 GB GPU-placed heap (halves 68-109 MB VMA slack)
+    HEAP_TEX_BUDGET_PLACED_8GB_MB = 250,  // p15: 250 MB GPU texture/RT cap on <10 GB placed-heap (-80 MB GPU RAM; proactive 225->210 MB)
     HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~270 MB at 330 MB) to avoid cliff thrashing
     HEAP_TEX_EMERGENCY_OVER_MB = 16,      // live_bytes > budget + 16 MB uses emergency cooldown (or prealloc ceiling bypass when !low_yield)
     HEAP_TEX_PREALLOC_EVICT_MIN_BYTES = (4 << 20), // >= 4 MB texture/RT alloc while over budget triggers pre-alloc eviction
@@ -57,7 +58,7 @@ enum {
     HEAP_FONT_ATLAS_HEIGHT = 4096,        // TotK's primary dynamic CPU-written 2D R8 font glyph atlas height
     HEAP_FONT_ATLAS_SLICES = 16,          // 16 slices hashed in parallel on every bound frame
     HEAP_FONT_ATLAS_FULL_UPLOAD_MAX_BYTES = (8 << 20), // <= 8 MB guarded glyph atlases use full verified upload on change
-    HEAP_PIPE_KEEP_PLACED_8GB = 2400,     // default graphics pipeline cap on <10 GB placed-heap (+128 burst slack; keeps combat/Link/UI warm)
+    HEAP_PIPE_KEEP_PLACED_8GB = 1600,     // p15: 1600 graphics pipeline cap on <10 GB placed-heap (-60-80 MB Turnip host RAM; 160 MiB pcache rebuilds in ~1-2 ms)
     HEAP_PIPE_KEEP_LOW_RAM = 1500,        // legacy non-placed low-RAM / non-Adreno graphics pipeline cap
     HEAP_PIPE_BURST_SLACK = 128,          // overshoot above pipe_keep that triggers immediate burst LRU pruning
     HEAP_PIPE_EVICT_SLICE_MAX = 32,       // max unused VkPipelines destroyed per frame during normal time-sliced pruning (0 = uncapped on OOM)
@@ -68,14 +69,18 @@ enum {
     HEAP_TEX_EVICT_EMERG_SLICE_MAX_COUNT = 32,   // p13: max textures/frame during soft emergency (>+16 MB / prealloc) to prevent 91-141 ms KGSL free hitches
     HEAP_TEX_EVICT_EMERG_SLICE_MAX_BYTES = (24 << 20), // p13: max bytes/frame during soft emergency (drains 72 MB across 3 smooth frames)
     HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT = 512,    // hard-OOM / reload-trim uncapped-byte eviction cap
-    HEAP_TEX_PROACTIVE_HEADROOM_MB = 22,         // p13: soft-watermark headroom below budget (~308 MB on 330 MB budget)
-    HEAP_TEX_PROACTIVE_TARGET_MB = 40,           // p13: soft-watermark drain target below budget (~290 MB on 330 MB budget)
+    HEAP_TEX_PROACTIVE_HEADROOM_MB = 25,         // p15: soft-watermark headroom below budget (225 MB on 250 MB budget)
+    HEAP_TEX_PROACTIVE_TARGET_MB = 40,           // p15: soft-watermark drain target below budget (210 MB on 250 MB budget)
     HEAP_TEX_PROACTIVE_SLICE_MAX_COUNT = 24,     // p13: max non-RT/non-guarded textures evicted per frame in proactive trim
     HEAP_TEX_PROACTIVE_SLICE_MAX_BYTES = (10 << 20), // p13: max bytes evicted per frame in proactive trim (10 MB)
     HEAP_TEX_PROACTIVE_COOLDOWN_FRAMES = 60,     // p13: ~2 s cooldown between completed proactive soft-watermark drains
     HEAP_DRS_RT_TRIM_WINDOW_FRAMES = 90,         // p13: ~3 s window after EcoDrsLatch scale change for orphaned RS_SCENE RT cleanup
     HEAP_DRS_RT_IDLE_FRAMES = 6,                 // p13: minimum idle frames for fence-retired previous-resolution RS_SCENE RTs
+    HEAP_DRS_RT_PRE_GRACE_FRAMES = 3,            // p15: covers async 1-frame-ahead + transition-frame old-scale RTs
     HEAP_DRS_RT_SLICE_MAX_COUNT = 8,             // p13: max orphaned DRS RS_SCENE RTs destroyed per frame
+    HEAP_SHMOD_TRIM_IDLE_S = 60,                 // p15: destroy idle Prog::vs/fs VkShaderModules after 60 s when .spv is cached on disk
+    HEAP_SHMOD_TRIM_SLICE_MAX = 64,              // p15: max Prog shader module pairs released per 10 s render-thread sweep
+    HEAP_SUB_DESC_OVERFLOW_IDLE_REUSES = 64,     // p15: destroy idle Sub::pools[1..npools-1] after 64 consecutive slot reuses without overflow
     HEAP_STALE_RT_SLICE_MAX_COUNT = 16,          // p13: max stale RTs trimmed per frame in Pass 1 (prevents Map/Scope exit burst hitch)
     HEAP_TEX_EVICT_STALE_BUCKET_FRAMES = 60,     // p13: ~2 s age cohort for >=idle stale textures (evicts large textures first -> fewer KGSL frees)
     HEAP_TEX_EVICT_WARM_BUCKET_FRAMES = 16,      // p13: ~0.5 s age cohort for emergency-only (<idle) textures (strictly after all >=idle textures)
@@ -379,6 +384,14 @@ static inline uint64_t heap_ring_idle_frames(bool low_ram, bool placed_tight_ram
         return (uint64_t)f;
     }
     return (low_ram || placed_tight_ram) ? (uint64_t)HEAP_RING_IDLE_FRAMES_TIGHT : (uint64_t)HEAP_RING_IDLE_FRAMES_DEFAULT;
+}
+
+// p15: Fast-reclaim chunk #3+ (nchunks > keep) after 60 frames (~2 s at 30 fps) on tight RAM instead of holding burst
+// ring allocations for 150 frames, while keeping the full idle window for oversized chunks within keep.
+static inline uint64_t heap_ring_effective_idle_frames(int nchunks, int keep, uint64_t idle_frames, bool tight) {
+    if (tight && nchunks > keep && idle_frames > (uint64_t)HEAP_RING_OVERFLOW_IDLE_FRAMES_TIGHT)
+        return (uint64_t)HEAP_RING_OVERFLOW_IDLE_FRAMES_TIGHT;
+    return idle_frames;
 }
 
 // Use dedicated VMA allocations for transient ring chunks on low-RAM or < 10 GB GPU-placed heap so destroying idle
@@ -879,6 +892,10 @@ static inline bool heap_tex_is_r8_or_rg8(uint32_t nvn_fmt) {
 //   - Pitch-linear (NVN_TEXTURE_FLAGS_LINEAR = 0x10) 2D textures >= 256x256
 // Strictly excludes GPU-owned RTs, depth targets, RS_SCENE/RS_OUT scaled RTs, DISPLAY (0x01) / LINEAR_RT (0x40),
 // mipmapped (levels > 1), multi-layer (layers > 1), and non-2D targets.
+static inline bool heap_is_pow2_u32(uint32_t v) {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
 static inline bool heap_tex_is_font_atlas_ex(uint32_t nvn_fmt, uint8_t target, uint32_t flags,
                                              uint32_t levels, uint32_t layers, bool gpu_owned,
                                              bool is_depth, uint8_t rs_group,
@@ -886,7 +903,11 @@ static inline bool heap_tex_is_font_atlas_ex(uint32_t nvn_fmt, uint8_t target, u
     if (gpu_owned || is_depth || target != 1u || rs_group != 0u) return false;
     if (levels > 1u || layers > 1u) return false;
     if (flags & (0x01u | 0x40u)) return false;
-    if (heap_tex_is_r8_or_rg8(nvn_fmt) && width >= 512u && height >= 512u) return true;
+    // p15: non-linear R8/RG8 glyph caches are power-of-two (512..4096); reject non-POT 16:9 screen-space R8 buffers
+    // (e.g. 1280x720 / 1440x808 flags=0x0 seen in totkrecomp-log_8.txt) so they don't stay permanently pinned.
+    if (heap_tex_is_r8_or_rg8(nvn_fmt) && width >= 512u && height >= 512u &&
+        ((flags & 0x10u) != 0u || (heap_is_pow2_u32(width) && heap_is_pow2_u32(height))))
+        return true;
     if ((flags & 0x10u) != 0u && width >= 256u && height >= 256u) return true;
     return false;
 }
@@ -1296,9 +1317,37 @@ static inline bool heap_drs_stale_rt_evict_eligible(const HeapTexEvictInfo *t, u
     if (t->pinned || heap_tex_recently_presented(t, now_frame) || t->has_pending_cpu || t->is_font_atlas) return false;
     if (t->last_seq > done_seq) return false;
     if (t->width <= HEAP_TEX_SMALL_ICON_MAX_DIM && t->height <= HEAP_TEX_SMALL_ICON_MAX_DIM) return false;
-    if (t->last_frame > drs_change_frame + 1ull) return false;
+    if (t->last_frame > drs_change_frame + (uint64_t)HEAP_DRS_RT_PRE_GRACE_FRAMES) return false;
     if (now_frame < t->last_frame || (now_frame - t->last_frame) < (uint64_t)HEAP_DRS_RT_IDLE_FRAMES) return false;
     return true;
+}
+
+// p15 Idle Prog::vs/fs VkShaderModule trimmer (keeps Prog + all VkPipelines resident; reloads .spv on demand if
+// a brand-new permutation is built later, reclaiming ~100-180 MB of Turnip retained SPIR-V host malloc on 8 GB RAM):
+static inline bool heap_shmod_trim_env_on(bool low_ram, bool placed_tight_ram, const char *env_val) {
+    if (env_val && *env_val) return atoi(env_val) != 0;
+    return low_ram || placed_tight_ram;
+}
+
+static inline bool heap_shmod_trim_eligible(bool enabled, bool ready, bool has_module, bool spv_cached,
+                                            bool pipe_building, uint32_t now_s, uint32_t last_pipe_build_s) {
+    if (!enabled || !ready || !has_module || !spv_cached || pipe_building) return false;
+    if (now_s < last_pipe_build_s) return false;
+    return (now_s - last_pipe_build_s) >= (uint32_t)HEAP_SHMOD_TRIM_IDLE_S;
+}
+
+// p15 Idle Sub overflow VkDescriptorPool reclamation: keeps pools[0] warm and frees burst overflow pools[1..npools-1]
+// once a submission slot has been reused HEAP_SUB_DESC_OVERFLOW_IDLE_REUSES consecutive times without overflowing.
+static inline bool heap_sub_overflow_pool_should_trim(bool low_ram, bool placed_tight_ram, int npools,
+                                                      uint32_t idle_reuses) {
+    if (!(low_ram || placed_tight_ram) || npools <= 1) return false;
+    return idle_reuses >= (uint32_t)HEAP_SUB_DESC_OVERFLOW_IDLE_REUSES;
+}
+
+// p15 Separate 2 MB VMA pool eligibility for non-dedicated render targets (<= 2 MB UI/blur/half-res RTs):
+// isolates transient RTs from permanent < 256 KB sampled textures so RT eviction empties whole 2 MB VMA blocks.
+static inline bool heap_rt_vma_pool_should_use(bool low_ram, bool placed_tight_ram, bool is_rt, bool dedicated) {
+    return (low_ram || placed_tight_ram) && is_rt && !dedicated;
 }
 
 // Sharp post-quick-switch draw rebound detector: detects > 2x draw rebounds after a < 180-frame low-draw dip

@@ -19,6 +19,9 @@
 #include "../settings.h"
 #include "output_scale.h"
 #include "../framepace.h"
+#ifdef __ANDROID__
+#include "../platform/eco_cpu.h"
+#endif
 
 #define MAX_TEX 16384.0
 #define SCENE_LINES 900.0  // (BOTW's docked 3D scene: 1600x900)
@@ -142,6 +145,12 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         else if (mode == RES_Q50) share = 0.5;
         if (mode != RES_MATCH) hs = fmin(base * share, hs);
     }
+#ifdef __ANDROID__
+    if (forced <= 0 && mode != RES_DYNAMIC) {
+        extern float rt_thermal_drs_scene_factor(void);
+        hs = eco_cpu_thermal_drs_scene_scale(hs, rt_thermal_drs_scene_factor());
+    }
+#endif
     hs = fmax(hs, 0.1);
     o->scene_sx = hs * shape; o->scene_sy = hs;
     double scap = fmin(MAX_TEX / (1920.0 * o->scene_sx), MAX_TEX / (1080.0 * o->scene_sy));

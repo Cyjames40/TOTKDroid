@@ -54,7 +54,7 @@ def _dynres_tier_store(reg, word):
     def patch(gen, a):
         _expect(gen, a, word)
         return ('{ extern uint32_t rt_dynres_tier(uint64_t, uint32_t, uint32_t); uint64_t p = c->x[19] + 0x134ull; '
-                f'ST32(p, rt_dynres_tier(c->x[19], LD32(p), (uint32_t)c->x[{reg}])); }}'
+                f'uint32_t res = rt_dynres_tier(c->x[19], LD32(p), (uint32_t)c->x[{reg}]); ST32(p, res); c->x[{reg}] = res; }}'
                 f'  /* {a:#x}: str w{reg}, [x19, #0x134] (the tier) */')
     return patch
 

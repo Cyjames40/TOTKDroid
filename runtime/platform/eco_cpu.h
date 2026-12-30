@@ -9,6 +9,8 @@
 enum {
     ECO_CPU_MAX_COMPILE_WORKERS = 2,
     ECO_CPU_GATE_ONE_MB = 700,           // Turnip MemAvailable floor for 2->1 under eco-cpu (700 MB; Mali stays 300 MB)
+    ECO_CPU_LOAD_GATE_ONE_MB = 1000,     // p15: loading-screen MemAvailable floor (1000 MB) / !world_back throttles to 1 worker
+    ECO_CPU_LOAD_SETTLE_FRAMES = 60,     // p15: world-frame settle count for post-load Scudo M_PURGE_ALL
     ECO_CPU_GATE_ONE_MALI_MB = 300,
     ECO_CPU_THERM_DROP_MC = 42000,       // drop background compiler concurrency to 1 worker at >= 42.0 C battery
     ECO_CPU_THERM_COOL_MC = 41000,       // 1 C cool-down hysteresis before returning to 2 workers
@@ -208,6 +210,18 @@ static inline int eco_cpu_gate_mem_slots(int max_workers, uint64_t avail_mb, boo
     return n;
 }
 
+// p15: Loading-screen compiler RAM spike guard.
+// During initial loading / save-reload screens (!world_back) on Turnip eco-cpu, throttle background shader
+// compilation to 1 worker (and honor the 1000 MB loading floor) so 2 simultaneous IR3/shaderc workers do not
+// stack on top of the 2144 MB placed heap + VMA ramp and trigger Android 16 lmkd. Once in-world (world_back),
+// full 2-worker gameplay throughput stays active at MemAvailable >= 700 MB & batt < 42.0 C & thermal < 4.
+static inline int eco_cpu_gate_mem_slots_ex(int max_workers, uint64_t avail_mb, bool is_mali, bool eco_cpu,
+                                            long env_one_mb, bool world_back) {
+    int n = eco_cpu_gate_mem_slots(max_workers, avail_mb, is_mali, eco_cpu, env_one_mb);
+    if (eco_cpu && !is_mali && !world_back && n > 1) n = 1;
+    return n;
+}
+
 // Caps background compiler concurrency to at most 2 workers, dropping to 1 only when battery temp >= 42.0 C,
 // Android PowerManager reports CRITICAL (>= 4), or fallback headroom >= 0.90 when thermal status is unavailable (< 0).
 // Samsung Galaxy S22 reports PowerManager thermal == 3 (SEVERE) as low as ~38.0 C battery temp, so thermal < 4 stays
@@ -401,6 +415,25 @@ static inline float eco_cpu_thermal_drs_resolve_scale(EcoDrsLatch *l, float game
     l->last_switch_ns = now_ns;
     l->has_switched = true;
     return l->latched_scale;
+}
+
+// p15 Ultrahand-safe thermal DRS scene scale:
+//   Applies EcoDrsLatch's stepped factor (1.00x / 0.90x / 0.80x) to TOTKDroid's transparent Vulkan RS_SCENE scale
+//   (output_scale.c) while keeping TotK's internal DRS pinned at 1.00x (tier -1), guaranteeing 100% pixel-exact
+//   Ultrahand / Fuse / Recall / Camera screen-space picking at every thermal tier.
+static inline double eco_cpu_thermal_drs_scene_scale(double base_hs, float drs_factor) {
+    if (drs_factor <= 0.0f || drs_factor >= 0.9995f) return base_hs;
+    double scaled = base_hs * (double)drs_factor;
+    return scaled < 0.1 ? 0.1 : scaled;
+}
+
+// p15 Ultrahand/picking DRS controller gate:
+//   In TotK 1.4.3's dynamic resolution controller (main+0x5843dc..0x5843e0 -> 0x584c3c) and its caller
+//   (main+0x581b58, 0x582d04), bit 0 of [ctl + 0x148] is the game's DRS-enable flag. When bit 0 is clear,
+//   TotK explicitly disables DRS (forces 1.00x and ignores [ctl + 0x134]), so thermal DRS must not override
+//   the returned scale or mutate [ctl + 0x134].
+static inline bool eco_cpu_thermal_drs_ctl_enabled(uint32_t ctl_flags) {
+    return (ctl_flags & 1u) != 0u;
 }
 
 // p14 Ultrahand/picking DRS tier synchronization:
