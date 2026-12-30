@@ -290,7 +290,11 @@ static uint64_t submit_seq;  // last submitted
 static uint64_t work_seq;
 static bool game_pending;
 static bool game_unsubmitted;
-static uint64_t last_submit_ns;  // (begin_pass: LARECOMP_VK_CHUNK_US)
+static uint64_t last_submit_ns;  // (watchdog: timestamp of last vkQueueSubmit2)
+static uint64_t sub_main_start_ns;  // (p13: active submission main-CB recording start; excludes render-thread idle wait)
+static uint32_t sub_ops;            // (p13: draws + dispatches recorded in current submission)
+static uint64_t pass_start_ns;      // (p13: timestamp when current render pass opened)
+static uint32_t pass_draws;         // (p13: draws recorded in current render pass)
 static pthread_cond_t seq_submit_cv = PTHREAD_COND_INITIALIZER;
 #endif
 static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1322,6 +1326,9 @@ static VkCommandBuffer vk_cmd_rp(void) {
     Sub *s = sub();
     if (!s->main_begun) {
         begin_cb(s, &s->main, &s->main_begun);
+#ifdef __ANDROID__
+        sub_main_start_ns = SDL_GetTicksNS();
+#endif
         ss_forget();  // (a new command buffer starts with no state)
         if (vk_counter_mode() == 2 || (g_settings.res_mode == RES_DYNAMIC && vk_dyn_gpu_time())) {  // this slot's timing counter queries (reset outside any render pass; Dynamic resolution: its start and end)
             CounterQ *q = &cq[cur_sub];
@@ -1642,6 +1649,8 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     seq_submitted(submit_seq);
 #ifdef __ANDROID__
     last_submit_ns = SDL_GetTicksNS();
+    sub_main_start_ns = 0;
+    sub_ops = 0;
     if (game_pending || game_unsubmitted) work_seq = submit_seq;  // (flushes inside or coalesced after backend_execute)
     game_unsubmitted = false;
     pthread_cond_broadcast(&seq_submit_cv);
@@ -4396,6 +4405,10 @@ static void vk_end_pass_at(int line) {
     if (g_vk.dyn_render && rp_on) rpCmdEndRendering(vk_cmd_rp());  // (a packet for the replay thread, replay.h)
     else vk_end_rendering(vk_cmd());
     in_pass = false;
+#ifdef __ANDROID__
+    pass_draws = 0;
+    pass_start_ns = 0;
+#endif
     det_note(pass_key, (uint8_t)(pass_written & 0xFF));  // (what it drew into or cleared: the next such pass, begin_pass)
     pass_key = 0;
     pass_detached = 0;
@@ -4682,7 +4695,8 @@ static void begin_pass(void) {
         }
         extern int vk_ab(const char *what);
         long ch = chunk > 0 && AB("chunk") == 1 ? 500 : chunk;
-        if (ch > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)ch * 1000 && !no_chunks_now())
+        if (ch > 0 && vk_async_on() && subs[cur_sub].main_begun && sub_main_start_ns && !no_chunks_now() &&
+            heap_vk_should_chunk_flush(true, sub_main_start_ns, SDL_GetTicksNS(), ch, sub_ops))
             vk_submit_with_reason(VK_FLUSH_CHUNK);
     }
 #endif
@@ -5017,6 +5031,10 @@ static void begin_pass(void) {
         if (!pass_keep) ss_forget();  // (classic render passes or Mali: external/pass state reset)
     }
     in_pass = true;
+#ifdef __ANDROID__
+    pass_draws = 0;
+    pass_start_ns = SDL_GetTicksNS();
+#endif
     pass_written = 0;
     pass_att_used = 0;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
@@ -12095,6 +12113,10 @@ void vk_exec_reset(void) {
     prewarm_reset();
     vk_warm_budget_reset(&warm_budget);
     warm_budget_fps_frame = ~0ull;
+    sub_main_start_ns = 0;
+    sub_ops = 0;
+    pass_start_ns = 0;
+    pass_draws = 0;
 #endif
 #ifdef __ANDROID__
     vk_vamm_reset();
@@ -13456,6 +13478,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     if (cp->si->uses_gmem_store) vc_mark_sbufs(5), note_gmem_store(5);
     stat_dispatches++;
 #ifdef __ANDROID__
+    sub_ops++;
     dchain = gc ? !gfast_n && vk_cmd_rp() == cb : !gcopy_mode && !gfast_n;  // (else a copy mode's ranges keep their barriers)
 #endif
     dchain_cb = cb;
@@ -15279,6 +15302,10 @@ static void draw_(CmdRec *r, bool indexed) {
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
     stat_draws++;
+#ifdef __ANDROID__
+    sub_ops++;
+    pass_draws++;
+#endif
     cum_draws++;
     g_frame_draws++;
     if (heap_draw_rebound_midframe(&g_draw_rebound, g_frame_draws))
@@ -16470,9 +16497,10 @@ static void split_long_pass(void) {
                                           vk_coalesce_enabled(), getenv("LARECOMP_VK_SPLIT_US"));
     }
     extern bool vk_async_on(void);
-    static unsigned n;  // (the clock every 32 draws: a clock read per draw showed up in the profile)
-    if (split > 0 && in_pass && !(++n & 31) && AB("split") != 1 && vk_async_on() && last_submit_ns &&
-        SDL_GetTicksNS() - last_submit_ns > (uint64_t)split * 1000 && !no_chunks_now())
+    if (split > 0 && in_pass && pass_draws >= (uint32_t)HEAP_VK_SPLIT_MIN_PASS_DRAWS && !(pass_draws & 31u) &&
+        AB("split") != 1 && vk_async_on() && subs[cur_sub].main_begun && sub_main_start_ns && pass_start_ns &&
+        !no_chunks_now() &&
+        heap_vk_should_split_pass(true, true, sub_main_start_ns, pass_start_ns, SDL_GetTicksNS(), split, pass_draws))
         vk_submit_with_reason(VK_FLUSH_SPLIT);
 #endif
 }
@@ -17153,7 +17181,8 @@ void backend_execute(uint64_t handle) {
                                                     true, getenv("LARECOMP_VK_CHUNK_US"));
                 coal_us = ch > 0 ? ch : 8000L;
             }
-            if (!last_submit_ns || (SDL_GetTicksNS() - last_submit_ns) < (uint64_t)coal_us * 1000ull)
+            if (!subs[cur_sub].main_begun || !sub_main_start_ns ||
+                heap_vk_should_coalesce_list(true, sub_main_start_ns, SDL_GetTicksNS(), coal_us, sub_ops))
                 coalesce = true;
             else
                 flush_reason = VK_FLUSH_CHUNK;

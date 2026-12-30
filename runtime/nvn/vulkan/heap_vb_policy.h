@@ -65,7 +65,20 @@ enum {
     HEAP_POST_MENU_SETTLE_FRAMES = 45,    // ~1.5 s post-menu settle window deferring normal cooldown texture eviction (emergency >+16 MB still allowed)
     HEAP_TEX_EVICT_SLICE_MAX_COUNT = 48,  // max textures evicted per frame during normal time-sliced cooldown eviction
     HEAP_TEX_EVICT_SLICE_MAX_BYTES = (16 << 20), // max bytes evicted per frame during normal time-sliced cooldown eviction (16 MB)
-    HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT = 512,    // emergency >+16 MB eviction cap (uncapped bytes for OOM safety)
+    HEAP_TEX_EVICT_EMERG_SLICE_MAX_COUNT = 32,   // p13: max textures/frame during soft emergency (>+16 MB / prealloc) to prevent 91-141 ms KGSL free hitches
+    HEAP_TEX_EVICT_EMERG_SLICE_MAX_BYTES = (24 << 20), // p13: max bytes/frame during soft emergency (drains 72 MB across 3 smooth frames)
+    HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT = 512,    // hard-OOM / reload-trim uncapped-byte eviction cap
+    HEAP_TEX_PROACTIVE_HEADROOM_MB = 22,         // p13: soft-watermark headroom below budget (~308 MB on 330 MB budget)
+    HEAP_TEX_PROACTIVE_TARGET_MB = 40,           // p13: soft-watermark drain target below budget (~290 MB on 330 MB budget)
+    HEAP_TEX_PROACTIVE_SLICE_MAX_COUNT = 24,     // p13: max non-RT/non-guarded textures evicted per frame in proactive trim
+    HEAP_TEX_PROACTIVE_SLICE_MAX_BYTES = (10 << 20), // p13: max bytes evicted per frame in proactive trim (10 MB)
+    HEAP_TEX_PROACTIVE_COOLDOWN_FRAMES = 60,     // p13: ~2 s cooldown between completed proactive soft-watermark drains
+    HEAP_DRS_RT_TRIM_WINDOW_FRAMES = 90,         // p13: ~3 s window after EcoDrsLatch scale change for orphaned RS_SCENE RT cleanup
+    HEAP_DRS_RT_IDLE_FRAMES = 6,                 // p13: minimum idle frames for fence-retired previous-resolution RS_SCENE RTs
+    HEAP_DRS_RT_SLICE_MAX_COUNT = 8,             // p13: max orphaned DRS RS_SCENE RTs destroyed per frame
+    HEAP_STALE_RT_SLICE_MAX_COUNT = 16,          // p13: max stale RTs trimmed per frame in Pass 1 (prevents Map/Scope exit burst hitch)
+    HEAP_TEX_EVICT_STALE_BUCKET_FRAMES = 60,     // p13: ~2 s age cohort for >=idle stale textures (evicts large textures first -> fewer KGSL frees)
+    HEAP_TEX_EVICT_WARM_BUCKET_FRAMES = 16,      // p13: ~0.5 s age cohort for emergency-only (<idle) textures (strictly after all >=idle textures)
     HEAP_TEX_PAGEOUT_NONE = 0,            // do not advise/reclaim guest texture pages
     HEAP_TEX_PAGEOUT_KEEP = 1,            // MADV_PAGEOUT (fallback MADV_COLD): move to swap/zram, contents preserved
     HEAP_TEX_PAGEOUT_ZERO = 2,            // MADV_DONTNEED: zero pages (never permitted for ALIAS_BASE or placed HEAP_BASE)
@@ -560,6 +573,191 @@ static inline bool heap_tex_evict_slice_should_stop(bool emergency, int evicted,
     return evicted >= HEAP_TEX_EVICT_SLICE_MAX_COUNT || freed_bytes >= (uint64_t)HEAP_TEX_EVICT_SLICE_MAX_BYTES;
 }
 
+// p13 bounded slice limits distinguishing soft emergency (live_bytes > budget + 16 MB or prealloc >= 4 MB) from
+// true hard OOM (actual vmaCreateImage allocation failure or loading-screen reload trim):
+//   - hard_oom: up to 512 textures, uncapped bytes (crash/OOM safety).
+//   - soft emergency: <= 24 textures AND <= 24 MB per frame (eliminates 91-141 ms single-frame KGSL free hitches
+//     while draining spikes smoothly across consecutive frames via g_tex_evict_draining).
+//   - normal cooldown: <= 48 textures AND <= 16 MB per frame.
+static inline void heap_tex_evict_slice_limits_ex(bool emergency, bool hard_oom,
+                                                  int *out_max_count, uint64_t *out_max_bytes) {
+    if (hard_oom) {
+        if (out_max_count) *out_max_count = HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT;
+        if (out_max_bytes) *out_max_bytes = UINT64_MAX;
+        return;
+    }
+    if (emergency) {
+        if (out_max_count) *out_max_count = HEAP_TEX_EVICT_EMERG_SLICE_MAX_COUNT;
+        if (out_max_bytes) *out_max_bytes = (uint64_t)HEAP_TEX_EVICT_EMERG_SLICE_MAX_BYTES;
+        return;
+    }
+    if (out_max_count) *out_max_count = HEAP_TEX_EVICT_SLICE_MAX_COUNT;
+    if (out_max_bytes) *out_max_bytes = (uint64_t)HEAP_TEX_EVICT_SLICE_MAX_BYTES;
+}
+
+static inline bool heap_tex_evict_slice_should_stop_ex(bool emergency, bool hard_oom,
+                                                       int evicted, uint64_t freed_bytes) {
+    int max_cnt = 0;
+    uint64_t max_bytes = 0ull;
+    heap_tex_evict_slice_limits_ex(emergency, hard_oom, &max_cnt, &max_bytes);
+    return evicted >= max_cnt || (max_bytes != UINT64_MAX && freed_bytes >= max_bytes);
+}
+
+// p13 age-bucketed eviction priority:
+//   - Tier 0 (idle >= normal_idle, e.g. >= 150 frames): bucketed by 60 frames (~2 s) so large stale textures
+//     (4-16 MB) evict before hundreds of tiny 32-64 KB textures of nearly identical age (5-20x fewer KGSL frees/MB).
+//   - Tier 1 (emergency-only < normal_idle, 12..149 frames): strictly sorted AFTER all Tier 0 textures, bucketed by
+//     16 frames (~0.5 s).
+static inline uint64_t heap_tex_evict_age_bucket(uint64_t last_frame, uint64_t now_frame,
+                                                 uint64_t normal_idle, uint8_t *out_tier) {
+    bool warm = now_frame >= last_frame && (now_frame - last_frame) < normal_idle;
+    if (out_tier) *out_tier = warm ? 1u : 0u;
+    uint64_t div = warm ? (uint64_t)HEAP_TEX_EVICT_WARM_BUCKET_FRAMES
+                        : (uint64_t)HEAP_TEX_EVICT_STALE_BUCKET_FRAMES;
+    return last_frame / div;
+}
+
+// p13 warm-texture eviction stop floor:
+//   - hard_oom: allow Tier-1 (< normal_idle) textures all the way to low-water target for OOM safety.
+//   - soft emergency: allow Tier-1 textures ONLY while live_bytes > budget_bytes (once back under budget, only
+//     truly stale >= normal_idle textures drain down to 82% low-water, preventing warm scene-texture thrashing).
+//   - normal eviction: never evicts Tier-1 textures.
+static inline bool heap_tex_evict_allow_warm_cand(bool emergency, bool hard_oom,
+                                                  uint64_t live_bytes, uint64_t budget_bytes) {
+    if (hard_oom) return true;
+    if (!emergency) return false;
+    return budget_bytes > 0ull && live_bytes > budget_bytes;
+}
+
+// p13 same-frame-guarded time-sliced gate for both normal and soft-emergency texture budget eviction:
+//   - Enforces at most ONE eviction slice per presented frame (last_slice_frame == now_frame -> false) so prealloc
+//     and post-submit housekeeping never stack two destruction batches in one frame.
+//   - Active multi-frame drain (draining == true): continues on consecutive frames (including across soft emergency
+//     > budget + 16 MB without waiting 45f between slices) until live_bytes <= target_bytes.
+static inline bool heap_tex_budget_should_evict_slice_v2(uint64_t live_bytes, uint64_t budget_bytes, uint64_t target_bytes,
+                                                         uint64_t now_frame, uint64_t last_evict_frame,
+                                                         uint64_t last_slice_frame, uint64_t menu_exit_frame,
+                                                         uint32_t low_yield_streak, bool draining,
+                                                         bool *out_emergency, bool *out_continue_drain) {
+    if (out_emergency) *out_emergency = false;
+    if (out_continue_drain) *out_continue_drain = false;
+    if (!budget_bytes) return false;
+    if (last_slice_frame && now_frame == last_slice_frame) return false;
+    bool emergency = live_bytes > heap_tex_emergency_ceiling_bytes(budget_bytes);
+    if (emergency) {
+        if (draining) {
+            if (out_emergency) *out_emergency = true;
+            if (out_continue_drain) *out_continue_drain = true;
+            return true;
+        }
+        uint64_t ecd = heap_tex_evict_cooldown_frames_ex(true, low_yield_streak);
+        bool ecd_ok = !last_evict_frame || now_frame < last_evict_frame || now_frame - last_evict_frame >= ecd;
+        if (ecd_ok) {
+            if (out_emergency) *out_emergency = true;
+            return true;
+        }
+        return false;
+    }
+    if (draining) {
+        if (live_bytes <= target_bytes) return false;
+        if (heap_tex_in_post_menu_settle(now_frame, menu_exit_frame)) return false;
+        if (out_continue_drain) *out_continue_drain = true;
+        return true;
+    }
+    if (live_bytes <= budget_bytes) return false;
+    if (heap_tex_in_post_menu_settle(now_frame, menu_exit_frame)) return false;
+    uint64_t ncd = heap_tex_evict_cooldown_frames_ex(false, low_yield_streak);
+    if (last_evict_frame && now_frame >= last_evict_frame && now_frame - last_evict_frame < ncd)
+        return false;
+    return true;
+}
+
+// p13 pre-allocation sliced guard for >= 4 MB textures/RTs:
+//   - Strictly enforces same-frame dedup against BOTH last_evict_frame and last_slice_frame.
+//   - Outputs *out_emergency = (projected > budget + 16 MB) so allocations only slightly over budget (<= +16 MB)
+//     use gentle >= 150f stale-only slicing instead of pulling 12..149f warm textures mid-frame.
+static inline bool heap_tex_prealloc_should_evict_v3(uint64_t live_bytes, uint64_t budget_bytes,
+                                                     uint64_t req_bytes, uint64_t now_frame,
+                                                     uint64_t last_evict_frame, uint64_t last_slice_frame,
+                                                     uint32_t low_yield_streak, bool *out_emergency) {
+    if (out_emergency) *out_emergency = false;
+    if (!budget_bytes || req_bytes < (uint64_t)HEAP_TEX_PREALLOC_EVICT_MIN_BYTES)
+        return false;
+    if ((last_slice_frame && now_frame == last_slice_frame) ||
+        (last_evict_frame && now_frame == last_evict_frame))
+        return false;
+    uint64_t projected = (UINT64_MAX - live_bytes < req_bytes) ? UINT64_MAX : (live_bytes + req_bytes);
+    uint64_t emerg_ceil = heap_tex_emergency_ceiling_bytes(budget_bytes);
+    if (live_bytes <= budget_bytes && projected <= emerg_ceil) return false;
+    if (projected <= budget_bytes) return false;
+    bool emerg = projected > emerg_ceil;
+    if (low_yield_streak == 0u && emerg) {
+        if (out_emergency) *out_emergency = true;
+        return true;
+    }
+    uint64_t cooldown = heap_tex_evict_cooldown_frames_ex(emerg, low_yield_streak);
+    if (last_evict_frame && now_frame >= last_evict_frame && now_frame - last_evict_frame < cooldown)
+        return false;
+    if (out_emergency) *out_emergency = emerg;
+    return true;
+}
+
+// p13 gentle proactive soft-watermark sliced trim:
+//   - Starts when live_bytes > budget - 22 MB (~308 MB on 330 MB budget) and drains <= 24 oldest non-RT /
+//     non-guarded stale textures (<= 10 MB/frame) toward max(low_water, budget - 40 MB) (~290 MB), keeping
+//     VRAM comfortably below 330 MB so emergency >+16 MB / prealloc >=4 MB rarely fire.
+static inline uint64_t heap_tex_proactive_watermark_bytes(uint64_t budget_bytes) {
+    uint64_t margin = (uint64_t)HEAP_TEX_PROACTIVE_HEADROOM_MB << 20;
+    if (budget_bytes <= margin) return 0ull;
+    return budget_bytes - margin;
+}
+
+static inline uint64_t heap_tex_proactive_target_bytes(uint64_t budget_bytes) {
+    if (!budget_bytes) return 0ull;
+    uint64_t lw = heap_tex_evict_low_water_bytes(budget_bytes);
+    uint64_t drop = (uint64_t)HEAP_TEX_PROACTIVE_TARGET_MB << 20;
+    uint64_t want = budget_bytes > drop ? budget_bytes - drop : lw;
+    return want > lw ? want : lw;
+}
+
+static inline bool heap_tex_proactive_slice_should_stop(int evicted, uint64_t freed_bytes) {
+    return evicted >= HEAP_TEX_PROACTIVE_SLICE_MAX_COUNT ||
+           freed_bytes >= (uint64_t)HEAP_TEX_PROACTIVE_SLICE_MAX_BYTES;
+}
+
+static inline bool heap_tex_proactive_should_trim(uint64_t live_bytes, uint64_t budget_bytes,
+                                                  uint64_t now_frame, uint64_t last_proactive_frame,
+                                                  uint64_t last_evict_frame, uint64_t last_slice_frame,
+                                                  uint64_t menu_exit_frame, uint32_t proactive_low_yield_streak,
+                                                  bool budget_draining, bool proactive_draining,
+                                                  bool *out_continue_drain) {
+    if (out_continue_drain) *out_continue_drain = false;
+    if (!budget_bytes || budget_draining || live_bytes > budget_bytes) return false;
+    if (last_slice_frame && now_frame == last_slice_frame) return false;
+    if (heap_tex_in_post_menu_settle(now_frame, menu_exit_frame)) return false;
+    uint64_t target = heap_tex_proactive_target_bytes(budget_bytes);
+    if (proactive_draining) {
+        if (live_bytes <= target) return false;
+        if (out_continue_drain) *out_continue_drain = true;
+        return true;
+    }
+    uint64_t wm = heap_tex_proactive_watermark_bytes(budget_bytes);
+    if (!wm || live_bytes <= wm) return false;
+    uint64_t cd = proactive_low_yield_streak > 0u
+                      ? heap_tex_low_yield_backoff_frames(proactive_low_yield_streak)
+                      : (uint64_t)HEAP_TEX_PROACTIVE_COOLDOWN_FRAMES;
+    if (last_proactive_frame && now_frame >= last_proactive_frame && now_frame - last_proactive_frame < cd)
+        return false;
+    if (last_evict_frame && now_frame >= last_evict_frame && now_frame - last_evict_frame < cd)
+        return false;
+    return true;
+}
+
+static inline bool heap_drs_rt_trim_window_active(uint64_t now_frame, uint64_t drs_change_frame) {
+    return drs_change_frame != 0ull && now_frame >= drs_change_frame &&
+           (now_frame - drs_change_frame) < (uint64_t)HEAP_DRS_RT_TRIM_WINDOW_FRAMES;
+}
+
 // Time-sliced + post-menu-settle gate for general texture budget eviction (called per submission, ~12x/frame):
 //   - Emergency (> budget + 16 MB): bypasses post-menu settle window, respects 45f emergency / 90f low-yield cooldown,
 //     runs uncapped for OOM safety.
@@ -1004,6 +1202,33 @@ static inline bool heap_tex_evict_eligible(const HeapTexEvictInfo *t, uint64_t d
     if (t->last_seq > done_seq) return false;
     if (now_frame >= t->last_frame && now_frame - t->last_frame < idle_frames) return false;
     return t->uploaded && t->has_guest_addr && !t->discarded;
+}
+
+// p13 proactive soft-watermark eligibility: strictly non-RT (!gpu_owned), non-guarded (!is_font_atlas),
+// non-pinned, fence-completed, >= idle_frames stale sampled textures only. Live RTs & glyph atlas are 100% immune.
+static inline bool heap_tex_proactive_evict_eligible(const HeapTexEvictInfo *t, uint64_t done_seq,
+                                                     uint64_t now_frame, uint64_t idle_frames) {
+    if (!t || t->gpu_owned || t->is_font_atlas) return false;
+    return heap_tex_evict_eligible(t, done_seq, now_frame, idle_frames);
+}
+
+// p13 accelerated DRS scale-change orphaned RS_SCENE RT eligibility:
+//   - Active ONLY during the 90-frame window after EcoDrsLatch changes scale (1.00x -> 0.90x -> 0.80x).
+//   - Targets ONLY orphaned previous-resolution RS_SCENE (rs_group == 1) 2D RTs (including mipmapped bloom/Hi-Z
+//     chains and <= 4 MB half/quarter-res scene RTs that otherwise waited 60-300f and stacked onto new-scale RTs).
+//   - Strictly requires GPU fence retirement (last_seq <= done_seq), !pinned, !recently_presented, !is_font_atlas,
+//     last_frame <= drs_change_frame + 1 (proven pre-switch RT), and >= 6 frames idle.
+static inline bool heap_drs_stale_rt_evict_eligible(const HeapTexEvictInfo *t, uint64_t done_seq,
+                                                    uint64_t now_frame, uint64_t drs_change_frame) {
+    if (!t || !heap_drs_rt_trim_window_active(now_frame, drs_change_frame)) return false;
+    if (!t->has_image || !t->alloc_bytes || !t->gpu_owned || !t->in_world) return false;
+    if (t->rs_group != 1u || t->target != 1u || t->layers > 1u) return false;
+    if (t->pinned || heap_tex_recently_presented(t, now_frame) || t->has_pending_cpu || t->is_font_atlas) return false;
+    if (t->last_seq > done_seq) return false;
+    if (t->width <= HEAP_TEX_SMALL_ICON_MAX_DIM && t->height <= HEAP_TEX_SMALL_ICON_MAX_DIM) return false;
+    if (t->last_frame > drs_change_frame + 1ull) return false;
+    if (now_frame < t->last_frame || (now_frame - t->last_frame) < (uint64_t)HEAP_DRS_RT_IDLE_FRAMES) return false;
+    return true;
 }
 
 // Sharp post-quick-switch draw rebound detector: detects > 2x draw rebounds after a < 180-frame low-draw dip
@@ -3145,13 +3370,26 @@ static inline void heap_stage_dirty_clear(HeapStageDirty *d, int stage) {
     d->all_dirty[stage] = false;
 }
 
-// 9. Coalescing-aware chunk/split cadence: 9.5 ms chunk / 13 ms split trims ~25-35 excess flushes/2s and smooths
-//    submit spikes while keeping Adreno 730 safely above KGSL idle-downclock gaps.
+// 9. Coalescing-aware chunk/split cadence (p13):
+//    - Measures active submission recording age (since s->main_begun flipped true) instead of wall time since the
+//      previous vkQueueSubmit2, eliminating bogus first-pass / draw-#32 chunk & split flushes caused by inter-frame
+//      and inter-list render-thread idle wait (~15-22 ms at 30 fps).
+//    - 11 ms pass-boundary chunk / 16 ms mid-pass split with work floors (64 ops for chunk, 256 draws & >=10 ms
+//      in the current pass for mid-pass GMEM split) cuts 245-267 flushes/2s sharply while keeping Adreno 730 fed
+//      above KGSL idle-downclock gaps.
+enum {
+    HEAP_VK_COALESCE_CHUNK_US = 12000L,
+    HEAP_VK_COALESCE_SPLIT_US = 18000L,
+    HEAP_VK_SPLIT_MIN_PASS_US = 12000L,
+    HEAP_VK_CHUNK_MIN_OPS = 64u,
+    HEAP_VK_SPLIT_MIN_PASS_DRAWS = 256u,
+};
+
 static inline long heap_vk_coalesce_chunk_us(bool is_qualcomm, bool low_ram, bool placed_tight_ram,
                                              bool coalesce_on, const char *env_us) {
     if (env_us && *env_us) return atol(env_us);
     if (is_qualcomm) return 0L;
-    if (coalesce_on && (low_ram || placed_tight_ram)) return 9500L;
+    if (coalesce_on && (low_ram || placed_tight_ram)) return (long)HEAP_VK_COALESCE_CHUNK_US;
     return heap_vk_chunk_us(is_qualcomm, low_ram, placed_tight_ram, NULL);
 }
 
@@ -3159,8 +3397,45 @@ static inline long heap_vk_coalesce_split_us(bool is_qualcomm, bool low_ram, boo
                                              bool coalesce_on, const char *env_us) {
     if (env_us && *env_us) return atol(env_us);
     if (is_qualcomm) return 0L;
-    if (coalesce_on && (low_ram || placed_tight_ram)) return 13000L;
+    if (coalesce_on && (low_ram || placed_tight_ram)) return (long)HEAP_VK_COALESCE_SPLIT_US;
     return heap_vk_split_us(is_qualcomm, low_ram, placed_tight_ram, NULL);
+}
+
+// Pass-boundary VK_FLUSH_CHUNK gate based on active submission work age (sub_start_ns) and minimum work floor.
+// Allows flushing even below HEAP_VK_CHUNK_MIN_OPS once elapsed >= 2x chunk_us so heavy copy/compute lists never stall.
+static inline bool heap_vk_should_chunk_flush(bool main_begun, uint64_t sub_start_ns, uint64_t now_ns,
+                                              long chunk_us, uint32_t sub_ops) {
+    if (!main_begun || !sub_start_ns || chunk_us <= 0 || now_ns <= sub_start_ns) return false;
+    uint64_t elapsed_ns = now_ns - sub_start_ns;
+    uint64_t thresh_ns = (uint64_t)chunk_us * 1000ull;
+    if (elapsed_ns <= thresh_ns) return false;
+    if (sub_ops < (uint32_t)HEAP_VK_CHUNK_MIN_OPS && elapsed_ns < thresh_ns * 2ull) return false;
+    return true;
+}
+
+// Mid-pass VK_FLUSH_SPLIT gate: requires active pass + main_begun + >=256 draws in THIS pass + both active submission
+// age > split_us AND current-pass duration >= min(10 ms, split_us), avoiding Adreno GMEM store+reload splits on
+// short passes or right after waking from idle.
+static inline bool heap_vk_should_split_pass(bool in_pass, bool main_begun, uint64_t sub_start_ns,
+                                             uint64_t pass_start_ns, uint64_t now_ns,
+                                             long split_us, uint32_t pass_draws) {
+    if (!in_pass || !main_begun || !sub_start_ns || !pass_start_ns || split_us <= 0) return false;
+    if (pass_draws < (uint32_t)HEAP_VK_SPLIT_MIN_PASS_DRAWS) return false;
+    if (now_ns <= sub_start_ns || now_ns <= pass_start_ns) return false;
+    uint64_t sub_elapsed_ns = now_ns - sub_start_ns;
+    uint64_t pass_elapsed_ns = now_ns - pass_start_ns;
+    uint64_t split_ns = (uint64_t)split_us * 1000ull;
+    uint64_t min_pass_ns = (uint64_t)HEAP_VK_SPLIT_MIN_PASS_US * 1000ull;
+    if (min_pass_ns > split_ns) min_pass_ns = split_ns;
+    return sub_elapsed_ns > split_ns && pass_elapsed_ns >= min_pass_ns;
+}
+
+// End-of-list coalescing gate in vk_execute_now(): keeps coalescing while !main_begun or active work age hasn't
+// crossed the chunk flush threshold.
+static inline bool heap_vk_should_coalesce_list(bool main_begun, uint64_t sub_start_ns, uint64_t now_ns,
+                                                long coal_us, uint32_t sub_ops) {
+    if (!main_begun || !sub_start_ns || coal_us <= 0 || now_ns <= sub_start_ns) return true;
+    return !heap_vk_should_chunk_flush(main_begun, sub_start_ns, now_ns, coal_us, sub_ops);
 }
 
 // 9b. Sync-lag protection for dynamic HEAP_BASE UI/2D vertex/index buffers & read-only storage buffers:

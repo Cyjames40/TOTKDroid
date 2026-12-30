@@ -270,6 +270,7 @@ void vk_malloc_purge_request(bool immediate);         // Android: async low-prio
 void vk_textures_reload_trim(void);   // prompt stale-RT + dead-resource trim on [synclag] off save-reload transitions
 void vk_note_reload_trim(void);       // game/render signal for [synclag] off save-reload resource cleanup
 void vk_note_menu_exit(uint64_t frame); // starts 45-frame post-menu settle window deferring normal texture eviction
+void vk_note_drs_scale_change(uint64_t frame); // p13: accelerates fence-safe cleanup of orphaned previous-scale RS_SCENE RTs
 void vk_gcopy_frame_end(void);        // clears frame-scoped gcopy table cleanly at frame boundary
 void vk_set_sync_lag_active(bool active); // live nvnSyncWait lag state so placed-heap UBO direct-bind avoids CPU-ahead races
 bool vk_sync_lag_active(void);

@@ -2148,6 +2148,8 @@ uint32_t rt_dynres_scale(uint32_t game) {
     float prev_out = g_drs_latch.latched_scale > 0.0f ? g_drs_latch.latched_scale : 1.0f;
     float out_f = eco_cpu_thermal_drs_resolve_scale(&g_drs_latch, game_f, full_dyn, pf, plat_now_ns());
     if (!full_dyn && (out_f < prev_out - 0.0005f || out_f > prev_out + 0.0005f)) {
+        extern void vk_note_drs_scale_change(uint64_t frame);
+        vk_note_drs_scale_change(pf);
         LOG("[totk] frame %llu: thermal DRS latched scale %.2f -> %.2f (tier %d)\n",
             (unsigned long long)pf, prev_out, out_f, g_drs_latch.thermal_tier);
     }

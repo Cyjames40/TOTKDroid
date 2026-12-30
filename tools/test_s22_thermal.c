@@ -1940,9 +1940,9 @@ int main(void) {
         heap_stage_dirty_bind_ubos(&sd, 5, 0u, 4u);
         heap_stage_dirty_clear(&sd, 5);
 
-        // 16d. Coalesced submit chunk/split windows (Turnip = is_qualcomm=false, S22 tight RAM):
-        assert(heap_vk_coalesce_chunk_us(false, false, true, true, NULL) == 9500L);    // S22 tight RAM + coalesce -> 9.5 ms
-        assert(heap_vk_coalesce_split_us(false, false, true, true, NULL) == 13000L);   // S22 tight RAM + coalesce -> 13 ms
+        // 16d. Coalesced submit chunk/split windows (Turnip = is_qualcomm=false, S22 tight RAM; p13 12/18 ms):
+        assert(heap_vk_coalesce_chunk_us(false, false, true, true, NULL) == 12000L);   // S22 tight RAM + coalesce -> 12 ms
+        assert(heap_vk_coalesce_split_us(false, false, true, true, NULL) == 18000L);   // S22 tight RAM + coalesce -> 18 ms
         assert(heap_vk_coalesce_chunk_us(false, false, true, false, NULL) == 4500L);   // coalesce=0 -> legacy 4.5 ms
         assert(heap_vk_coalesce_split_us(false, false, true, false, NULL) == 7500L);   // coalesce=0 -> legacy 7.5 ms
         assert(heap_vk_coalesce_chunk_us(true, false, true, true, NULL) == 0L);        // Qualcomm proprietary -> 0
@@ -2561,8 +2561,145 @@ int main(void) {
         assert(heap_tex_calm_budget_allow(8u, 504ull, 17ull << 20, 1ull << 20, 1ull << 20, 496ull, true, &calm_huge) == true && calm_huge);
         assert(heap_tex_calm_budget_allow(15u, 500ull, 1ull << 20, 0ull, 1ull << 20, 499ull, true, &calm_huge) == true);
         assert(heap_tex_calm_budget_allow(16u, 500ull, 1ull << 20, 512ull << 10, 1ull << 20, 0ull, true, &calm_huge) == false);
+
+        // p13: Time-sliced soft-emergency texture eviction (eliminates 91-141 ms single-frame KGSL free hitches):
+        {
+            const uint64_t MB = 1ull << 20;
+            const uint64_t BUD = 330ull * MB;
+            const uint64_t TGT = heap_tex_evict_low_water_bytes(BUD);
+            int max_cnt = 0;
+            uint64_t max_bytes = 0;
+            heap_tex_evict_slice_limits_ex(false, false, &max_cnt, &max_bytes);
+            assert(max_cnt == HEAP_TEX_EVICT_SLICE_MAX_COUNT && max_bytes == 16ull * MB);
+            heap_tex_evict_slice_limits_ex(true, false, &max_cnt, &max_bytes);
+            assert(max_cnt == HEAP_TEX_EVICT_EMERG_SLICE_MAX_COUNT && max_bytes == 24ull * MB);
+            heap_tex_evict_slice_limits_ex(true, true, &max_cnt, &max_bytes);
+            assert(max_cnt == HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT && max_bytes == UINT64_MAX);
+            assert(heap_tex_evict_slice_should_stop_ex(true, false, 31, 23ull * MB) == false);
+            assert(heap_tex_evict_slice_should_stop_ex(true, false, 32, 4ull * MB) == true);   // soft emergency count cap
+            assert(heap_tex_evict_slice_should_stop_ex(true, false, 4, 24ull * MB) == true);   // soft emergency byte cap
+            assert(heap_tex_evict_slice_should_stop_ex(true, true, 100, 96ull * MB) == false); // hard OOM uncapped bytes
+            assert(heap_tex_evict_slice_should_stop_ex(true, true, 512, 96ull * MB) == true);
+
+            // Age-bucketed sorting: Tier 0 (>=150f stale) always precedes Tier 1 (<150f warm), ~2 s cohorts:
+            uint8_t tier0 = 99u, tier1 = 99u, tier_wrap = 99u;
+            uint64_t b0 = heap_tex_evict_age_bucket(1000ull, 1200ull, 150ull, &tier0);
+            uint64_t b0b = heap_tex_evict_age_bucket(1015ull, 1200ull, 150ull, &tier0);
+            uint64_t b1 = heap_tex_evict_age_bucket(1100ull, 1200ull, 150ull, &tier1);
+            (void)heap_tex_evict_age_bucket(1300ull, 1200ull, 150ull, &tier_wrap);
+            assert(tier0 == 0u && tier1 == 1u && tier_wrap == 0u);
+            assert(b0 == b0b);  // frames 1000 & 1015 share the same 60-frame cohort -> larger texture evicts first
+            assert(b1 == 1100ull / 16ull);
+
+            // Warm (<150f) eviction stop floor: soft emergency stops touching warm textures once <= budget:
+            assert(heap_tex_evict_allow_warm_cand(false, false, 350ull * MB, BUD) == false);
+            assert(heap_tex_evict_allow_warm_cand(true, false, 340ull * MB, BUD) == true);
+            assert(heap_tex_evict_allow_warm_cand(true, false, 330ull * MB, BUD) == false);
+            assert(heap_tex_evict_allow_warm_cand(true, true, 300ull * MB, BUD) == true);
+
+            // v2 slice gate: strict same-frame guard even for emergency, plus consecutive-frame emergency drain:
+            bool emerg = false, cont = false;
+            assert(heap_tex_budget_should_evict_slice_v2(360ull * MB, BUD, TGT, 1000ull, 500ull, 1000ull, 0ull, 0u, false, &emerg, &cont) == false);
+            assert(heap_tex_budget_should_evict_slice_v2(360ull * MB, BUD, TGT, 1000ull, 500ull, 999ull, 990ull, 0u, false, &emerg, &cont) == true && emerg && !cont);
+            // Active drain continues on next frame even while still > budget+16 MB and even during cooldown:
+            assert(heap_tex_budget_should_evict_slice_v2(350ull * MB, BUD, TGT, 1001ull, 999ull, 1000ull, 0ull, 0u, true, &emerg, &cont) == true && emerg && cont);
+            assert(heap_tex_budget_should_evict_slice_v2(350ull * MB, BUD, TGT, 1001ull, 999ull, 1001ull, 0ull, 0u, true, &emerg, &cont) == false);
+            // Once live drops below emergency ceiling, continues as normal sliced drain (unless in post-menu settle):
+            assert(heap_tex_budget_should_evict_slice_v2(325ull * MB, BUD, TGT, 1002ull, 999ull, 1001ull, 0ull, 0u, true, &emerg, &cont) == true && !emerg && cont);
+            assert(heap_tex_budget_should_evict_slice_v2(325ull * MB, BUD, TGT, 1002ull, 999ull, 1001ull, 995ull, 0u, true, &emerg, &cont) == false);
+
+            // v3 prealloc gate: same-frame slice dedup & gentle non-emergency slice when projected <= budget+16 MB:
+            bool pre_emerg = true;
+            assert(heap_tex_prealloc_should_evict_v3(332ull * MB, BUD, 4ull * MB, 500ull, 100ull, 500ull, 0u, &pre_emerg) == false);
+            assert(heap_tex_prealloc_should_evict_v3(332ull * MB, BUD, 4ull * MB, 500ull, 100ull, 499ull, 0u, &pre_emerg) == true && !pre_emerg);
+            assert(heap_tex_prealloc_should_evict_v3(345ull * MB, BUD, 4ull * MB, 500ull, 490ull, 499ull, 0u, &pre_emerg) == true && pre_emerg);
+            assert(heap_tex_prealloc_should_evict_v3(345ull * MB, BUD, 4ull * MB, 500ull, 490ull, 499ull, 1u, &pre_emerg) == false);
+
+            // p13 proactive soft-watermark trim (> budget - 22 MB -> ~290 MB target, <= 24 tex / <= 10 MB/frame,
+            // strictly non-RT / non-guarded >= 150f stale textures; glyph atlas & live RTs 100% immune):
+            assert(heap_tex_proactive_watermark_bytes(BUD) == 308ull * MB);
+            assert(heap_tex_proactive_target_bytes(BUD) == 290ull * MB);
+            assert(heap_tex_proactive_watermark_bytes(0ull) == 0ull);
+            assert(heap_tex_proactive_slice_should_stop(23, 9ull * MB) == false);
+            assert(heap_tex_proactive_slice_should_stop(24, 2ull * MB) == true);
+            assert(heap_tex_proactive_slice_should_stop(3, 10ull * MB) == true);
+            bool pcont = false;
+            assert(heap_tex_proactive_should_trim(308ull * MB, BUD, 1000ull, 0ull, 0ull, 0ull, 0ull, 0u, false, false, &pcont) == false);
+            assert(heap_tex_proactive_should_trim(309ull * MB, BUD, 1000ull, 0ull, 0ull, 0ull, 0ull, 0u, false, false, &pcont) == true && !pcont);
+            assert(heap_tex_proactive_should_trim(309ull * MB, BUD, 1000ull, 0ull, 0ull, 1000ull, 0ull, 0u, false, false, &pcont) == false); // same-frame guard
+            assert(heap_tex_proactive_should_trim(309ull * MB, BUD, 1000ull, 0ull, 0ull, 0ull, 990ull, 0u, false, false, &pcont) == false);  // post-menu settle
+            assert(heap_tex_proactive_should_trim(309ull * MB, BUD, 1000ull, 960ull, 0ull, 0ull, 0ull, 0u, false, false, &pcont) == false); // 60f cooldown
+            assert(heap_tex_proactive_should_trim(309ull * MB, BUD, 1020ull, 960ull, 0ull, 0ull, 0ull, 0u, false, false, &pcont) == true);
+            assert(heap_tex_proactive_should_trim(331ull * MB, BUD, 1020ull, 0ull, 0ull, 0ull, 0ull, 0u, false, false, &pcont) == false);   // > budget -> Pass 2
+            assert(heap_tex_proactive_should_trim(300ull * MB, BUD, 1001ull, 0ull, 0ull, 1000ull, 0ull, 0u, false, true, &pcont) == true && pcont);
+            assert(heap_tex_proactive_should_trim(290ull * MB, BUD, 1002ull, 0ull, 0ull, 1001ull, 0ull, 0u, false, true, &pcont) == false); // target met
+            HeapTexEvictInfo pro_tex = {
+                .alloc_bytes = 2ull * MB, .last_seq = 10ull, .last_frame = 800ull, .width = 1024u, .height = 1024u,
+                .levels = 1u, .layers = 1u, .target = 1u, .rs_group = 0u, .has_image = true, .gpu_owned = false,
+                .uploaded = true, .discarded = false, .has_guest_addr = true, .is_depth = false, .presented = false,
+                .pinned = false, .has_pending_cpu = false, .is_font_atlas = false, .in_world = true,
+            };
+            assert(heap_tex_proactive_evict_eligible(&pro_tex, 20ull, 1000ull, 150ull) == true);
+            pro_tex.is_font_atlas = true;  // 2048x4096 glyph atlas: 100% immune
+            assert(heap_tex_proactive_evict_eligible(&pro_tex, 20ull, 1000ull, 150ull) == false);
+            pro_tex.is_font_atlas = false;
+            pro_tex.gpu_owned = true;      // live/stale RTs: 100% immune from proactive trim
+            assert(heap_tex_proactive_evict_eligible(&pro_tex, 20ull, 1000ull, 150ull) == false);
+
+            // p13 accelerated DRS scale-change orphaned RS_SCENE RT cleanup (fence-safe, 6f idle, 90f window):
+            assert(heap_drs_rt_trim_window_active(1000ull, 0ull) == false);
+            assert(heap_drs_rt_trim_window_active(1089ull, 1000ull) == true);
+            assert(heap_drs_rt_trim_window_active(1090ull, 1000ull) == false);
+            HeapTexEvictInfo drs_rt = {
+                .alloc_bytes = 3ull * MB, .last_seq = 50ull, .last_frame = 1000ull, .width = 1600u, .height = 900u,
+                .levels = 6u, .layers = 1u, .target = 1u, .rs_group = 1u, .has_image = true, .gpu_owned = true,
+                .uploaded = false, .discarded = false, .has_guest_addr = false, .is_depth = false, .presented = false,
+                .pinned = false, .has_pending_cpu = false, .is_font_atlas = false, .in_world = true,
+            };
+            // Eligible once >= 6f idle & GPU fence retired (even mipmapped & <= 4 MB RS_SCENE RTs!):
+            assert(heap_drs_stale_rt_evict_eligible(&drs_rt, 50ull, 1005ull, 1000ull) == false);  // only 5f idle
+            assert(heap_drs_stale_rt_evict_eligible(&drs_rt, 49ull, 1006ull, 1000ull) == false);  // in-flight on GPU!
+            assert(heap_drs_stale_rt_evict_eligible(&drs_rt, 50ull, 1006ull, 1000ull) == true);   // retired & >= 6f idle
+            drs_rt.last_frame = 1002ull;  // new-resolution RT used after switch -> MUST stay protected!
+            assert(heap_drs_stale_rt_evict_eligible(&drs_rt, 50ull, 1010ull, 1000ull) == false);
+            drs_rt.last_frame = 1000ull;
+            drs_rt.rs_group = 2u;         // RS_OUT HUD/UI -> protected!
+            assert(heap_drs_stale_rt_evict_eligible(&drs_rt, 50ull, 1006ull, 1000ull) == false);
+            drs_rt.rs_group = 1u;
+            drs_rt.pinned = true;         // currently bound -> protected!
+            assert(heap_drs_stale_rt_evict_eligible(&drs_rt, 50ull, 1006ull, 1000ull) == false);
+            drs_rt.pinned = false;
+            drs_rt.is_font_atlas = true;  // glyph atlas -> protected!
+            assert(heap_drs_stale_rt_evict_eligible(&drs_rt, 50ull, 1006ull, 1000ull) == false);
+        }
+
+        // p13: Active-submission-age & work-floor chunk/split flush gating (cuts 245-267 flushes/2s):
+        {
+            const uint64_t MS = 1000000ull;
+            // Chunk flush requires main_begun, elapsed > chunk_us (12 ms), and >= 64 ops (or >= 2x chunk_us):
+            assert(heap_vk_should_chunk_flush(false, 100ull * MS, 130ull * MS, 12000L, 500u) == false);
+            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 112ull * MS, 12000L, 500u) == false);
+            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 113ull * MS, 12000L, 10u) == false);   // below 64-op floor
+            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 124ull * MS, 12000L, 10u) == true);    // >= 2x chunk_us fallback
+            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 113ull * MS, 12000L, 64u) == true);    // real work >= 64 ops
+
+            // Mid-pass split requires in_pass + main_begun + >= 256 draws in THIS pass + sub > split_us (18 ms) + pass >= 12 ms:
+            assert(heap_vk_should_split_pass(false, true, 100ull * MS, 100ull * MS, 125ull * MS, 18000L, 500u) == false);
+            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 100ull * MS, 125ull * MS, 18000L, 32u) == false);  // < 256 draws
+            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 112ull * MS, 120ull * MS, 18000L, 400u) == false); // pass only 8 ms old
+            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 105ull * MS, 118ull * MS, 18000L, 400u) == false); // sub only 18 ms (not > 18 ms)
+            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 105ull * MS, 119ull * MS, 18000L, 256u) == true);  // sub 19 ms, pass 14 ms, 256 draws
+            // Explicit short env override (e.g. 5 ms) clamps min_pass_ns to split_ns:
+            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 100ull * MS, 106ull * MS, 5000L, 256u) == true);
+
+            // End-of-list coalescing keeps coalescing when !main_begun or active age < coal_us:
+            assert(heap_vk_should_coalesce_list(false, 0ull, 200ull * MS, 12000L, 0u) == true);
+            assert(heap_vk_should_coalesce_list(true, 100ull * MS, 106ull * MS, 12000L, 300u) == true);
+            assert(heap_vk_should_coalesce_list(true, 100ull * MS, 113ull * MS, 12000L, 12u) == true);   // < 64 ops
+            assert(heap_vk_should_coalesce_list(true, 100ull * MS, 113ull * MS, 12000L, 64u) == false);  // flush chunk
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/2400/1000 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/2400/1000 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split, snap_large)\n");
     return 0;
 }

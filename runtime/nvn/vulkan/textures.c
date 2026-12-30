@@ -670,6 +670,7 @@ static Dead *dead;
 static int ndead, cap_dead;
 static void views_forget(TexBackend *b);
 static void views_forget_at(TexBackend *b, uint64_t seq);
+static void vk_textures_evict_oom(void);
 static uint64_t g_tex_live_bytes;
 static int g_tex_resident;
 static uint64_t g_tex_evict_last_frame;
@@ -681,7 +682,13 @@ static uint64_t g_tex_evict_drain_freed;
 static int g_tex_evict_drain_count;
 static int g_tex_evict_drain_rt;
 static uint64_t g_stale_rt_last_frame;
-static uint64_t g_tex_menu_exit_frame;  // written atomically on menu/quick-switch exit (45-frame post-menu settle window)
+static uint64_t g_tex_menu_exit_frame;   // written atomically on menu/quick-switch exit (45-frame post-menu settle window)
+static uint64_t g_tex_drs_change_frame;  // written atomically on EcoDrsLatch scale change (90-frame orphaned RS_SCENE RT trim window)
+static uint64_t g_tex_proactive_last_frame;
+static uint32_t g_tex_proactive_low_yield_streak;
+static bool g_tex_proactive_draining;
+static uint64_t g_tex_proactive_drain_freed;
+static int g_tex_proactive_drain_count;
 
 // Active guarded linear glyph atlas registry (typically 1-2 atlases, e.g. 2048x4096 R8 flags=0x14):
 // enables game-thread submit-time 100%-all-row NEON diff + snapshotting (as well as FlushMappedRange /
@@ -820,6 +827,11 @@ static void font_atlas_emit_raw_barrier(VkCommandBuffer cb, VkImage img) {
 void vk_note_menu_exit(uint64_t frame) {
     uint64_t f = frame ? frame : vk_frame_counter();
     __atomic_store_n(&g_tex_menu_exit_frame, f ? f : 1ull, __ATOMIC_RELEASE);
+}
+
+void vk_note_drs_scale_change(uint64_t frame) {
+    uint64_t f = frame ? frame : vk_frame_counter();
+    __atomic_store_n(&g_tex_drs_change_frame, f ? f : 1ull, __ATOMIC_RELEASE);
 }
 #ifdef __ANDROID__
 // (the render thread (vulkan/async.c) collects and defers too, the game thread meanwhile: the list grew under a
@@ -1129,7 +1141,10 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         b->fmt_listed = false;
 #endif
         est_bytes = tex_est_image_bytes(t, tw, th, depth, layers, levels, samples, vf);
-        vk_textures_evict_prealloc(est_bytes);
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY)
+            vk_textures_evict_oom();
+        else
+            vk_textures_evict_prealloc(est_bytes);
         ai.flags = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_placed_tight_ram(), is_rt, est_bytes)
                        ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &alloc_info));
@@ -1698,11 +1713,13 @@ static TexBackend *tex_backend(NvnTexture *t) {
 static void texture_snapshot_forget(TexBackend *b);
 static void tex_check_forget(TexBackend *b);
 
-typedef struct { int idx; uint64_t last_frame, alloc_bytes; } TexEvictCand;
+typedef struct { int idx; uint8_t tier; uint64_t age_bucket, last_frame, alloc_bytes; } TexEvictCand;
 static int tex_evict_cmp(const void *a, const void *b) {
     const TexEvictCand *x = (const TexEvictCand *)a, *y = (const TexEvictCand *)b;
-    if (x->last_frame != y->last_frame) return x->last_frame < y->last_frame ? -1 : 1;
+    if (x->tier != y->tier) return x->tier < y->tier ? -1 : 1;
+    if (x->age_bucket != y->age_bucket) return x->age_bucket < y->age_bucket ? -1 : 1;
     if (x->alloc_bytes != y->alloc_bytes) return x->alloc_bytes > y->alloc_bytes ? -1 : 1;
+    if (x->last_frame != y->last_frame) return x->last_frame < y->last_frame ? -1 : 1;
     return 0;
 }
 
@@ -1813,11 +1830,12 @@ static void tex_evict_read_env(void) {
 }
 
 static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle, bool emergency,
-                                bool continue_drain, const char *reason) {
+                                bool hard_oom, bool continue_drain, const char *reason) {
     if (g_nlive <= 0) return;
+    if (hard_oom) emergency = true;
     uint64_t now = vk_frame_counter();
     if (g_tex_live_bytes <= target) {
-        if (!emergency && g_tex_evict_draining) {
+        if (!hard_oom && g_tex_evict_draining) {
             g_tex_evict_draining = false;
             g_tex_evict_last_frame = now ? now : 1;
             g_tex_evict_low_yield = g_tex_evict_drain_freed < (uint64_t)HEAP_TEX_LOW_YIELD_MIN_BYTES;
@@ -1827,8 +1845,8 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
         }
         return;
     }
-    if (emergency || !continue_drain) {
-        g_tex_evict_draining = !emergency;
+    if (hard_oom || !continue_drain) {
+        g_tex_evict_draining = !hard_oom;
         g_tex_evict_drain_freed = 0;
         g_tex_evict_drain_count = 0;
         g_tex_evict_drain_rt = 0;
@@ -1846,42 +1864,49 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
         if (!b || !b->image) continue;
         HeapTexEvictInfo info = tex_evict_info(t, b);
         if (!heap_tex_evict_eligible(&info, done, now, min_idle)) continue;
-        cands[nc++] = (TexEvictCand){i, b->last_frame, info.alloc_bytes};
+        uint8_t tier = 0u;
+        uint64_t bucket = heap_tex_evict_age_bucket(b->last_frame, now, idle, &tier);
+        cands[nc++] = (TexEvictCand){i, tier, bucket, b->last_frame, info.alloc_bytes};
     }
     if (!nc) {
         free(cands);
+        g_tex_evict_slice_frame = now ? now : 1;
         g_tex_evict_draining = false;
         g_tex_evict_last_frame = now ? now : 1;
-        g_tex_evict_low_yield = emergency ? true : (g_tex_evict_drain_freed < (uint64_t)HEAP_TEX_LOW_YIELD_MIN_BYTES);
+        g_tex_evict_low_yield = hard_oom ? true : (g_tex_evict_drain_freed < (uint64_t)HEAP_TEX_LOW_YIELD_MIN_BYTES);
         g_tex_evict_low_yield_streak = g_tex_evict_low_yield
                                            ? (g_tex_evict_low_yield_streak < 4u ? g_tex_evict_low_yield_streak + 1u : 4u)
                                            : 0u;
         return;
     }
-    // Sorted oldest last_frame first, so >=150-frame idle textures are always evicted before 12..149-frame emergency ones.
+    // Tier 0 (>=idle stale, ~2 s buckets, largest-first) strictly precedes Tier 1 (12..149f warm, ~0.5 s buckets).
     qsort(cands, (size_t)nc, sizeof *cands, tex_evict_cmp);
 
-    int evicted = 0, evicted_rt = 0;
+    int evicted = 0, evicted_rt = 0, k = 0;
     uint64_t freed_bytes = 0;
-    for (int k = 0; k < nc && g_tex_live_bytes > target && !heap_tex_evict_slice_should_stop(emergency, evicted, freed_bytes); k++) {
+    for (; k < nc && g_tex_live_bytes > target &&
+           !heap_tex_evict_slice_should_stop_ex(emergency, hard_oom, evicted, freed_bytes); k++) {
+        if (cands[k].tier > 0 && !heap_tex_evict_allow_warm_cand(emergency, hard_oom, g_tex_live_bytes, budget))
+            break;
         NvnTexture *t = g_live[cands[k].idx];
         TexBackend *b = t ? t->backend : NULL;
         if (!b || !b->image) continue;
-        if (!emergency && now >= b->last_frame && now - b->last_frame < idle) break;
         if (b->gpu_owned) evicted_rt++;
         freed_bytes += evict_texture_entry(b);
         evicted++;
     }
+    bool has_more_cand = k < nc && (cands[k].tier == 0 ||
+                                    heap_tex_evict_allow_warm_cand(emergency, hard_oom, g_tex_live_bytes, budget));
     free(cands);
     if (evicted) vk_collect_dead();  // destroys views then images/VMA allocations immediately since seq <= done
 
-    if (!emergency) {
+    if (!hard_oom) {
         g_tex_evict_slice_frame = now ? now : 1;
         g_tex_evict_drain_freed += freed_bytes;
         g_tex_evict_drain_count += evicted;
         g_tex_evict_drain_rt += evicted_rt;
-        bool more_slices = evicted > 0 && g_tex_live_bytes > target &&
-                           heap_tex_evict_slice_should_stop(false, evicted, freed_bytes);
+        bool more_slices = evicted > 0 && g_tex_live_bytes > target && has_more_cand &&
+                           heap_tex_evict_slice_should_stop_ex(emergency, false, evicted, freed_bytes);
         if (more_slices) {
             g_tex_evict_draining = true;
             return;
@@ -1909,6 +1934,7 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
         return;
     }
 
+    g_tex_evict_slice_frame = now ? now : 1;
     g_tex_evict_draining = false;
     g_tex_evict_last_frame = now ? now : 1;
     g_tex_evict_low_yield = freed_bytes < (uint64_t)HEAP_TEX_LOW_YIELD_MIN_BYTES;
@@ -1933,15 +1959,26 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
 
 static void texture_scratch_trim(bool force);
 
+static void vk_textures_evict_oom(void) {
+    tex_evict_read_env();
+    if (g_nlive <= 0) return;
+    uint64_t budget = heap_tex_budget_bytes(vk_placed_tight_ram(), g_tex_bud_env);
+    uint64_t target = budget ? heap_tex_evict_low_water_bytes(budget) : 0ull;
+    tex_evict_to_target(budget, target, heap_tex_evict_idle_frames(g_tex_idle_env), true, true, false, "hard OOM");
+}
+
 void vk_textures_evict_prealloc(uint64_t req_bytes) {
     tex_evict_read_env();
     if (g_nlive <= 0) return;
     uint64_t budget = heap_tex_budget_bytes(vk_placed_tight_ram(), g_tex_bud_env);
-    if (!heap_tex_prealloc_should_evict_v2(g_tex_live_bytes, budget, req_bytes, vk_frame_counter(),
-                                           g_tex_evict_last_frame, g_tex_evict_low_yield_streak))
+    bool emerg = false;
+    if (!heap_tex_prealloc_should_evict_v3(g_tex_live_bytes, budget, req_bytes, vk_frame_counter(),
+                                           g_tex_evict_last_frame, g_tex_evict_slice_frame,
+                                           g_tex_evict_low_yield_streak, &emerg))
         return;
     tex_evict_to_target(budget, heap_tex_evict_low_water_bytes(budget),
-                        heap_tex_evict_idle_frames(g_tex_idle_env), true, false, "prealloc >=4MB emergency");
+                        heap_tex_evict_idle_frames(g_tex_idle_env), emerg, false, g_tex_evict_draining,
+                        emerg ? "prealloc >=4MB emergency" : "prealloc >=4MB");
 }
 
 void vk_textures_reload_trim(void) {
@@ -1974,12 +2011,87 @@ void vk_textures_reload_trim(void) {
     uint64_t budget = heap_tex_budget_bytes(vk_placed_tight_ram(), g_tex_bud_env);
     if (budget && g_tex_live_bytes > budget) {
         tex_evict_to_target(budget, heap_tex_evict_low_water_bytes(budget),
-                            heap_tex_evict_idle_frames(g_tex_idle_env), true, false, "reload over-budget");
+                            heap_tex_evict_idle_frames(g_tex_idle_env), true, true, false, "reload over-budget");
     }
     vk_malloc_purge_request(true);
 }
 
-// Stale menu/map/scope render-target trimmer + time-sliced LRU texture budget eviction (default 320 MB on <10 GB placed-heap).
+static void tex_evict_proactive_slice(uint64_t budget, uint64_t target, uint64_t idle, bool continue_drain) {
+    if (g_nlive <= 0) return;
+    uint64_t now = vk_frame_counter();
+    if (!continue_drain) {
+        g_tex_proactive_draining = true;
+        g_tex_proactive_drain_freed = 0;
+        g_tex_proactive_drain_count = 0;
+    }
+    uint64_t done = vk_completed_seq();
+    TexEvictCand *cands = malloc((size_t)g_nlive * sizeof *cands);
+    if (!cands) return;
+    int nc = 0;
+    for (int i = 0; i < g_nlive; i++) {
+        NvnTexture *t = g_live[i];
+        TexBackend *b = t ? t->backend : NULL;
+        if (!b || !b->image || b->gpu_owned) continue;
+        HeapTexEvictInfo info = tex_evict_info(t, b);
+        if (!heap_tex_proactive_evict_eligible(&info, done, now, idle)) continue;
+        uint8_t tier = 0u;
+        uint64_t bucket = heap_tex_evict_age_bucket(b->last_frame, now, idle, &tier);
+        cands[nc++] = (TexEvictCand){i, tier, bucket, b->last_frame, info.alloc_bytes};
+    }
+    if (!nc) {
+        free(cands);
+        g_tex_evict_slice_frame = now ? now : 1;
+        g_tex_proactive_draining = false;
+        g_tex_proactive_last_frame = now ? now : 1;
+        bool low_y = g_tex_proactive_drain_freed < (uint64_t)HEAP_TEX_LOW_YIELD_MIN_BYTES;
+        g_tex_proactive_low_yield_streak = low_y
+                                               ? (g_tex_proactive_low_yield_streak < 4u ? g_tex_proactive_low_yield_streak + 1u : 4u)
+                                               : 0u;
+        return;
+    }
+    qsort(cands, (size_t)nc, sizeof *cands, tex_evict_cmp);
+
+    int evicted = 0, k = 0;
+    uint64_t freed_bytes = 0;
+    for (; k < nc && g_tex_live_bytes > target && !heap_tex_proactive_slice_should_stop(evicted, freed_bytes); k++) {
+        NvnTexture *t = g_live[cands[k].idx];
+        TexBackend *b = t ? t->backend : NULL;
+        if (!b || !b->image || b->gpu_owned) continue;
+        freed_bytes += evict_texture_entry(b);
+        evicted++;
+    }
+    bool has_more = k < nc;
+    free(cands);
+    if (evicted) vk_collect_dead();
+
+    g_tex_evict_slice_frame = now ? now : 1;
+    g_tex_proactive_drain_freed += freed_bytes;
+    g_tex_proactive_drain_count += evicted;
+    if (evicted > 0 && g_tex_live_bytes > target && has_more &&
+        heap_tex_proactive_slice_should_stop(evicted, freed_bytes)) {
+        g_tex_proactive_draining = true;
+        return;
+    }
+    g_tex_proactive_draining = false;
+    g_tex_proactive_last_frame = now ? now : 1;
+    bool low_y = g_tex_proactive_drain_freed < (uint64_t)HEAP_TEX_LOW_YIELD_MIN_BYTES;
+    g_tex_proactive_low_yield_streak = low_y
+                                           ? (g_tex_proactive_low_yield_streak < 4u ? g_tex_proactive_low_yield_streak + 1u : 4u)
+                                           : 0u;
+    if (g_tex_proactive_drain_freed >= (16ull << 20)) vk_malloc_purge_request(false);
+    if (g_tex_proactive_drain_count) {
+        static int nlog_pro;
+        if (nlog_pro++ < 24 || !(nlog_pro % 10))
+            LOG("[vk] texture proactive trim (soft-watermark, sliced): evicted %d (%llu MB), live %llu MB / %llu MB budget (target %llu MB, %d resident)%s\n",
+                g_tex_proactive_drain_count, (unsigned long long)(g_tex_proactive_drain_freed >> 20),
+                (unsigned long long)(g_tex_live_bytes >> 20), (unsigned long long)(budget >> 20),
+                (unsigned long long)(target >> 20), __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED),
+                low_y ? " [low-yield backoff]" : "");
+    }
+}
+
+// Stale menu/map/scope render-target trimmer + DRS orphaned RS_SCENE RT cleanup + time-sliced LRU texture budget
+// eviction + proactive soft-watermark trim (default 330 MB on <10 GB placed-heap).
 // Runs on the render thread after submissions when no pass is open.
 void vk_textures_evict(void) {
     tex_evict_read_env();
@@ -1989,17 +2101,53 @@ void vk_textures_evict(void) {
     bool placed_tight = vk_placed_tight_ram();
     uint64_t stale_rt_idle = heap_stale_rt_idle_frames(placed_tight, g_tex_stale_rt_env);
     uint64_t budget = heap_tex_budget_bytes(placed_tight, g_tex_bud_env);
-    if (!stale_rt_idle && (!budget || (!g_tex_evict_draining && g_tex_live_bytes <= budget))) return;
-
     uint64_t now = vk_frame_counter();
+    uint64_t drs_change = __atomic_load_n(&g_tex_drs_change_frame, __ATOMIC_ACQUIRE);
+    bool drs_trim_active = heap_drs_rt_trim_window_active(now, drs_change);
+    uint64_t proactive_wm = heap_tex_proactive_watermark_bytes(budget);
+    uint64_t wake_floor = proactive_wm ? proactive_wm : budget;
+    if (!stale_rt_idle && !drs_trim_active &&
+        (!budget || (!g_tex_evict_draining && !g_tex_proactive_draining && g_tex_live_bytes <= wake_floor)))
+        return;
+
     uint64_t done = vk_completed_seq();
 
-    // Pass 1: Quiet stale menu/map/scope render-target trimmer (never touches sampled textures or RS_OUT targets).
+    // Pass 1a (p13): Accelerated fence-safe cleanup of orphaned previous-resolution RS_SCENE RTs after an EcoDrsLatch
+    // scale change (1.00x -> 0.90x -> 0.80x), so old RTs don't stack on new RTs and trip emergency eviction.
+    if (drs_trim_active && (!g_tex_evict_slice_frame || now != g_tex_evict_slice_frame)) {
+        int evicted_drs = 0;
+        uint64_t freed_drs = 0;
+        for (int i = 0; i < g_nlive && evicted_drs < HEAP_DRS_RT_SLICE_MAX_COUNT; i++) {
+            NvnTexture *t = g_live[i];
+            TexBackend *b = t ? t->backend : NULL;
+            if (!b || !b->image || !b->gpu_owned || b->rs_group != RS_SCENE) continue;
+            HeapTexEvictInfo info = tex_evict_info(t, b);
+            if (!heap_drs_stale_rt_evict_eligible(&info, done, now, drs_change)) continue;
+            freed_drs += evict_texture_entry(b);
+            evicted_drs++;
+        }
+        if (evicted_drs) {
+            vk_collect_dead();
+            g_tex_evict_slice_frame = now ? now : 1;
+            if (freed_drs >= (uint64_t)HEAP_TEX_LOW_YIELD_MIN_BYTES) {
+                g_tex_evict_low_yield = false;
+                g_tex_evict_low_yield_streak = 0u;
+            }
+            static int nlog_drs;
+            if (nlog_drs++ < 24 || !(nlog_drs % 10))
+                LOG("[vk] DRS stale RT trim: evicted %d orphaned RS_SCENE RTs (%llu MB), live %llu MB (%d resident)\n",
+                    evicted_drs, (unsigned long long)(freed_drs >> 20),
+                    (unsigned long long)(g_tex_live_bytes >> 20),
+                    __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED));
+        }
+    }
+
+    // Pass 1b: Quiet stale menu/map/scope render-target trimmer (capped to 16 RTs/frame in p13 to avoid Map/Scope exit bursts).
     if (stale_rt_idle && (!g_stale_rt_last_frame || now < g_stale_rt_last_frame || now - g_stale_rt_last_frame >= 30)) {
         g_stale_rt_last_frame = now ? now : 1;
         int evicted_rt = 0;
         uint64_t freed_rt = 0;
-        for (int i = 0; i < g_nlive && evicted_rt < 64; i++) {
+        for (int i = 0; i < g_nlive && evicted_rt < HEAP_STALE_RT_SLICE_MAX_COUNT; i++) {
             NvnTexture *t = g_live[i];
             TexBackend *b = t ? t->backend : NULL;
             if (!b || !b->image || !b->gpu_owned) continue;
@@ -2010,6 +2158,9 @@ void vk_textures_evict(void) {
         }
         if (evicted_rt) {
             vk_collect_dead();  // destroys views then images/VMA allocations immediately since seq <= done
+            if (evicted_rt >= (HEAP_STALE_RT_SLICE_MAX_COUNT / 2) ||
+                freed_rt >= (uint64_t)HEAP_TEX_EVICT_SLICE_MAX_BYTES)
+                g_tex_evict_slice_frame = now ? now : 1;  // avoid stacking Pass 1 + Pass 2 destruction in one frame
             static int nlog_rt;
             if (nlog_rt++ < 24 || !(nlog_rt % 10))
                 LOG("[vk] stale RT trim: evicted %d stale RTs (%llu MB), live %llu MB (%d resident)\n",
@@ -2020,7 +2171,7 @@ void vk_textures_evict(void) {
     }
 
     // Pass 2: Time-sliced LRU texture/RT budget eviction (82% low-water target; 45-frame post-menu settle deferral for
-    // normal eviction; <= 48 textures or <= 16 MB per frame across consecutive frames; uncapped emergency >+16 MB).
+    // normal eviction; p13 time-slices soft emergency >+16 MB too at <=32 tex / <=24 MB per frame, with same-frame guard).
     uint64_t target = heap_tex_evict_low_water_bytes(budget);
     if (g_tex_evict_draining && (!budget || g_tex_live_bytes <= target)) {
         g_tex_evict_draining = false;
@@ -2033,12 +2184,36 @@ void vk_textures_evict(void) {
     }
     bool emergency = false, continue_drain = false;
     uint64_t menu_exit = __atomic_load_n(&g_tex_menu_exit_frame, __ATOMIC_ACQUIRE);
-    if (!heap_tex_budget_should_evict_slice_ex(g_tex_live_bytes, budget, target, now, g_tex_evict_last_frame,
-                                               g_tex_evict_slice_frame, menu_exit, g_tex_evict_low_yield_streak,
-                                               g_tex_evict_draining, &emergency, &continue_drain))
+    if (heap_tex_budget_should_evict_slice_v2(g_tex_live_bytes, budget, target, now, g_tex_evict_last_frame,
+                                              g_tex_evict_slice_frame, menu_exit, g_tex_evict_low_yield_streak,
+                                              g_tex_evict_draining, &emergency, &continue_drain)) {
+        g_tex_proactive_draining = false;
+        tex_evict_to_target(budget, target, heap_tex_evict_idle_frames(g_tex_idle_env), emergency, false, continue_drain,
+                            emergency ? "emergency >+16MB" : "cooldown");
         return;
-    tex_evict_to_target(budget, target, heap_tex_evict_idle_frames(g_tex_idle_env), emergency, continue_drain,
-                        emergency ? "emergency >+16MB" : "cooldown");
+    }
+
+    // Pass 3 (p13): Gentle proactive soft-watermark sliced trim (> budget - 22 MB -> ~290 MB target, <=24 tex / <=10 MB
+    // per frame, strictly non-RT / non-guarded >=150f stale textures) to keep VRAM comfortably under 330 MB.
+    uint64_t proactive_target = heap_tex_proactive_target_bytes(budget);
+    if (g_tex_proactive_draining && (!budget || g_tex_live_bytes <= proactive_target || g_tex_live_bytes > budget)) {
+        g_tex_proactive_draining = false;
+        if (budget && g_tex_live_bytes <= proactive_target) {
+            g_tex_proactive_last_frame = now ? now : 1;
+            bool low_y = g_tex_proactive_drain_freed < (uint64_t)HEAP_TEX_LOW_YIELD_MIN_BYTES;
+            g_tex_proactive_low_yield_streak = low_y
+                                                   ? (g_tex_proactive_low_yield_streak < 4u ? g_tex_proactive_low_yield_streak + 1u : 4u)
+                                                   : 0u;
+        }
+        return;
+    }
+    bool proactive_cont = false;
+    if (heap_tex_proactive_should_trim(g_tex_live_bytes, budget, now, g_tex_proactive_last_frame,
+                                       g_tex_evict_last_frame, g_tex_evict_slice_frame, menu_exit,
+                                       g_tex_proactive_low_yield_streak, g_tex_evict_draining,
+                                       g_tex_proactive_draining, &proactive_cont)) {
+        tex_evict_proactive_slice(budget, proactive_target, heap_tex_evict_idle_frames(g_tex_idle_env), proactive_cont);
+    }
 }
 
 void backend_texture_destroyed(NvnTexture *t) {
@@ -2093,6 +2268,12 @@ void vk_textures_reset(void) {
     g_tex_evict_drain_rt = 0;
     g_stale_rt_last_frame = 0;
     __atomic_store_n(&g_tex_menu_exit_frame, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tex_drs_change_frame, 0ull, __ATOMIC_RELEASE);
+    g_tex_proactive_last_frame = 0;
+    g_tex_proactive_low_yield_streak = 0;
+    g_tex_proactive_draining = false;
+    g_tex_proactive_drain_freed = 0;
+    g_tex_proactive_drain_count = 0;
     tex_discarded_bytes = 0;
     texture_scratch_trim(true);
     vk_collect_dead();
