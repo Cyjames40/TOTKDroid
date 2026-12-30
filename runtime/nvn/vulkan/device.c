@@ -3052,6 +3052,7 @@ void backend_reset(void) {
     extern void vk_exec_reset(void);
     vk_textures_reset();
     vk_exec_reset();
+    vk_defer_destroy_pipeline_drain();
     g_last_presented = NULL;
 }
 void backend_guest_memory_reset(void) {}  // (exec.c re-imports the heap on first use)
@@ -3075,7 +3076,11 @@ void vk_wait_ready(void) {
 // Also services rate-limited async Scudo M_PURGE requests off the render thread on tight RAM.
 static pthread_mutex_t pcs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
-static bool pcs_req, pcs_up, pcs_purge_req, pcs_purge_force;
+static pthread_cond_t pcs_pipe_idle = PTHREAD_COND_INITIALIZER;
+static bool pcs_req, pcs_up, pcs_purge_req, pcs_purge_force, pcs_pipe_busy;
+enum { PCS_PIPE_Q_CAP = 1024 };
+static VkPipeline pcs_pipe_q[PCS_PIPE_Q_CAP];
+static uint32_t pcs_pipe_head, pcs_pipe_tail;
 static size_t pcs_saved;      // (the cache's size at the last read or save)
 static uint64_t pcs_saved_ms, pcs_last_purge_ms;
 static unsigned pcs_big_mb(void) {
@@ -3112,7 +3117,14 @@ static void *pcache_saver(void *a) {
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
     for (;;) {
         pthread_mutex_lock(&pcs_lock);
-        while (!pcs_req && !pcs_purge_req) pthread_cond_wait(&pcs_cond, &pcs_lock);
+        while (!pcs_req && !pcs_purge_req && pcs_pipe_head == pcs_pipe_tail)
+            pthread_cond_wait(&pcs_cond, &pcs_lock);
+        VkPipeline batch[32];
+        int nbatch = 0;
+        while (nbatch < 32 && pcs_pipe_head != pcs_pipe_tail) {
+            batch[nbatch++] = pcs_pipe_q[pcs_pipe_head++ % PCS_PIPE_Q_CAP];
+        }
+        if (nbatch > 0) pcs_pipe_busy = true;
         bool do_save = pcs_req;
         bool do_purge = pcs_purge_req;
         bool force_purge = pcs_purge_force;
@@ -3120,6 +3132,15 @@ static void *pcache_saver(void *a) {
         pcs_purge_req = false;
         pcs_purge_force = false;
         pthread_mutex_unlock(&pcs_lock);
+        if (nbatch > 0) {
+            for (int i = 0; i < nbatch; i++) {
+                if (batch[i] && g_vk.dev) vkDestroyPipeline(g_vk.dev, batch[i], NULL);
+            }
+            pthread_mutex_lock(&pcs_lock);
+            pcs_pipe_busy = false;
+            if (pcs_pipe_head == pcs_pipe_tail) pthread_cond_broadcast(&pcs_pipe_idle);
+            pthread_mutex_unlock(&pcs_lock);
+        }
         if (do_save) pcs_save_if_grown();
         if (do_purge && !getenv("LARECOMP_NO_MALLOC_TRIM")) {
             uint64_t now_ms = SDL_GetTicks();
@@ -3158,6 +3179,35 @@ void vk_malloc_purge_request(bool immediate) {
     pthread_cond_signal(&pcs_cond);
     pthread_mutex_unlock(&pcs_lock);
 }
+void vk_defer_destroy_pipeline(VkPipeline pipe) {
+    if (!pipe || !g_vk.dev) return;
+    if (pcache_saver_ensure_thread()) {
+        pthread_mutex_lock(&pcs_lock);
+        if (pcs_pipe_tail - pcs_pipe_head < PCS_PIPE_Q_CAP) {
+            pcs_pipe_q[pcs_pipe_tail++ % PCS_PIPE_Q_CAP] = pipe;
+            pthread_cond_signal(&pcs_cond);
+            pthread_mutex_unlock(&pcs_lock);
+            return;
+        }
+        pthread_mutex_unlock(&pcs_lock);
+    }
+    vkDestroyPipeline(g_vk.dev, pipe, NULL);
+}
+void vk_defer_destroy_pipeline_drain(void) {
+    pthread_mutex_lock(&pcs_lock);
+    while (pcs_pipe_head != pcs_pipe_tail || pcs_pipe_busy) {
+        if (!pcs_up) {
+            VkPipeline p = pcs_pipe_q[pcs_pipe_head++ % PCS_PIPE_Q_CAP];
+            pthread_mutex_unlock(&pcs_lock);
+            if (p && g_vk.dev) vkDestroyPipeline(g_vk.dev, p, NULL);
+            pthread_mutex_lock(&pcs_lock);
+            continue;
+        }
+        pthread_cond_signal(&pcs_cond);
+        pthread_cond_wait(&pcs_pipe_idle, &pcs_lock);
+    }
+    pthread_mutex_unlock(&pcs_lock);
+}
 static void pcache_autosave_poll(void) {
     static uint64_t last;
     uint64_t now = SDL_GetTicks();
@@ -3174,6 +3224,8 @@ static void pcache_autosave_poll(void) {
 }
 #else
 void vk_malloc_purge_request(bool immediate) { (void)immediate; }
+void vk_defer_destroy_pipeline(VkPipeline pipe) { if (pipe && g_vk.dev) vkDestroyPipeline(g_vk.dev, pipe, NULL); }
+void vk_defer_destroy_pipeline_drain(void) {}
 #endif
 
 int ui_run(void) {

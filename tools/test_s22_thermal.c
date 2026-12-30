@@ -1192,13 +1192,16 @@ int main(void) {
         assert(norm.max_sets == 8192 && norm.ubo == 32768 && norm.sbuf == 4096 && norm.cis == 32768);
         assert(norm.sampled == 1024 && norm.sampler == 1024 && norm.ubo_dyn == 32768 && norm.input_att == 1024 && norm.storage_img == 256);
 
-        // Adaptive burst pipe_evict slice caps: 32 normal, 128 (>keep+256), 256 (>keep+512), 0 on OOM.
+        // Time-sliced pipe_evict cap: strictly 32/frame for all non-OOM pruning, 0 on OOM; 92% gentle target.
         assert(heap_pipe_evict_slice_cap_ex(false, 1600, 1500) == 32);
         assert(heap_pipe_evict_slice_cap_ex(false, 1756, 1500) == 32);
-        assert(heap_pipe_evict_slice_cap_ex(false, 1757, 1500) == 48);
-        assert(heap_pipe_evict_slice_cap_ex(false, 2012, 1500) == 48);
-        assert(heap_pipe_evict_slice_cap_ex(false, 2013, 1500) == 48);
+        assert(heap_pipe_evict_slice_cap_ex(false, 1757, 1500) == 32);
+        assert(heap_pipe_evict_slice_cap_ex(false, 2012, 1500) == 32);
+        assert(heap_pipe_evict_slice_cap_ex(false, 2013, 1500) == 32);
+        assert(heap_pipe_evict_slice_cap_ex(false, 1800, 1700) == 32);
         assert(heap_pipe_evict_slice_cap_ex(true, 1600, 1500) == 0);
+        assert(heap_pipe_evict_target_count(1700, false) == 1564);
+        assert(heap_pipe_evict_target_count(1700, true) == 1564);
 
         // async.c snap_pool max retained buffer & pipeline cache big-save threshold:
         assert(heap_snap_keep_max_bytes(false, true) == (2ull << 20));
@@ -2312,7 +2315,7 @@ int main(void) {
         free(pkt);
         free(fa);
 
-        // Sync-lag HEAP_BASE dynamic UI/2D & small VB/IB ring protection:
+        // Sync-lag HEAP_BASE dynamic UI/2D VB/IB ring protection (3D stays 100% direct!):
         const uint64_t hb = 0x340000000ull, hsz = 0x80000000ull;
         // sync_lag OFF -> always allow direct binding:
         assert(heap_vb_direct_allow_synclag(false, true, hb + 0x1000ull, hb, hsz, 4096ull, 1024ull) == true);
@@ -2323,10 +2326,63 @@ int main(void) {
         assert(heap_vb_direct_allow_synclag(true, true, hb + 0x1000ull, hb, hsz, 16ull << 20, 256ull << 10) == false);
         // UI/2D reach > 256 KB -> stays direct (bounded ring traffic):
         assert(heap_vb_direct_allow_synclag(true, true, hb + 0x1000ull, hb, hsz, 16ull << 20, 512ull << 10) == true);
-        // sync_lag ON + 3D small dynamic VB/IB (<= 64 KB) -> ring copy:
-        assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 65536ull, 65536ull) == false);
-        // sync_lag ON + 3D large static mesh pool (> 64 KB) -> stays 100% direct:
+        // sync_lag ON + 3D world/foliage/shadow VBs/IBs (including <= 64 KB) -> stay 100% direct!
+        assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 65536ull, 65536ull) == true);
+        assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 4096ull, 4096ull) == true);
         assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 4ull << 20, 4096ull) == true);
+
+        // Async UI/2D submit-snapshot env toggle & smooth periodic full-hash pacing:
+        assert(heap_async_ui_snap_env_on(NULL) == true);
+        assert(heap_async_ui_snap_env_on("") == true);
+        assert(heap_async_ui_snap_env_on("1") == true);
+        assert(heap_async_ui_snap_env_on("0") == false);
+        assert(heap_tex_periodic_enabled(false, true, NULL) == false);
+        assert(heap_tex_periodic_enabled(true, false, NULL) == false);
+        assert(heap_tex_periodic_enabled(false, false, NULL) == true);
+        assert(heap_tex_periodic_enabled(false, true, "1") == true);
+        assert(heap_tex_periodic_enabled(false, false, "0") == false);
+        assert(heap_tex_periodic_budget_bytes(true) == (1ull << 20));
+        assert(heap_tex_periodic_budget_bytes(false) == (4ull << 20));
+        assert(heap_tex_periodic_interval_frames(true) == 300ull);
+        assert(heap_tex_periodic_interval_frames(false) == 120ull);
+        bool used_huge = false;
+        // Tight RAM: not due before 300 frames:
+        assert(heap_tex_periodic_due(false, 299ull, 0ull, 256ull << 10, 1ull << 20, 1ull << 20, 0ull, true, &used_huge) == false);
+        assert(heap_tex_periodic_due(false, 300ull, 0ull, 256ull << 10, 1ull << 20, 1ull << 20, 0ull, true, &used_huge) == true && !used_huge);
+        // Huge > 1 MB texture bypasses budget ONLY at full frame_cap AND >= 8 frames after previous huge check:
+        assert(heap_tex_periodic_due(false, 300ull, 0ull, 17ull << 20, 1ull << 20, 1ull << 20, 0ull, true, &used_huge) == true && used_huge);
+        assert(heap_tex_periodic_due(false, 304ull, 0ull, 17ull << 20, 1ull << 20, 1ull << 20, 300ull, true, &used_huge) == false);
+        assert(heap_tex_periodic_due(false, 308ull, 0ull, 17ull << 20, 1ull << 20, 1ull << 20, 300ull, true, &used_huge) == true && used_huge);
+        // Font atlas never uses periodic sweep:
+        assert(heap_tex_periodic_due(true, 1000ull, 0ull, 8ull << 20, 1ull << 20, 1ull << 20, 0ull, true, &used_huge) == false);
+
+        // 64-entry L1 k==1 immutable shader constant cache (both HEAP_BASE direct & ALIAS_BASE GC_CONST):
+        HeapK1UboCache k1c = {0};
+        uint64_t kb = 0, ko = 0, kr = 0, kcg = 0;
+        bool kdir = false, kpin = false;
+        // Direct placed-heap entry:
+        heap_k1_cache_store(&k1c, hb + 0x4000ull, 512ull, true, 0xAAAAull, 0ull, 0ull, 0ull, 0xAAAAull, 0x4000ull, 512ull);
+        assert(heap_k1_cache_lookup(&k1c, hb + 0x4000ull, 512ull, 0xAAAAull, true, 10ull, 100ull, &kb, &ko, &kr, &kdir, &kpin, &kcg));
+        assert(kdir && !kpin && kb == 0xAAAAull && ko == 0x4000ull && kr == 512ull);
+        // Invalidates when gmem handle changes:
+        assert(!heap_k1_cache_lookup(&k1c, hb + 0x4000ull, 512ull, 0xBBBBull, true, 10ull, 100ull, &kb, &ko, &kr, &kdir, &kpin, &kcg));
+        // Copied ALIAS_BASE GC_CONST entry: same-submission O(1) hit, cross-submission fdedup pin hit, key-change miss:
+        uint64_t aaddr = 0x200080000ull;
+        heap_k1_cache_store(&k1c, aaddr, 256ull, false, 0ull, 42ull, 100ull, 7ull, 0xCCCCull, 0x100ull, 256ull);
+        assert(heap_k1_cache_lookup(&k1c, aaddr, 256ull, 0xAAAAull, true, 42ull, 100ull, &kb, &ko, &kr, &kdir, &kpin, &kcg));
+        assert(!kdir && !kpin && kb == 0xCCCCull && ko == 0x100ull && kr == 256ull);
+        // Next submission in same frame (fdedup=true) requests chunk pin & updates sub_seq:
+        assert(heap_k1_cache_lookup(&k1c, aaddr, 256ull, 0xAAAAull, true, 42ull, 101ull, &kb, &ko, &kr, &kdir, &kpin, &kcg));
+        assert(!kdir && kpin && kcg == 7ull);
+        heap_k1_cache_mark_pinned(&k1c, aaddr, 256ull, 101ull);
+        assert(heap_k1_cache_lookup(&k1c, aaddr, 256ull, 0xAAAAull, true, 42ull, 101ull, &kb, &ko, &kr, &kdir, &kpin, &kcg));
+        assert(!kdir && !kpin);
+        // Without fdedup, cross-submission misses cleanly:
+        assert(!heap_k1_cache_lookup(&k1c, aaddr, 256ull, 0xAAAAull, false, 42ull, 102ull, &kb, &ko, &kr, &kdir, &kpin, &kcg));
+        // Frame/gen key change invalidates copied entry immediately:
+        assert(!heap_k1_cache_lookup(&k1c, aaddr, 256ull, 0xAAAAull, true, 43ull, 101ull, &kb, &ko, &kr, &kdir, &kpin, &kcg));
+        heap_k1_cache_reset(&k1c);
+        assert(!heap_k1_cache_lookup(&k1c, hb + 0x4000ull, 512ull, 0xAAAAull, true, 10ull, 100ull, &kb, &ko, &kr, &kdir, &kpin, &kcg));
     }
 
     printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/1700/800 + font_neon_allrow_submit_snap + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff, snap_large)\n");

@@ -220,13 +220,19 @@ static inline bool heap_pipe_should_evict(int live_pipes, int keep, bool oom, ui
 
 // Adaptive per-frame pipeline destruction cap for time-sliced pipe_evict():
 //   - 0 (uncapped) on OOM
-//   - 256/frame when a large compile burst pushes live > keep + 512 (prevents 2600+ live VkPipeline malloc spikes)
-//   - 128/frame when live > keep + 256
-//   - 32/frame during normal pruning
+//   - strictly capped at 32/frame (HEAP_PIPE_EVICT_SLICE_MAX) for all non-OOM pruning so pipeline destruction
+//     never spikes frame times or contends with background shader/pipeline compilers.
 static inline int heap_pipe_evict_slice_cap_ex(bool oom, int live_pipes, int keep_limit) {
+    (void)live_pipes;
+    (void)keep_limit;
     if (oom) return 0;
-    if (keep_limit > 0 && live_pipes > keep_limit + 256) return 48;
     return HEAP_PIPE_EVICT_SLICE_MAX;
+}
+
+static inline int heap_pipe_evict_target_count(int keep, bool burst) {
+    if (keep <= 0) return 0;
+    (void)burst;
+    return (keep * 92) / 100;
 }
 
 static inline int heap_pipe_evict_slice_cap(bool oom) {
@@ -3140,12 +3146,11 @@ static inline long heap_vk_coalesce_split_us(bool is_qualcomm, bool low_ram, boo
     return heap_vk_split_us(is_qualcomm, low_ram, placed_tight_ram, NULL);
 }
 
-// 9b. Sync-lag protection for dynamic HEAP_BASE UI/2D & small vertex/index buffers:
+// 9b. Sync-lag protection for dynamic HEAP_BASE UI/2D vertex/index buffers:
 //     During synclag, nvnSyncWait returns 1 frame early before the GPU finishes Frame N. Direct HEAP_BASE VB/IB
-//     binding lets Frame N+1/N+2 overwrite 2-buffered nn::ui2d character quad UVs & positions while Frame N is
-//     still executing on the GPU (causing scrambled/missing letters on repeated pop-ups). Copy UI/2D draws
-//     (RS_OUT or depthless layout targets, <= 256 KB reach) and small dynamic HEAP_BASE buffers (<= 64 KB) into
-//     the submission-scoped transient ring while leaving large static world mesh pools 100% direct.
+//     binding on UI/2D draws (RS_OUT or depthless layout targets, <= 256 KB reach) lets Frame N+1 overwrite
+//     nn::ui2d character quad UVs & positions while Frame N is still on the GPU. 3D world/foliage/shadow
+//     geometry (!is_ui_2d) stays 100% direct so transient ring traffic stays minimal (0-30 MB/2s).
 enum {
     HEAP_VB_SYNCLAG_UI2D_MAX_BYTES = 256u << 10,
     HEAP_VB_SYNCLAG_SMALL_MAX_BYTES = 64u << 10,
@@ -3154,16 +3159,158 @@ enum {
 static inline bool heap_vb_direct_allow_synclag(bool sync_lag, bool is_ui_2d, uint64_t addr,
                                                 uint64_t heap_base, uint64_t heap_size,
                                                 uint64_t bound_size, uint64_t draw_reach) {
-    if (!sync_lag || !heap_size || addr < heap_base) return true;
+    (void)bound_size;
+    if (!sync_lag || !is_ui_2d || !heap_size || addr < heap_base) return true;
     uint64_t off = addr - heap_base;
     if (off >= heap_size) return true;
-    if (is_ui_2d && draw_reach > 0ull && draw_reach <= (uint64_t)HEAP_VB_SYNCLAG_UI2D_MAX_BYTES)
-        return false;
-    if (bound_size > 0ull && bound_size <= (uint64_t)HEAP_VB_SYNCLAG_SMALL_MAX_BYTES)
-        return false;
-    if (draw_reach > 0ull && draw_reach <= (uint64_t)HEAP_VB_SYNCLAG_SMALL_MAX_BYTES && bound_size == 0ull)
+    if (draw_reach > 0ull && draw_reach <= (uint64_t)HEAP_VB_SYNCLAG_UI2D_MAX_BYTES)
         return false;
     return true;
+}
+
+// 9c. Async submit-time UI/2D snapshot toggle (LARECOMP_ASYNC_UI_SNAP, default 1):
+//     Snapshots UI/2D UBOs (<= 64 KB), VBs/IBs (<= 256 KB), and deferred texture handles on the game thread at
+//     nvnQueueSubmitCommands() so LARECOMP_VK_ASYNC=1 has zero 1-frame-ahead guest-RAM races on UI/text draws.
+enum {
+    HEAP_ASYNC_UI_UBO_MAX_BYTES = 64u << 10,
+    HEAP_ASYNC_UI_VB_MAX_BYTES = 256u << 10,
+    HEAP_ASYNC_UI_LIST_MAX_BYTES = 4u << 20,
+    HEAP_DYN_TEX_SNAP_MAX_BYTES = 512u << 10,
+};
+
+static inline bool heap_async_ui_snap_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+// 9d. Smooth periodic full-hash pacing on tight placed-heap RAM:
+//     - Page-write-tracked textures (ALIAS_BASE, ch == 0) skip redundant periodic full hashes on placed_tight_ram
+//       just like low_ram (explicit LARECOMP_TEX_PERIODIC=1 overrides).
+//     - Untracked textures (HEAP_BASE) pace periodic full hashes at 1 MB/frame every 300 frames (instead of
+//       4 MB/frame every 120 frames) and allow at most one >budget huge-texture periodic hash every 8 frames.
+static inline bool heap_tex_periodic_enabled(bool low_ram, bool placed_tight_ram, const char *env_val) {
+    if (env_val && *env_val) return atoi(env_val) != 0;
+    return !low_ram && !placed_tight_ram;
+}
+
+static inline uint64_t heap_tex_periodic_budget_bytes(bool placed_tight_ram) {
+    return placed_tight_ram ? (1ull << 20) : (4ull << 20);
+}
+
+static inline uint64_t heap_tex_periodic_interval_frames(bool placed_tight_ram) {
+    return placed_tight_ram ? 300ull : 120ull;
+}
+
+static inline bool heap_tex_periodic_due(bool font_atlas, uint64_t frame, uint64_t full_frame,
+                                         uint64_t total, uint64_t avail_budget, uint64_t frame_cap,
+                                         uint64_t last_huge_frame, bool placed_tight_ram,
+                                         bool *out_used_huge) {
+    if (out_used_huge) *out_used_huge = false;
+    if (font_atlas) return false;
+    uint64_t interval = heap_tex_periodic_interval_frames(placed_tight_ram);
+    if (frame < full_frame || frame - full_frame < interval) return false;
+    if (avail_budget >= total) return true;
+    if (avail_budget == frame_cap && total > frame_cap) {
+        if (!placed_tight_ram || !last_huge_frame || frame < last_huge_frame || frame - last_huge_frame >= 8ull) {
+            if (out_used_huge) *out_used_huge = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// 9e. 64-entry L1 direct-mapped cache for immutable k==1 shader compiler constant banks:
+//     Covers BOTH direct placed-heap banks (HEAP_BASE) AND copied alias banks (ALIAS_BASE, GC_CONST) so
+//     ALIAS_BASE k==1 shaders (~30k-100k binds/2s) hit in O(1) without calling ubo_direct() or probing gcopy[8192].
+enum { HEAP_K1_CACHE_SLOTS = 64 };
+
+typedef struct {
+    uint64_t caddr, size, key, sub_seq, chunk_gen;
+    uint64_t gmem_handle;
+    uint64_t buf_handle, off, range;
+    bool is_direct;
+} HeapK1CacheEnt;
+
+typedef struct {
+    HeapK1CacheEnt ent[HEAP_K1_CACHE_SLOTS];
+} HeapK1UboCache;
+
+static inline uint32_t heap_k1_cache_slot(uint64_t caddr, uint64_t size) {
+    return (uint32_t)(((caddr >> 6) ^ (size >> 4) ^ (caddr >> 13)) & (HEAP_K1_CACHE_SLOTS - 1u));
+}
+
+static inline void heap_k1_cache_reset(HeapK1UboCache *c) {
+    if (!c) return;
+    for (uint32_t i = 0u; i < (uint32_t)HEAP_K1_CACHE_SLOTS; i++) {
+        c->ent[i].buf_handle = 0ull;
+        c->ent[i].key = 0ull;
+        c->ent[i].gmem_handle = 0ull;
+    }
+}
+
+static inline bool heap_k1_cache_lookup(const HeapK1UboCache *c, uint64_t caddr, uint64_t size,
+                                        uint64_t gmem_handle, bool fdedup, uint64_t active_key,
+                                        uint64_t pending_seq, uint64_t *out_buf, uint64_t *out_off,
+                                        uint64_t *out_range, bool *out_is_direct,
+                                        bool *out_needs_pin, uint64_t *out_chunk_gen) {
+    if (!c || !caddr || !size) return false;
+    const HeapK1CacheEnt *e = &c->ent[heap_k1_cache_slot(caddr, size)];
+    if (e->caddr != caddr || e->size != size || !e->buf_handle) return false;
+    if (e->is_direct) {
+        if (!gmem_handle || e->gmem_handle != gmem_handle) return false;
+        if (out_buf) *out_buf = e->buf_handle;
+        if (out_off) *out_off = e->off;
+        if (out_range) *out_range = e->range;
+        if (out_is_direct) *out_is_direct = true;
+        if (out_needs_pin) *out_needs_pin = false;
+        if (out_chunk_gen) *out_chunk_gen = 0ull;
+        return true;
+    }
+    if (!active_key || e->key != active_key) return false;
+    if (e->sub_seq == pending_seq) {
+        if (out_buf) *out_buf = e->buf_handle;
+        if (out_off) *out_off = e->off;
+        if (out_range) *out_range = e->range;
+        if (out_is_direct) *out_is_direct = false;
+        if (out_needs_pin) *out_needs_pin = false;
+        if (out_chunk_gen) *out_chunk_gen = e->chunk_gen;
+        return true;
+    }
+    if (fdedup && e->chunk_gen != 0ull) {
+        if (out_buf) *out_buf = e->buf_handle;
+        if (out_off) *out_off = e->off;
+        if (out_range) *out_range = e->range;
+        if (out_is_direct) *out_is_direct = false;
+        if (out_needs_pin) *out_needs_pin = true;
+        if (out_chunk_gen) *out_chunk_gen = e->chunk_gen;
+        return true;
+    }
+    return false;
+}
+
+static inline void heap_k1_cache_mark_pinned(HeapK1UboCache *c, uint64_t caddr, uint64_t size,
+                                             uint64_t pending_seq) {
+    if (!c) return;
+    HeapK1CacheEnt *e = &c->ent[heap_k1_cache_slot(caddr, size)];
+    if (e->caddr == caddr && e->size == size && !e->is_direct) e->sub_seq = pending_seq;
+}
+
+static inline void heap_k1_cache_store(HeapK1UboCache *c, uint64_t caddr, uint64_t size,
+                                       bool is_direct, uint64_t gmem_handle, uint64_t active_key,
+                                       uint64_t pending_seq, uint64_t chunk_gen,
+                                       uint64_t buf_handle, uint64_t off, uint64_t range) {
+    if (!c || !caddr || !size || !buf_handle) return;
+    HeapK1CacheEnt *e = &c->ent[heap_k1_cache_slot(caddr, size)];
+    e->caddr = caddr;
+    e->size = size;
+    e->is_direct = is_direct;
+    e->gmem_handle = is_direct ? gmem_handle : 0ull;
+    e->key = is_direct ? 0ull : active_key;
+    e->sub_seq = is_direct ? 0ull : pending_seq;
+    e->chunk_gen = is_direct ? 0ull : chunk_gen;
+    e->buf_handle = buf_handle;
+    e->off = off;
+    e->range = range;
 }
 
 // 10. Per-Prog MRU pipeline lookup entry (skips 700-byte PipeKey memset/build/hash when switching back to a shader

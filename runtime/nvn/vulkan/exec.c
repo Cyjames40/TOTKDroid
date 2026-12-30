@@ -181,6 +181,7 @@ enum VkFlushReason {
 };
 static uint64_t p2_render_ticks, p2_ubo_ticks, p2_desc_ticks, p2_tex_ticks, p2_vb_ticks, p2_draw_ticks;
 static uint64_t p2_pass_ticks, p2_pipe_ticks, p2_cmd_ticks, p2_submit_ticks, p2_present_ns;
+static uint64_t p2_tex_sub[VK_TEX_PROF_COUNT];
 static uint64_t p2_el_excl;
 static bool g_p2_in_begin_pass;
 static uint32_t p2_flush_cnt[VK_FLUSH_COUNT];
@@ -202,6 +203,9 @@ void vk_profile_add_game_wait(uint64_t ns) {
 uint64_t vk_profile_ticks_now(void) { return p2_ticks(); }
 void vk_profile_add_tex_ticks(uint64_t dt) { p2_tex_ticks += dt; }
 void vk_profile_add_tex_flush_ticks(uint64_t dt) { p2_tex_ticks += dt; p2_render_ticks += dt; }
+void vk_profile_add_tex_sub_ticks(int bucket, uint64_t dt) {
+    if ((unsigned)bucket < (unsigned)VK_TEX_PROF_COUNT) p2_tex_sub[bucket] += dt;
+}
 #define P2_T0() uint64_t p2_t0_ = __builtin_expect(vk_profile_on(), 0) ? p2_ticks() : 0
 #define P2_ADD(v) do { if (__builtin_expect(p2_t0_ != 0, 0)) (v) += p2_ticks() - p2_t0_; } while (0)
 static HeapStageDirty g_stage_dirty = {
@@ -2284,6 +2288,7 @@ static HeapGcopyBlockIndex g_gcopy_idx;
 static HeapUboL0Cache g_ubo_l0;
 static HeapUboRecentRing g_ubo_recent;
 static HeapUboStreamTracker g_ubo_stream;
+static HeapK1UboCache g_k1_cache;
 // Tiny 4-entry ring of recent CMD_UPDATE_UNIFORM_BUFFER ranges in the current frame: routes immediately following
 // draws straight through guest_copy_ubo_ephemeral() so inline-updated UBOs never churn gcopy[8192] or g_gcopy_idx.
 enum { UBO_INLINE_RING_N = 4 };
@@ -2381,6 +2386,7 @@ static void guest_copy_flush(void) {
     heap_ubo_l0_reset(&g_ubo_l0);
     heap_ubo_recent_reset(&g_ubo_recent);
     heap_ubo_stream_reset(&g_ubo_stream);
+    heap_k1_cache_reset(&g_k1_cache);
     inline_upd_reset();
     heap_stage_dirty_mark_all(&g_stage_dirty);
     cbwin_cache_drop();
@@ -2397,6 +2403,7 @@ void vk_gcopy_frame_end(void) {
     heap_ubo_l0_reset(&g_ubo_l0);
     heap_ubo_recent_reset(&g_ubo_recent);
     heap_ubo_stream_reset(&g_ubo_stream);
+    heap_k1_cache_reset(&g_k1_cache);
     inline_upd_reset();
     heap_stage_dirty_mark_all(&g_stage_dirty);
 }
@@ -3521,8 +3528,33 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
                 ftot, p2_flush_cnt[VK_FLUSH_FENCE], p2_flush_cnt[VK_FLUSH_POOL], p2_flush_cnt[VK_FLUSH_EMPTY],
                 p2_flush_cnt[VK_FLUSH_CHUNK], p2_flush_cnt[VK_FLUSH_SPLIT], p2_flush_cnt[VK_FLUSH_PRESENT],
                 p2_flush_cnt[VK_FLUSH_OTHER], gw / 1e6);
+            {
+                extern uint64_t prof_tex_full, prof_tex_full_bytes;
+                static uint64_t p2_last_tfull, p2_last_tbytes;
+                uint64_t dfull = prof_tex_full - p2_last_tfull;
+                uint64_t dbytes = prof_tex_full_bytes - p2_last_tbytes;
+                p2_last_tfull = prof_tex_full;
+                p2_last_tbytes = prof_tex_full_bytes;
+                if (tex_ms > 180.0) {
+                    double t_create = p2_ticks_to_ms(p2_tex_sub[VK_TEX_PROF_CREATE]);
+                    double t_periodic = p2_ticks_to_ms(p2_tex_sub[VK_TEX_PROF_PERIODIC]);
+                    double t_upload = p2_ticks_to_ms(p2_tex_sub[VK_TEX_PROF_UPLOAD]);
+                    double t_huge = p2_ticks_to_ms(p2_tex_sub[VK_TEX_PROF_HUGE]);
+                    double t_flush = p2_ticks_to_ms(p2_tex_sub[VK_TEX_PROF_FLUSH]);
+                    double known = t_create + t_periodic + t_upload + t_huge + t_flush;
+                    double t_lookup = tex_ms > known ? tex_ms - known : 0.0;
+                    double vals[6] = {t_lookup, t_create, t_periodic, t_upload, t_huge, t_flush};
+                    static const char *names[6] = {"lookup", "create", "periodic", "upload", "huge", "flush"};
+                    int top = 0;
+                    for (int bi = 1; bi < 6; bi++) if (vals[bi] > vals[top]) top = bi;
+                    LOG("[vk-tex-spike] tex=%.1fms (lookup=%.1fms create=%.1fms periodic=%.1fms upload=%.1fms huge=%.1fms flush=%.1fms top=%s full=%llu/%.1fMB)\n",
+                        tex_ms, t_lookup, t_create, t_periodic, t_upload, t_huge, t_flush, names[top],
+                        (unsigned long long)dfull, dbytes / 1048576.0);
+                }
+            }
             p2_render_ticks = p2_ubo_ticks = p2_desc_ticks = p2_tex_ticks = p2_vb_ticks = p2_draw_ticks = 0;
             p2_pass_ticks = p2_pipe_ticks = p2_cmd_ticks = p2_submit_ticks = p2_present_ns = 0;
+            memset(p2_tex_sub, 0, sizeof p2_tex_sub);
             memset(p2_flush_cnt, 0, sizeof p2_flush_cnt);
             p2_last_ns = p2_now;
         }
@@ -6378,6 +6410,8 @@ static bool pipe_evict_draining;
 static bool pipe_evict_drain_burst;
 static int pipe_evict_target;
 static int pipe_evict_drain_gone;
+static int pipe_evict_drain_slices;
+static int pipe_evict_drain_max_slice;
 static uint64_t pipe_evict_slice_frame;
 
 static void pipe_evict(void) {
@@ -6408,13 +6442,17 @@ static void pipe_evict(void) {
     if (oom) {
         pipe_evict_draining = false;
         pipe_evict_drain_gone = 0;
+        pipe_evict_drain_slices = 0;
+        pipe_evict_drain_max_slice = 0;
         pipe_evict_target = live * 3 / 4;
         pipe_evict_drain_burst = false;
     } else if (!cont) {
         pipe_evict_draining = true;
         pipe_evict_drain_gone = 0;
+        pipe_evict_drain_slices = 0;
+        pipe_evict_drain_max_slice = 0;
         pipe_evict_drain_burst = burst;
-        pipe_evict_target = burst ? keep * 9 / 10 : keep * 4 / 5;
+        pipe_evict_target = heap_pipe_evict_target_count(keep, burst);
     } else if (burst && !pipe_evict_drain_burst) {
         pipe_evict_drain_burst = true;
     }
@@ -6427,38 +6465,48 @@ static void pipe_evict(void) {
     uint64_t done = vk_completed_seq(), pend = vk_pending_seq();
     int slice_cap = heap_pipe_evict_slice_cap_ex(oom, live, keep);
     int gone = 0;
-    // Oldest first: 120 s -> 30 s, then 10 s -> 2 s -> completed prior submissions when a burst exceeds pipe_keep.
-    static const uint32_t ages[5] = {120, 30, 10, 2, 0};
+    // Oldest first: 180 s -> 60 s during normal pruning (keeps <60 s pipelines warm to prevent rebuild storms),
+    // then 20 s -> 5 s -> completed prior submissions only while still above pipe_keep during bursts/OOM.
+    static const uint32_t ages[5] = {180, 60, 20, 5, 0};
     int npasses = (oom || pipe_evict_drain_burst) ? 5 : 4;
     for (int pass = 0; pass < npasses && live > target && (!slice_cap || gone < slice_cap); pass++) {
-        if (pass >= 2 && !oom && live <= keep) break;  // (below cap already: keep <30 s pipelines warm)
+        if (pass >= 2 && !oom && live <= keep) break;  // (below cap already: keep <60 s pipelines warm)
         uint32_t age = ages[pass];
         for (size_t i = 0; i < pipe_cache.capacity && live > target && (!slice_cap || gone < slice_cap); i++) {
             Pipe *p = pipe_cache.entries[i].object;
             if (!p || p->evicted || p == last_pipeline || atomic_load(&p->state) != 1) continue;
             if (p->seq > done) continue;
             if (age ? (g_exec_s - p->used_s < age) : (pend > 4 && p->seq + 4 >= pend)) continue;
-            vkDestroyPipeline(g_vk.dev, p->pipe, NULL);
+            VkPipeline dp = p->pipe;
             p->pipe = VK_NULL_HANDLE;
             if (p->k.prog) heap_pipe_mru_invalidate(&p->k.prog->pipe_mru, p);
             atomic_store(&p->state, 0);
             p->evicted = true;
             atomic_fetch_sub(&live_gpipes, 1);  // (built again: counted again)
+            if (oom) vkDestroyPipeline(g_vk.dev, dp, NULL);
+            else vk_defer_destroy_pipeline(dp);
             live--, gone++;
         }
     }
     if (!oom) {
         pipe_evict_slice_frame = now_frame;
         pipe_evict_drain_gone += gone;
+        if (gone > 0) {
+            pipe_evict_drain_slices++;
+            if (gone > pipe_evict_drain_max_slice) pipe_evict_drain_max_slice = gone;
+        }
         if (slice_cap && gone >= slice_cap && live > target) return;  // continue next frame
         pipe_evict_draining = false;
         pipe_evict_next_s = g_exec_s + 10;
         if (pipe_evict_drain_gone >= 128) vk_malloc_purge_request(false);
         static int nlog;
         if (pipe_evict_drain_gone && nlog++ < 24)
-            LOG("[vk] pipelines: %d %s ones destroyed (sliced), %d kept (cap %d)\n",
-                pipe_evict_drain_gone, pipe_evict_drain_burst ? "burst-LRU" : "unused", live, keep);
+            LOG("[vk] pipelines: %d %s ones destroyed (%d slices, max %d/frame), %d kept (cap %d)\n",
+                pipe_evict_drain_gone, pipe_evict_drain_burst ? "burst-LRU" : "unused",
+                pipe_evict_drain_slices, pipe_evict_drain_max_slice, live, keep);
         pipe_evict_drain_gone = 0;
+        pipe_evict_drain_slices = 0;
+        pipe_evict_drain_max_slice = 0;
         return;
     }
     if (gone > 0) vk_malloc_purge_request(false);
@@ -6478,8 +6526,10 @@ static void pipe_free(Pipe *pp) {
     if (pp == pw_pending) pw_pending = NULL;
 #endif
     if (pp->pipe) {
-        vkDestroyPipeline(g_vk.dev, pp->pipe, NULL);
+        VkPipeline dp = pp->pipe;
+        pp->pipe = VK_NULL_HANDLE;
         if (!pp->evicted && atomic_load(&pp->state) == 1) atomic_fetch_sub(&live_gpipes, 1);
+        vk_defer_destroy_pipeline(dp);
     }
     free(pp);
 }
@@ -6547,6 +6597,7 @@ static void prog_evict(void) {
     next = g_exec_s + 10;  // (every 10 s)
     uint64_t done = vk_completed_seq();
     int target = keep * 4 / 5, freed = 0, fpipes = 0;
+    int prog_slice_budget = 32;  // cap single-frame program/pipeline teardown to avoid frame stalls
     static uint32_t ages[4];
     static int npasses;
     if (!npasses) {
@@ -6563,11 +6614,13 @@ static void prog_evict(void) {
             npasses = 4;
         }
     }
-    for (int pass = 0; pass < npasses && live > target; pass++) {
+    for (int pass = 0; pass < npasses && live > target && freed < prog_slice_budget && fpipes < HEAP_PIPE_EVICT_SLICE_MAX; pass++) {
         int pass_target = pass < 2 ? target : keep;
         if (pass == 3 && live <= keep + 128) break;
         if (live <= pass_target) break;
-        int want = live - pass_target, marked = 0;
+        int want = live - pass_target;
+        if (want > prog_slice_budget - freed) want = prog_slice_budget - freed;
+        int marked = 0;
         for (size_t i = 0; i < prog_cache.capacity; i++) {
             Prog *p = prog_cache.entries[i].object;
             if (!p) continue;
@@ -8101,6 +8154,30 @@ static VkDescriptorBufferInfo ubo_zero_span(uint64_t size) {
     return ubo_span(zsp, size);
 }
 
+// Active REQ_EXEC submit-time UI/2D snapshot arena ranges (render thread only; set/cleared around vk_execute_now).
+static uintptr_t g_snap_data_lo[16], g_snap_data_hi[16];
+static int g_snap_data_n;
+void vk_exec_set_snap_data(const uintptr_t *lo, const uintptr_t *hi, int n) {
+    if (!lo || !hi || n <= 0) { g_snap_data_n = 0; return; }
+    if (n > 16) n = 16;
+    for (int i = 0; i < n; i++) { g_snap_data_lo[i] = lo[i]; g_snap_data_hi[i] = hi[i]; }
+    g_snap_data_n = n;
+}
+void vk_exec_clear_snap_data(void) {
+    for (int i = 0; i < g_snap_data_n; i++) {
+        if (g_snap_data_hi[i] > g_snap_data_lo[i])
+            guest_copy_invalidate((uint64_t)g_snap_data_lo[i], (uint64_t)g_snap_data_hi[i]);
+    }
+    g_snap_data_n = 0;
+}
+static inline bool vk_in_snap_data(uint64_t addr, uint64_t size) {
+    for (int i = 0; i < g_snap_data_n; i++) {
+        if (addr >= g_snap_data_lo[i] && addr < g_snap_data_hi[i] && size <= g_snap_data_hi[i] - addr)
+            return true;
+    }
+    return false;
+}
+
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
     if (k == 0) {
         uint32_t drv[0x800 / 4];
@@ -8154,35 +8231,57 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         }
         return out;
     }
-    if (k == 1) {  // compiler constants stored after the shader code (immutable: zero-copy direct when in placed heap)
+    if (k == 1) {  // compiler constants stored after the shader code (immutable: O(1) L1 cache for both HEAP_BASE direct & ALIAS_BASE GC_CONST)
         NvnShaderStage *ss = &st.program->stages[stage];
         uint64_t size = ss->const_size ? ss->const_size : 16;
         if (size < si->cbuf_size[1]) size = si->cbuf_size[1];
         uint64_t caddr = ss->code_addr + ss->const_offset;
 #ifdef __ANDROID__
-        // 32-entry L1 direct-mapped cache for immutable k==1 placed-heap compiler constant banks:
-        // avoids repeated ubo_direct()/heap_at()/limit checks on every shader bind (~100k calls / 2 s).
-        static struct { uint64_t caddr, size; VkBuffer gmem; VkDescriptorBufferInfo desc; } k1_cache[32];
-        if (__builtin_expect(gmem_buf != VK_NULL_HANDLE, 1)) {
-            uint32_t ks = (uint32_t)(((caddr >> 6) ^ (size >> 4) ^ (caddr >> 13)) & 31u);
-            if (k1_cache[ks].gmem == gmem_buf && k1_cache[ks].caddr == caddr && k1_cache[ks].size == size) {
+        uint64_t k1_pending = vk_pending_seq();
+        bool k1_fdedup = ubo_frame_dedup_on();
+        uint64_t k1_frame = ring_cur_frame_id();
+        uint64_t k1_key = heap_ubo_dedup_key(k1_fdedup, k1_frame, k1_pending, gcopy_gen);
+        uint64_t kb = 0, ko = 0, kr = 0, kcg = 0;
+        bool kdir = false, kpin = false;
+        if (!bcopy_npend &&
+            heap_k1_cache_lookup(&g_k1_cache, caddr, size, (uint64_t)(uintptr_t)gmem_buf,
+                                 k1_fdedup, k1_key, k1_pending, &kb, &ko, &kr, &kdir, &kpin, &kcg)) {
+            if (kdir) {
                 stat_ubo_direct_bytes += size;
-                return k1_cache[ks].desc;
+                return (VkDescriptorBufferInfo){(VkBuffer)(uintptr_t)kb, (VkDeviceSize)ko, (VkDeviceSize)kr};
             }
+            if (!kpin || ring_pin_chunk_gen(kcg, k1_frame, k1_pending)) {
+                if (kpin) heap_k1_cache_mark_pinned(&g_k1_cache, caddr, size, k1_pending);
+                prof_gcopy_reused += size;
+                return (VkDescriptorBufferInfo){(VkBuffer)(uintptr_t)kb, (VkDeviceSize)ko, (VkDeviceSize)kr};
+            }
+        }
+        if (gmem_buf != VK_NULL_HANDLE && caddr >= HEAP_BASE && caddr < HEAP_BASE + gmem_size) {
             VkDescriptorBufferInfo cd;
             if (ubo_direct(caddr, size, true, &cd)) {
-                k1_cache[ks].caddr = caddr;
-                k1_cache[ks].size = size;
-                k1_cache[ks].gmem = gmem_buf;
-                k1_cache[ks].desc = cd;
+                heap_k1_cache_store(&g_k1_cache, caddr, size, true, (uint64_t)(uintptr_t)gmem_buf,
+                                    0ull, 0ull, 0ull, (uint64_t)(uintptr_t)cd.buffer,
+                                    (uint64_t)cd.offset, (uint64_t)cd.range);
                 return cd;
             }
-        } else {
-            VkDescriptorBufferInfo cd;
-            if (ubo_direct(caddr, size, true, &cd)) return cd;
         }
-#endif
+        VkSpan ksp = guest_copy(caddr, size, GC_CONST);
+        VkDescriptorBufferInfo kout = ubo_span(ksp, size);
+        if (!bcopy_npend) {
+            uint64_t cg = 0ull;
+            if (active >= 0 && chunks[active].buf == ksp.buf) cg = chunks[active].gen;
+            else {
+                for (int ci = 0; ci < nchunks; ci++) {
+                    if (chunks[ci].buf == ksp.buf) { cg = chunks[ci].gen; break; }
+                }
+            }
+            heap_k1_cache_store(&g_k1_cache, caddr, size, false, 0ull, k1_key, k1_pending, cg,
+                                (uint64_t)(uintptr_t)kout.buffer, (uint64_t)kout.offset, (uint64_t)kout.range);
+        }
+        return kout;
+#else
         return ubo_span(guest_copy(caddr, size, GC_CONST), size);  // (constant: shared per submission & active chunk)
+#endif
     }
     int idx = k - 3;  // cbuf_base
     Range r = (idx >= 0 && idx < 18) ? st.ubuf[stage][idx] : (Range){0, 0};
@@ -8193,7 +8292,8 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     if (size < 16) size = 16;
     // An address outside the game's memory ended the game in the copy below after two hours (SavageWindRecomp #640,
     // 6e39721): read as an unbound buffer, and logged
-    if (__builtin_expect(r.addr < GUEST_LO || r.addr >= GUEST_HI || size > GUEST_HI - r.addr, 0)) {
+    if (__builtin_expect(!vk_in_snap_data(r.addr, size) &&
+                         (r.addr < GUEST_LO || r.addr >= GUEST_HI || size > GUEST_HI - r.addr), 0)) {
         static int nbad;
         if (nbad++ < 16)
             LOG("[vk] constant buffer %d of stage %d at %llx (%llu bytes) is outside the game's memory: read as zeros\n", k,
@@ -11883,6 +11983,7 @@ void vk_exec_reset(void) {
     heap_ubo_l0_reset(&g_ubo_l0);
     heap_ubo_recent_reset(&g_ubo_recent);
     heap_ubo_stream_reset(&g_ubo_stream);
+    heap_k1_cache_reset(&g_k1_cache);
     for (int i = 0; i < 6; i++) g_sbuf_gen[i]++;
     rt_frame_refresh();
     g_draw_rebound = (HeapDrawReboundTracker){0};
@@ -11896,6 +11997,8 @@ void vk_exec_reset(void) {
     pipe_evict_drain_burst = false;
     pipe_evict_target = 0;
     pipe_evict_drain_gone = 0;
+    pipe_evict_drain_slices = 0;
+    pipe_evict_drain_max_slice = 0;
     pipe_evict_slice_frame = 0;
     pthread_mutex_lock(&gcopy_wb_lock);
     gcopy_wb_inv_overflow = false;
@@ -14476,7 +14579,8 @@ static void draw_(CmdRec *r, bool indexed) {
             itype_vk = itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             icount = count;
             uint64_t ibytes = (uint64_t)count * isz;
-            bool ib_direct_ok = heap_vb_direct_allow_synclag(cur_vb_synclag, cur_vb_ui2d, iaddr, HEAP_BASE, gmem_size, ibytes, ibytes);
+            bool ib_direct_ok = !(cur_vb_synclag && cur_vb_ui2d) ||
+                                heap_vb_direct_allow_synclag(cur_vb_synclag, cur_vb_ui2d, iaddr, HEAP_BASE, gmem_size, ibytes, ibytes);
             int gd = (ib_direct_ok && iaddr % isz == 0) ? guest_direct(iaddr, ibytes, &ib.buf, &ib.off) : 0;
             if (gd) {
                 if (gd == 1) stat_vb_direct_bytes += ibytes;
@@ -14625,8 +14729,8 @@ static void draw_(CmdRec *r, bool indexed) {
                 if (start_off < v.size) probe_addr = v.addr + start_off;
             }
             bool vb_direct_ok = true;
-            if (__builtin_expect(cur_vb_synclag && v.addr >= HEAP_BASE && v.addr < HEAP_BASE + gmem_size, 0)) {
-                if (cur_vb_ui2d && scan_src && icount <= 16384u) {
+            if (__builtin_expect(cur_vb_synclag && cur_vb_ui2d && v.addr >= HEAP_BASE && v.addr < HEAP_BASE + gmem_size, 0)) {
+                if (scan_src && icount <= 16384u) {
                     if (scan_isz == 2) { const uint16_t *q = scan_src; for (uint32_t i = 0; i < icount; i++) if (q[i] > max_index && q[i] != (uint16_t)scan_restart) max_index = q[i]; }
                     else { const uint32_t *q = scan_src; for (uint32_t i = 0; i < icount; i++) if (q[i] > max_index && q[i] != scan_restart) max_index = q[i]; }
                     max_index += 1;

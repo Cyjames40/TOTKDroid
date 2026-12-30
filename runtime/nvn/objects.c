@@ -1604,10 +1604,28 @@ static void register_texture(Cpu *c) {
         }
     }
     if (queued) {
-        if (same) return;
         if (t) { pthread_mutex_lock(&g_live_lock); t->refs++; pthread_mutex_unlock(&g_live_lock); }
-        *e = n;
-        texreg_queue(&((NvnTexEntry *)d->entries)[id], &n);
+        pthread_mutex_lock(&g_texreg_lock);
+        bool same_locked = e->tex == t && n.has_view == e->has_view &&
+                           (!n.has_view || !memcmp(&n.view, &e->view, sizeof n.view));
+        if (!same_locked) {
+            *e = n;
+            TexRegBatch *b = g_texreg;
+            if (!b || b->n == g_texreg_cap) {
+                g_texreg_cap = g_texreg_cap ? g_texreg_cap * 2 : 64;
+                b = realloc(b, sizeof *b + g_texreg_cap * sizeof(TexRegOp));
+                if (!b) FATAL("nvn: out of memory queueing texture registrations\n");
+                if (g_texreg_cap == 64) b->n = 0;
+                __atomic_store_n(&g_texreg, b, __ATOMIC_RELEASE);
+            }
+            b->op[b->n++] = (TexRegOp){&((NvnTexEntry *)d->entries)[id], n};
+        }
+        pthread_mutex_unlock(&g_texreg_lock);
+        if (same_locked && t) {
+            pthread_mutex_lock(&g_live_lock);
+            t->refs--;
+            pthread_mutex_unlock(&g_live_lock);
+        }
         return;
     }
     if (old && (always || !same)) vk_async_drain();

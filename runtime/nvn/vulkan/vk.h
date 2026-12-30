@@ -193,11 +193,23 @@ typedef struct TexBackend {
     uint8_t cpu_texels_dirty;     // atomic flag: nvnTextureWriteTexels/FlushTexels wrote into an uploaded !gpu_owned texture
     uint8_t font_flush_hooked;    // atomic flag: 1 once FlushMappedRange/FlushTexels/WriteTexels delivered a flush on this atlas
     uint8_t font_atlas_registered;// 1 while registered in textures.c's active glyph-atlas flush table
+    uint8_t dyn_tex_registered;   // 1 while registered in textures.c's small dynamic CPU-texture submit-snapshot table
+    uint8_t dyn_snap_hooked;      // atomic flag: 1 once game-thread submit-snapshot owns small dynamic texture updates
     bool font_slice_valid;        // true once font_slice_hash[0..15] have been seeded from guest memory
     bool font_band_valid;         // true once font_band_phase_hash[0..7][0..font_band_count-1] have been seeded
     bool font_atlas_logged;       // true once "[vk] glyph atlas guarded: ..." has been logged for this atlas
     bool cw_partial_managed;      // true on >=8MB textures synced via partial WriteTexels uploads (skips full 17MB re-hash)
 } TexBackend;
+
+enum {
+    VK_TEX_PROF_LOOKUP = 0,
+    VK_TEX_PROF_CREATE,
+    VK_TEX_PROF_PERIODIC,
+    VK_TEX_PROF_UPLOAD,
+    VK_TEX_PROF_HUGE,
+    VK_TEX_PROF_FLUSH,
+    VK_TEX_PROF_COUNT,
+};
 
 uint32_t vk_ds_inval_gen(void);                       // bumped when vk_collect_dead() destroys a view or image (textures.c)
 bool vk_main_cmd_begun(void);                         // true when current submission already recorded commands in s->main (exec.c)
@@ -205,10 +217,17 @@ bool vk_profile_on(void);                             // true when LARECOMP_PROF
 uint64_t vk_profile_ticks_now(void);                  // monotonic profiler ticks (exec.c)
 void vk_profile_add_tex_ticks(uint64_t dt);           // accounts in-draw texture work into p2_tex_ticks (exec.c)
 void vk_profile_add_tex_flush_ticks(uint64_t dt);     // accounts standalone REQ_TEXFLUSH into p2_tex_ticks + p2_render_ticks (exec.c)
+void vk_profile_add_tex_sub_ticks(int bucket, uint64_t dt); // accounts LARECOMP_PROFILE=1 tex sub-buckets (exec.c)
+bool vk_tex_is_ui_out_target(const NvnTexture *t);    // lock-free game-thread check: RS_OUT / display target (textures.c)
+void vk_exec_set_snap_data(const uintptr_t *lo, const uintptr_t *hi, int n); // active REQ_EXEC snapshot arena bounds (exec.c)
+void vk_exec_clear_snap_data(void);                   // clears snapshot bounds & invalidates gcopy/L0/recent (exec.c)
+void vk_defer_destroy_pipeline(VkPipeline pipe);      // destroys completed VkPipeline off the render thread (device.c)
+void vk_defer_destroy_pipeline_drain(void);           // flushes deferred VkPipeline destructions before reset/shutdown (device.c)
 void vk_font_atlas_on_list_begin(uint64_t list_gen);  // notes command-list boundary for mid-frame glyph atlas checks
-bool vk_font_atlas_has_active(void);                  // true when >= 1 guarded linear glyph atlas is registered
+bool vk_font_atlas_has_active(void);                  // true when >= 1 guarded linear glyph atlas or small dyn tex is registered
 void vk_font_atlas_submit_begin(void);                // begins a multi-handle nvnQueueSubmitCommands batch (game thread)
 void vk_font_atlas_submit_end(void);                  // ends a multi-handle nvnQueueSubmitCommands batch (game thread)
+int vk_font_atlas_capture_collect(void **out_pkts, int max_pkts); // game-thread diff + snapshot collection (caller pushes under p_lock)
 void vk_font_atlas_capture_on_submit(void);           // game-thread 100%-all-row diff + ordered REQ_TEXFLUSH snapshot
 void vk_font_atlas_prepare_draw(NvnTexture *t);       // pre-pass glyph atlas check/upload with WAR/RAW barriers (fallback)
 void vk_font_atlas_apply_flush(void *pkt);            // render-thread handler for async REQ_TEXFLUSH snapshots
