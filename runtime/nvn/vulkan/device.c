@@ -3091,7 +3091,11 @@ static void pcs_save_if_grown(void) {
     uint64_t t0 = SDL_GetTicks();
     size_t sz = 0;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
-    if (!pcs_saved) pcs_saved = g_pcache_loaded_bytes;
+    if (!pcs_saved) {
+        pcs_saved = g_pcache_loaded_bytes;
+        if (!pcs_saved_ms && (pcs_saved >> 20) >= pcs_big_mb())
+            pcs_saved_ms = t0 ? t0 : 1ull;  // pre-loaded large cache: wait for >= 1 MB growth or pcs_big_wait_ms
+    }
     size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
     if (grown <= 65536) return;
     // (a large cache with little new in it: later, a rewrite is all of it)

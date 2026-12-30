@@ -333,7 +333,7 @@ static void mark_fences(uint64_t p, uint64_t id, int depth) {
 // The list's fences are noted on the way (one walk instead of a second one, mark_fences, on the game's submitting
 // thread: ~0.15 ms a frame of TOTK's; nfence -1: more than 64 fences, or a call deeper than 8 copied as a record,
 // walk the copy as mark_fences does; from BOTWRecomp b2384c5 / b6c0499).
-typedef struct { uint8_t *b; size_t n, cap; size_t fence[64]; int nfence; bool hist; } Snap;
+typedef struct { uint8_t *b; size_t n, cap; size_t fence[64]; int nfence; bool hist; bool has_draw; } Snap;
 
 // LARECOMP_CMD_HIST=1 (G06, docs/TODO-GERAL-CLAUDE.md): the records copied per opcode - how many, their bytes, the
 // bytes past the fixed header (copied data) and the largest - logged every 3000 lists with the frames in between.
@@ -455,6 +455,13 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
                 if (s->nfence < (int)(sizeof s->fence / sizeof *s->fence)) s->fence[s->nfence++] = s->n;
                 else s->nfence = -1;
             } else if (r->op == CMD_CALL) s->nfence = -1;
+            if (!s->has_draw &&
+                (r->op == CMD_DRAW_ARRAYS || r->op == CMD_DRAW_ELEMENTS ||
+                 r->op == CMD_DRAW_ARRAYS_INDIRECT || r->op == CMD_DRAW_ELEMENTS_INDIRECT ||
+                 r->op == CMD_DRAW_TEXTURE || r->op == CMD_COPY_TEXTURE_TO_TEXTURE ||
+                 r->op == CMD_COPY_TEXTURE_TO_BUFFER || r->op == CMD_DISPATCH ||
+                 r->op == CMD_DISPATCH_INDIRECT))
+                s->has_draw = true;
             memcpy(s->b + s->n, r, r->size);
             s->n += r->size;
             if (s->hist) hist_note(r->op, r->size);
@@ -504,6 +511,12 @@ void vk_async_execute(uint64_t handle) {
         }
     }
     if (copy) handle = (uint64_t)(uintptr_t)copy;
+    {
+        extern bool vk_font_atlas_has_active(void);
+        extern void vk_font_atlas_capture_on_submit(void);
+        if ((s.has_draw || !copy) && vk_font_atlas_has_active())
+            vk_font_atlas_capture_on_submit();
+    }
     {
         static int hist = -1;
         static _Atomic uint64_t lists;

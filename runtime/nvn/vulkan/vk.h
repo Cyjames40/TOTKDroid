@@ -200,9 +200,17 @@ typedef struct TexBackend {
 } TexBackend;
 
 uint32_t vk_ds_inval_gen(void);                       // bumped when vk_collect_dead() destroys a view or image (textures.c)
+bool vk_main_cmd_begun(void);                         // true when current submission already recorded commands in s->main (exec.c)
+bool vk_profile_on(void);                             // true when LARECOMP_PROFILE=1 (exec.c)
+uint64_t vk_profile_ticks_now(void);                  // monotonic profiler ticks (exec.c)
+void vk_profile_add_tex_ticks(uint64_t dt);           // accounts in-draw texture work into p2_tex_ticks (exec.c)
+void vk_profile_add_tex_flush_ticks(uint64_t dt);     // accounts standalone REQ_TEXFLUSH into p2_tex_ticks + p2_render_ticks (exec.c)
 void vk_font_atlas_on_list_begin(uint64_t list_gen);  // notes command-list boundary for mid-frame glyph atlas checks
 bool vk_font_atlas_has_active(void);                  // true when >= 1 guarded linear glyph atlas is registered
-void vk_font_atlas_prepare_draw(NvnTexture *t);       // pre-pass glyph atlas check/upload with WAR/RAW barriers
+void vk_font_atlas_submit_begin(void);                // begins a multi-handle nvnQueueSubmitCommands batch (game thread)
+void vk_font_atlas_submit_end(void);                  // ends a multi-handle nvnQueueSubmitCommands batch (game thread)
+void vk_font_atlas_capture_on_submit(void);           // game-thread 100%-all-row diff + ordered REQ_TEXFLUSH snapshot
+void vk_font_atlas_prepare_draw(NvnTexture *t);       // pre-pass glyph atlas check/upload with WAR/RAW barriers (fallback)
 void vk_font_atlas_apply_flush(void *pkt);            // render-thread handler for async REQ_TEXFLUSH snapshots
 bool vk_tex_flush_texels(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_t nlayers,
                          uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, const char *src_tag);

@@ -241,7 +241,11 @@ NVN(nvnQueueSubmitCommands) {
     nvn_check_handles(c, "SubmitCommands", n, handles);
     extern void nvn_check_list(uint64_t h, int depth);  // cmdbuf.c
     for (int i = 0; i < n; i++) nvn_check_list(handles[i], 0);
+    extern void vk_font_atlas_submit_begin(void) __attribute__((weak));
+    extern void vk_font_atlas_submit_end(void) __attribute__((weak));
+    if (n > 0 && vk_font_atlas_submit_begin) vk_font_atlas_submit_begin();
     for (int i = 0; i < n; i++) backend_execute(handles[i]);
+    if (n > 0 && vk_font_atlas_submit_end) vk_font_atlas_submit_end();
 }
 NVN(nvnQueueFlush) { (void)c; }
 #ifdef __ANDROID__

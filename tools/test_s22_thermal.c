@@ -1195,9 +1195,9 @@ int main(void) {
         // Adaptive burst pipe_evict slice caps: 32 normal, 128 (>keep+256), 256 (>keep+512), 0 on OOM.
         assert(heap_pipe_evict_slice_cap_ex(false, 1600, 1500) == 32);
         assert(heap_pipe_evict_slice_cap_ex(false, 1756, 1500) == 32);
-        assert(heap_pipe_evict_slice_cap_ex(false, 1757, 1500) == 128);
-        assert(heap_pipe_evict_slice_cap_ex(false, 2012, 1500) == 128);
-        assert(heap_pipe_evict_slice_cap_ex(false, 2013, 1500) == 256);
+        assert(heap_pipe_evict_slice_cap_ex(false, 1757, 1500) == 48);
+        assert(heap_pipe_evict_slice_cap_ex(false, 2012, 1500) == 48);
+        assert(heap_pipe_evict_slice_cap_ex(false, 2013, 1500) == 48);
         assert(heap_pipe_evict_slice_cap_ex(true, 1600, 1500) == 0);
 
         // async.c snap_pool max retained buffer & pipeline cache big-save threshold:
@@ -1905,8 +1905,8 @@ int main(void) {
         heap_stage_dirty_clear(&sd, 5);
 
         // 16d. Coalesced submit chunk/split windows (Turnip = is_qualcomm=false, S22 tight RAM):
-        assert(heap_vk_coalesce_chunk_us(false, false, true, true, NULL) == 8000L);    // S22 tight RAM + coalesce -> 8 ms
-        assert(heap_vk_coalesce_split_us(false, false, true, true, NULL) == 12000L);   // S22 tight RAM + coalesce -> 12 ms
+        assert(heap_vk_coalesce_chunk_us(false, false, true, true, NULL) == 9500L);    // S22 tight RAM + coalesce -> 9.5 ms
+        assert(heap_vk_coalesce_split_us(false, false, true, true, NULL) == 13000L);   // S22 tight RAM + coalesce -> 13 ms
         assert(heap_vk_coalesce_chunk_us(false, false, true, false, NULL) == 4500L);   // coalesce=0 -> legacy 4.5 ms
         assert(heap_vk_coalesce_split_us(false, false, true, false, NULL) == 7500L);   // coalesce=0 -> legacy 7.5 ms
         assert(heap_vk_coalesce_chunk_us(true, false, true, true, NULL) == 0L);        // Qualcomm proprietary -> 0
@@ -2247,6 +2247,88 @@ int main(void) {
         assert(gpufloor_smart_allow_auto(&gfs2) == false);
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/1700/800 + font_neon_8row_flush + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff, snap_large)\n");
+    // 19. p8 deep root-cause glyph atlas fix: 100%-all-row NEON 64-band hashing (bit-exact NEON vs scalar,
+    //     zero row-phase or band-boundary blind spots, packed packet-buffer rehash exactness, post-copy diff).
+    {
+        const uint32_t W = 2048u, H = 4096u;
+        uint8_t *fa = calloc((size_t)W * H, 1);
+        assert(fa != NULL);
+        for (uint32_t y = 0; y < H; y++) {
+            for (uint32_t x = 0; x < 64u; x++) fa[(size_t)y * W + x * 32u] = (uint8_t)((y * 37u + x * 13u) & 0xFFu);
+        }
+        uint64_t base_h[HEAP_FONT_ATLAS_BANDS] = {0}, cur_h[HEAP_FONT_ATLAS_BANDS] = {0};
+        assert(heap_font_atlas_hash_bands_all_rows(fa, W, W, H, base_h) == 64u);
+        // Bit-identical NEON vs scalar on all 64 bands (both buf_y0==0 and buf_y0>0):
+        for (uint32_t b = 0u; b < 64u; b++) {
+            uint32_t y0 = 0u, y1 = 0u;
+            heap_font_atlas_band_rows(b, 64u, H, &y0, &y1);
+            uint64_t hs = heap_font_atlas_hash_band_all_rows_scalar_ex(fa, 0u, W, W, y0, y1, b);
+            uint64_t hn = heap_font_atlas_hash_band_all_rows_ex(fa, 0u, W, W, y0, y1, b);
+            uint64_t hrel_n = heap_font_atlas_hash_band_all_rows_ex(fa + (size_t)y0 * W, y0, W, W, y0, y1, b);
+            uint64_t hrel_s = heap_font_atlas_hash_band_all_rows_scalar_ex(fa + (size_t)y0 * W, y0, W, W, y0, y1, b);
+            assert(hs == base_h[b] && hn == base_h[b] && hrel_n == base_h[b] && hrel_s == base_h[b]);
+        }
+        // Non-multiple-of-64 width & padded stride NEON vs scalar parity:
+        {
+            uint8_t odd_buf[16 * 100];
+            for (size_t i = 0; i < sizeof odd_buf; i++) odd_buf[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+            uint64_t os = heap_font_atlas_hash_band_all_rows_scalar_ex(odd_buf, 128u, 75u, 100ull, 128u, 144u, 2u);
+            uint64_t on = heap_font_atlas_hash_band_all_rows_ex(odd_buf, 128u, 75u, 100ull, 128u, 144u, 2u);
+            assert(os == on && os != 0ull);
+        }
+        // Single 1-pixel change on EVERY row across the band 0/1 boundary (rows 60..67) is caught IMMEDIATELY:
+        for (uint32_t row = 60u; row < 68u; row++) {
+            uint32_t expected_band = row / 64u;
+            uint32_t col = (row * 251u) % W;
+            fa[(size_t)row * W + col] ^= 0x01u;
+            assert(heap_font_atlas_hash_bands_all_rows(fa, W, W, H, cur_h) == 64u);
+            uint64_t dm = heap_font_atlas_band_dirty_mask(base_h, cur_h, 64u);
+            assert(dm == (1ull << expected_band));
+            fa[(size_t)row * W + col] ^= 0x01u;
+        }
+        // Multi-band straddling glyph (bands 2 & 3) -> coalesced packet snapshot rehash + post-copy concurrent write:
+        fa[(size_t)191u * W + 17u] ^= 0xFFu;  // last row of band 2
+        fa[(size_t)192u * W + 17u] ^= 0xFFu;  // first row of band 3
+        assert(heap_font_atlas_hash_bands_all_rows(fa, W, W, H, cur_h) == 64u);
+        uint64_t dm = heap_font_atlas_band_dirty_mask(base_h, cur_h, 64u);
+        assert(dm == ((1ull << 2) | (1ull << 3)));
+        uint32_t sy0[HEAP_FONT_ATLAS_BANDS], sh[HEAP_FONT_ATLAS_BANDS];
+        assert(heap_font_atlas_band_dirty_spans(dm, 64u, H, sy0, sh) == 1);
+        assert(sy0[0] == 128u && sh[0] == 128u);
+        uint8_t *pkt = malloc((size_t)W * sh[0]);
+        assert(pkt != NULL);
+        memcpy(pkt, fa + (size_t)sy0[0] * W, (size_t)W * sh[0]);
+        // Rehash bands 2 & 3 from pkt (buf_y0 = 128) -> must match live cur_h bit-for-bit:
+        for (uint32_t bi = 2u; bi <= 3u; bi++) {
+            uint32_t by0 = 0u, by1 = 0u;
+            heap_font_atlas_band_rows(bi, 64u, H, &by0, &by1);
+            base_h[bi] = heap_font_atlas_hash_band_all_rows_ex(pkt, sy0[0], W, W, by0, by1, bi);
+            assert(base_h[bi] == cur_h[bi]);
+        }
+        // Simulate concurrent worker writing another glyph into band 3 right AFTER pkt memcpy -> next submit catches it!
+        fa[(size_t)215u * W + 900u] ^= 0x42u;
+        assert(heap_font_atlas_hash_bands_all_rows(fa, W, W, H, cur_h) == 64u);
+        assert(heap_font_atlas_band_dirty_mask(base_h, cur_h, 64u) == (1ull << 3));
+        free(pkt);
+        free(fa);
+
+        // Sync-lag HEAP_BASE dynamic UI/2D & small VB/IB ring protection:
+        const uint64_t hb = 0x340000000ull, hsz = 0x80000000ull;
+        // sync_lag OFF -> always allow direct binding:
+        assert(heap_vb_direct_allow_synclag(false, true, hb + 0x1000ull, hb, hsz, 4096ull, 1024ull) == true);
+        // ALIAS_BASE (outside HEAP_BASE) -> stays on alias vcache:
+        assert(heap_vb_direct_allow_synclag(true, true, 0x200010000ull, hb, hsz, 4096ull, 1024ull) == true);
+        // sync_lag ON + UI/2D (RS_OUT or depthless layout target) with reach <= 256 KB (even inside huge pool):
+        assert(heap_vb_direct_allow_synclag(true, true, hb + 0x1000ull, hb, hsz, 16ull << 20, 4096ull) == false);
+        assert(heap_vb_direct_allow_synclag(true, true, hb + 0x1000ull, hb, hsz, 16ull << 20, 256ull << 10) == false);
+        // UI/2D reach > 256 KB -> stays direct (bounded ring traffic):
+        assert(heap_vb_direct_allow_synclag(true, true, hb + 0x1000ull, hb, hsz, 16ull << 20, 512ull << 10) == true);
+        // sync_lag ON + 3D small dynamic VB/IB (<= 64 KB) -> ring copy:
+        assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 65536ull, 65536ull) == false);
+        // sync_lag ON + 3D large static mesh pool (> 64 KB) -> stays 100% direct:
+        assert(heap_vb_direct_allow_synclag(true, false, hb + 0x2000ull, hb, hsz, 4ull << 20, 4096ull) == true);
+    }
+
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix, eco_cpu + guest_workers + thermal_drs, heap_vb_policy 96/330/1700/800 + font_neon_allrow_submit_snap + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff, snap_large)\n");
     return 0;
 }

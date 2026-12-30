@@ -666,25 +666,50 @@ static uint64_t g_stale_rt_last_frame;
 static uint64_t g_tex_menu_exit_frame;  // written atomically on menu/quick-switch exit (45-frame post-menu settle window)
 
 // Active guarded linear glyph atlas registry (typically 1-2 atlases, e.g. 2048x4096 R8 flags=0x14):
-// enables O(1) game-thread FlushMappedRange / FlushTexels / WriteTexels snapshotting onto the ordered async
-// queue plus pre-pass WAR/RAW-barriered partial-band updates on the render thread.
+// enables game-thread submit-time 100%-all-row NEON diff + snapshotting (as well as FlushMappedRange /
+// FlushTexels / WriteTexels snapshotting) onto the ordered async queue (REQ_TEXFLUSH strictly before REQ_EXEC),
+// plus order-correct render-thread WAR+WAW/RAW-barriered band uploads on s->main whenever s->main has begun.
+// Lock hierarchy (strict, acyclic, deadlock-free even when async queue is full):
+//   g_fa_snap_mu (game-thread only; NEVER acquired by render thread)
+//     -> g_fa_mu (tiny metadata lock; NEVER calls push()/vk_async_*)
+//     -> async p_lock -> q_lock (after g_fa_mu is released)
 enum { FONT_ATLAS_REG_MAX = 16 };
 typedef struct {
     NvnTexture *t;
     TexBackend *b;
     uint64_t addr, l0_off, stride;
-    uint32_t row, wb, width, height;
+    uint32_t row, wb, width, height, nbands;
+    uint64_t reg_gen;
+    uint64_t seed_band_hash[HEAP_FONT_ATLAS_BANDS];
 } FontAtlasReg;
+typedef struct {
+    TexBackend *b;
+    uint64_t reg_gen;
+    uint32_t nbands;
+    uint64_t band_hash[HEAP_FONT_ATLAS_BANDS];
+} FontAtlasSnapState;
 static pthread_mutex_t g_fa_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_fa_snap_mu = PTHREAD_MUTEX_INITIALIZER;
 static FontAtlasReg g_fa_reg[FONT_ATLAS_REG_MAX];
+static FontAtlasSnapState g_fa_snap[FONT_ATLAS_REG_MAX];
 static int g_fa_nreg;
+static uint64_t g_fa_reg_gen = 1;
 static uint64_t g_tex_list_gen = 1;
+static __thread int g_fa_batch_depth;
+static __thread bool g_fa_batch_captured;
 
 void vk_font_atlas_on_list_begin(uint64_t list_gen) { g_tex_list_gen = list_gen ? list_gen : 1ull; }
 bool vk_font_atlas_has_active(void) { return __atomic_load_n(&g_fa_nreg, __ATOMIC_ACQUIRE) > 0; }
+void vk_font_atlas_submit_begin(void) {
+    if (g_fa_batch_depth++ == 0) g_fa_batch_captured = false;
+}
+void vk_font_atlas_submit_end(void) {
+    if (g_fa_batch_depth > 0 && --g_fa_batch_depth == 0) g_fa_batch_captured = false;
+}
 
-static void font_atlas_register(NvnTexture *t, TexBackend *b, const LevelLayout *l0, uint32_t row, uint64_t stride) {
-    if (!t || !b || !t->addr || !l0 || !row || !stride) return;
+static void font_atlas_register(NvnTexture *t, TexBackend *b, const LevelLayout *l0, uint32_t row, uint64_t stride,
+                                const uint64_t *seed_hashes, uint32_t nbands) {
+    if (!t || !b || !t->addr || !l0 || !row || !stride || !nbands || nbands > HEAP_FONT_ATLAS_BANDS) return;
     pthread_mutex_lock(&g_fa_mu);
     int slot = -1;
     for (int i = 0; i < g_fa_nreg; i++) {
@@ -692,10 +717,20 @@ static void font_atlas_register(NvnTexture *t, TexBackend *b, const LevelLayout 
     }
     if (slot < 0 && g_fa_nreg < FONT_ATLAS_REG_MAX) slot = g_fa_nreg++;
     if (slot >= 0) {
-        g_fa_reg[slot] = (FontAtlasReg){
-            .t = t, .b = b, .addr = t->addr, .l0_off = l0->offset, .stride = stride,
-            .row = row, .wb = l0->wb, .width = l0->w, .height = l0->hb,
-        };
+        FontAtlasReg *r = &g_fa_reg[slot];
+        r->t = t;
+        r->b = b;
+        r->addr = t->addr;
+        r->l0_off = l0->offset;
+        r->stride = stride;
+        r->row = row;
+        r->wb = l0->wb;
+        r->width = l0->w;
+        r->height = l0->hb;
+        r->nbands = nbands;
+        r->reg_gen = ++g_fa_reg_gen;
+        if (seed_hashes) memcpy(r->seed_band_hash, seed_hashes, (size_t)nbands * sizeof(uint64_t));
+        else memset(r->seed_band_hash, 0, sizeof r->seed_band_hash);
         b->font_atlas_registered = 1;
         __atomic_store_n(&g_fa_nreg, g_fa_nreg, __ATOMIC_RELEASE);
     }
@@ -720,8 +755,8 @@ static void font_atlas_emit_war_barrier(VkCommandBuffer cb, VkImage img) {
     VkImageMemoryBarrier2 mb = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -741,8 +776,8 @@ static void font_atlas_emit_raw_barrier(VkCommandBuffer cb, VkImage img) {
         .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -2020,6 +2055,9 @@ void vk_textures_reset(void) {
     g_fa_nreg = 0;
     __atomic_store_n(&g_fa_nreg, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_fa_mu);
+    pthread_mutex_lock(&g_fa_snap_mu);
+    memset(g_fa_snap, 0, sizeof g_fa_snap);
+    pthread_mutex_unlock(&g_fa_snap_mu);
     g_tex_evict_draining = false;
     g_tex_evict_slice_frame = 0;
     g_tex_evict_drain_freed = 0;
@@ -2822,38 +2860,24 @@ static uint64_t font_atlas_fold_bands(uint64_t total, const uint64_t *bands, uin
     return acc ^ (acc >> 31);
 }
 
-static uint64_t font_atlas_seed_bands(NvnTexture *t, TexBackend *b, const FormatInfo *fi, VkFmt mf,
-                                      bool linear, const uint8_t *mem, uint64_t total, uint64_t frame) {
-    LevelLayout l0;
-    uint32_t row = 0;
-    uint64_t stride = 0;
-    if (!font_atlas_band_eligible(t, b, fi, mf, linear, total, &l0, &row, &stride)) {
+static uint64_t font_atlas_seed_bands_from_buf(NvnTexture *t, TexBackend *b, const LevelLayout *l0,
+                                               uint32_t row, uint64_t stride, const uint8_t *buf, uint64_t buf_stride,
+                                               uint64_t total, uint64_t frame) {
+    uint32_t nb = heap_font_atlas_band_count(l0->hb);
+    if (!nb || !buf) {
         b->font_band_valid = false;
         b->font_band_count = 0;
         return 0ull;
     }
-    const uint8_t *src = mem + l0.offset;
-    uint32_t nb = heap_font_atlas_band_count(l0.hb);
-    if (!nb) {
-        b->font_band_valid = false;
-        b->font_band_count = 0;
-        return 0ull;
-    }
-    if (!b->font_band_phase_hash)
-        b->font_band_phase_hash = calloc((size_t)HEAP_FONT_ATLAS_STRIDE_ROWS, sizeof(*b->font_band_phase_hash));
-    if (!b->font_band_phase_hash) {
-        b->font_band_valid = false;
-        b->font_band_count = 0;
-        return 0ull;
-    }
-    for (uint32_t ph = 0u; ph < (uint32_t)HEAP_FONT_ATLAS_STRIDE_ROWS; ph++)
-        heap_font_atlas_hash_bands_8row(src, row, stride, l0.hb, ph, b->font_band_phase_hash[ph]);
+    uint64_t band_h[HEAP_FONT_ATLAS_BANDS];
+    heap_font_atlas_hash_bands_all_rows(buf, row, buf_stride, l0->hb, band_h);
+    memcpy(b->font_band_hash, band_h, (size_t)nb * sizeof(uint64_t));
     b->font_band_count = (uint8_t)nb;
     b->font_band_valid = true;
     b->font_band_odd_frame = frame;
     b->font_checked_list = g_tex_list_gen;
-    font_atlas_register(t, b, &l0, row, stride);
-    return font_atlas_fold_bands(total, b->font_band_phase_hash[0], nb);
+    font_atlas_register(t, b, l0, row, stride, band_h, nb);
+    return font_atlas_fold_bands(total, band_h, nb);
 }
 
 typedef struct {
@@ -2862,7 +2886,33 @@ typedef struct {
     uint8_t data[];
 } FontFlushPkt;
 
-static bool font_atlas_queue_flush_rows(const FontAtlasReg *reg, uint32_t y0, uint32_t rh, const char *src_tag) {
+// Finds or initializes the game-thread snapshot hash mirror for `reg` (caller holds g_fa_snap_mu).
+static FontAtlasSnapState *font_atlas_snap_slot_locked(const FontAtlasReg *reg) {
+    if (!reg || !reg->b || !reg->nbands) return NULL;
+    int free_i = -1;
+    for (int i = 0; i < FONT_ATLAS_REG_MAX; i++) {
+        if (g_fa_snap[i].b == reg->b) {
+            if (g_fa_snap[i].reg_gen != reg->reg_gen || g_fa_snap[i].nbands != reg->nbands) {
+                g_fa_snap[i].reg_gen = reg->reg_gen;
+                g_fa_snap[i].nbands = reg->nbands;
+                memcpy(g_fa_snap[i].band_hash, reg->seed_band_hash, (size_t)reg->nbands * sizeof(uint64_t));
+            }
+            return &g_fa_snap[i];
+        }
+        if (free_i < 0 && !g_fa_snap[i].b) free_i = i;
+    }
+    int slot = free_i >= 0 ? free_i : 0;
+    g_fa_snap[slot].b = reg->b;
+    g_fa_snap[slot].reg_gen = reg->reg_gen;
+    g_fa_snap[slot].nbands = reg->nbands;
+    memcpy(g_fa_snap[slot].band_hash, reg->seed_band_hash, (size_t)reg->nbands * sizeof(uint64_t));
+    return &g_fa_snap[slot];
+}
+
+// Snapshots rows [y0, y0 + rh) of `reg` into a FontFlushPkt, updates g_fa_snap band hashes from pkt->data
+// (exact GPU-matches-hash invariant), and queues REQ_TEXFLUSH strictly in order. Caller MUST hold g_fa_snap_mu.
+static bool font_atlas_queue_flush_rows_locked(const FontAtlasReg *reg, FontAtlasSnapState *snap,
+                                               uint32_t y0, uint32_t rh, const char *src_tag) {
     if (!reg || !reg->t || !reg->b || !reg->addr || !reg->row || !reg->height || !rh) return false;
     if (y0 >= reg->height) return false;
     if (rh > reg->height - y0) rh = reg->height - y0;
@@ -2882,9 +2932,20 @@ static bool font_atlas_queue_flush_rows(const FontAtlasReg *reg, uint32_t y0, ui
         for (uint32_t y = 0; y < rh; y++)
             memcpy(pkt->data + (size_t)y * reg->row, src + (uint64_t)(y0 + y) * reg->stride, reg->row);
     }
+    if (snap && snap->nbands > 0u) {
+        uint32_t fy0 = y0, fy1 = y0 + rh;
+        for (uint32_t bi = 0u; bi < snap->nbands; bi++) {
+            uint32_t by0 = 0u, by1 = 0u;
+            heap_font_atlas_band_rows(bi, snap->nbands, reg->height, &by0, &by1);
+            if (by0 >= fy0 && by1 <= fy1) {
+                snap->band_hash[bi] = heap_font_atlas_hash_band_all_rows_ex(pkt->data, fy0, reg->row,
+                                                                            (uint64_t)reg->row, by0, by1, bi);
+            }
+        }
+    }
     if (!__atomic_exchange_n(&reg->b->font_flush_hooked, 1, __ATOMIC_ACQ_REL)) {
-        LOG("[vk] glyph atlas flush-hooked (%s): %ux%u fmt=0x%x flags=0x%x (game-thread snapshot -> async queue)\n",
-            src_tag ? src_tag : "flush", reg->t->width, reg->t->height, reg->t->format, reg->t->flags);
+        LOG("[vk] glyph atlas submit-snapshot active (%s, 100%% all-row NEON, 64 dirty-bands): %ux%u fmt=0x%x flags=0x%x\n",
+            src_tag ? src_tag : "submit", reg->t->width, reg->t->height, reg->t->format, reg->t->flags);
     }
 #ifdef __ANDROID__
     extern bool vk_async_on(void), vk_async_is_render_thread(void);
@@ -2898,25 +2959,104 @@ static bool font_atlas_queue_flush_rows(const FontAtlasReg *reg, uint32_t y0, ui
     return true;
 }
 
+// Game-thread submit-time 100%-all-row NEON diff + ordered REQ_TEXFLUSH snapshot:
+// Runs right before REQ_EXEC is queued so the exact glyph bytes visible at nvnQueueSubmitCommands() are
+// snapshotted before the game thread advances to the next frame/pop-up (eliminating the 1-frame-ahead async
+// race AND every strided row-skip blind spot).
+void vk_font_atlas_capture_on_submit(void) {
+    if (!__atomic_load_n(&g_fa_nreg, __ATOMIC_ACQUIRE)) return;
+    if (g_fa_batch_depth > 0 && g_fa_batch_captured) return;
+    pthread_mutex_lock(&g_fa_snap_mu);
+    FontAtlasReg regs[FONT_ATLAS_REG_MAX];
+    int nreg = 0;
+    pthread_mutex_lock(&g_fa_mu);
+    nreg = g_fa_nreg;
+    if (nreg > FONT_ATLAS_REG_MAX) nreg = FONT_ATLAS_REG_MAX;
+    for (int i = 0; i < nreg; i++) regs[i] = g_fa_reg[i];
+    pthread_mutex_unlock(&g_fa_mu);
+
+    // Prune any stale snapshot entries whose TexBackend is no longer registered.
+    for (int s = 0; s < FONT_ATLAS_REG_MAX; s++) {
+        if (!g_fa_snap[s].b) continue;
+        bool alive = false;
+        for (int i = 0; i < nreg; i++) {
+            if (regs[i].b == g_fa_snap[s].b) { alive = true; break; }
+        }
+        if (!alive) g_fa_snap[s].b = NULL;
+    }
+
+    for (int i = 0; i < nreg; i++) {
+        const FontAtlasReg *reg = &regs[i];
+        if (!reg->t || !reg->b || !reg->addr || !reg->nbands) continue;
+        FontAtlasSnapState *snap = font_atlas_snap_slot_locked(reg);
+        if (!snap) continue;
+        const uint8_t *src = (const uint8_t *)(uintptr_t)(reg->addr + reg->l0_off);
+        uint64_t cur_h[HEAP_FONT_ATLAS_BANDS];
+        uint32_t nb = heap_font_atlas_hash_bands_all_rows(src, reg->row, reg->stride, reg->height, cur_h);
+        if (nb != snap->nbands) continue;
+        uint64_t dirty_mask = heap_font_atlas_band_dirty_mask(snap->band_hash, cur_h, nb);
+        if (dirty_mask == 0ull) {
+            if (!__atomic_exchange_n(&reg->b->font_flush_hooked, 1, __ATOMIC_ACQ_REL)) {
+                LOG("[vk] glyph atlas submit-snapshot active (submit, 100%% all-row NEON, 64 dirty-bands): %ux%u fmt=0x%x flags=0x%x\n",
+                    reg->t->width, reg->t->height, reg->t->format, reg->t->flags);
+            }
+            continue;
+        }
+        uint32_t span_y0[HEAP_FONT_ATLAS_BANDS], span_h[HEAP_FONT_ATLAS_BANDS];
+        int nspans = heap_font_atlas_band_dirty_spans(dirty_mask, nb, reg->height, span_y0, span_h);
+        for (int k = 0; k < nspans; k++) {
+            font_atlas_queue_flush_rows_locked(reg, snap, span_y0[k], span_h[k], "submit");
+        }
+    }
+    if (g_fa_batch_depth > 0) g_fa_batch_captured = true;
+    pthread_mutex_unlock(&g_fa_snap_mu);
+}
+
 // Render-thread handler for ordered REQ_TEXFLUSH snapshots (runs outside render passes, in exact queue order):
-// uploads the snapshotted glyph rows with WAR/RAW barriers on s->main if already sampled in this submission.
+// uploads the snapshotted glyph rows on s->main with WAR+WAW/RAW barriers whenever s->main already has commands
+// (or the atlas was already referenced in this submission), guaranteeing zero s->upload time-travel.
+static int g_fa_diag_tex_logged;
+static int g_fa_diag_up_logged;
+
+static void font_diag_log_tex(const NvnTexture *t, const TexBackend *b, bool guarded) {
+    if (!vk_profile_on() || !t || !b || b->gpu_owned) return;
+    if (g_fa_diag_tex_logged >= 20) return;
+    bool interesting = ((t->flags & 0x10u) != 0u) || heap_tex_is_r8_or_rg8(t->format);
+    if (!interesting || (t->width < 256u && t->height < 256u)) return;
+    g_fa_diag_tex_logged++;
+    LOG("[vk-font-diag] tex %ux%u fmt=0x%x flags=0x%x stride=%llu addr=%llx guarded=%d\n",
+        t->width, t->height, t->format, t->flags,
+        (unsigned long long)t->stride, (unsigned long long)t->addr, guarded ? 1 : 0);
+}
+
+static void font_diag_log_upload(const char *path, uint32_t bands, uint32_t y0, uint32_t y1, bool same_seq) {
+    if (!vk_profile_on() || g_fa_diag_up_logged >= 10) return;
+    g_fa_diag_up_logged++;
+    LOG("[vk-font-diag] upload path=%s bands=%u y=%u..%u same_seq=%d\n",
+        path ? path : "?", bands, y0, y1, same_seq ? 1 : 0);
+}
+
 void vk_font_atlas_apply_flush(void *vpkt) {
     FontFlushPkt *pkt = (FontFlushPkt *)vpkt;
     if (!pkt) return;
+    uint64_t p2_t0 = __builtin_expect(vk_profile_on(), 0) ? vk_profile_ticks_now() : 0ull;
     NvnTexture *t = pkt->t;
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
     if (!b || !b->image || b->gpu_owned) {
         free(pkt);
+        if (p2_t0) vk_profile_add_tex_flush_ticks(vk_profile_ticks_now() - p2_t0);
         return;
     }
     if (!b->uploaded) {
         __atomic_store_n(&b->validated_frame, 0ull, __ATOMIC_RELEASE);
         free(pkt);
+        if (p2_t0) vk_profile_add_tex_flush_ticks(vk_profile_ticks_now() - p2_t0);
         return;
     }
     uint32_t bw = level_w(b, 0), bh = level_h(b, 0);
     if (pkt->y0 >= bh || !pkt->rh) {
         free(pkt);
+        if (p2_t0) vk_profile_add_tex_flush_ticks(vk_profile_ticks_now() - p2_t0);
         return;
     }
     uint32_t rh_c = pkt->y0 + pkt->rh <= bh ? pkt->rh : bh - pkt->y0;
@@ -2924,7 +3064,7 @@ void vk_font_atlas_apply_flush(void *vpkt) {
     uint64_t copy_sz = (uint64_t)pkt->row * rh_c;
     VkSpan s = vk_transient(copy_sz, 16);
     memcpy(s.ptr, pkt->data, copy_sz);
-    bool use_main = (b->last_seq == vk_pending_seq());
+    bool use_main = (b->last_seq == vk_pending_seq()) || vk_main_cmd_begun();
     VkCommandBuffer cb;
     if (use_main) {
         vk_end_pass();
@@ -2942,22 +3082,23 @@ void vk_font_atlas_apply_flush(void *vpkt) {
     vk_dl_note_upload((void *)b->image, w, rh_c, 0);
     vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     if (use_main) font_atlas_emit_raw_barrier(cb, b->image);
+    uint32_t band_h_est = b->font_band_count ? (bh + b->font_band_count - 1u) / b->font_band_count : 64u;
+    uint32_t nb_up = band_h_est ? (rh_c + band_h_est - 1u) / band_h_est : 1u;
+    font_diag_log_upload("req_texflush", nb_up, pkt->y0, pkt->y0 + rh_c, use_main);
     texture_trace_record(TEX_TRACE_NATIVE, copy_sz, copy_sz, 0);
     prof_tex_full++;
     prof_tex_full_bytes += copy_sz;
     if (b->dynamic) prof_tex_dyn++;
-    // Sync phase hashes for every band completely covered by this snapshotted flush.
-    if (b->font_band_valid && b->font_band_phase_hash && b->font_band_count > 0u) {
+    // Keep render-thread fallback band hashes in sync for every band completely covered by this snapshot.
+    if (b->font_band_valid && b->font_band_count > 0u) {
         uint32_t nb = b->font_band_count;
         uint32_t fy0 = pkt->y0, fy1 = pkt->y0 + rh_c;
         for (uint32_t bi = 0u; bi < nb; bi++) {
             uint32_t by0 = 0u, by1 = 0u;
             heap_font_atlas_band_rows(bi, nb, bh, &by0, &by1);
             if (by0 >= fy0 && by1 <= fy1) {
-                uint64_t ph_h[HEAP_FONT_ATLAS_STRIDE_ROWS];
-                heap_font_atlas_hash_band_all_phases(pkt->data, fy0, pkt->row, (uint64_t)pkt->row, by0, by1, bi, ph_h);
-                for (uint32_t ph = 0u; ph < (uint32_t)HEAP_FONT_ATLAS_STRIDE_ROWS; ph++)
-                    b->font_band_phase_hash[ph][bi] = ph_h[ph];
+                b->font_band_hash[bi] = heap_font_atlas_hash_band_all_rows_ex(pkt->data, fy0, pkt->row,
+                                                                              (uint64_t)pkt->row, by0, by1, bi);
             }
         }
     }
@@ -2971,6 +3112,7 @@ void vk_font_atlas_apply_flush(void *vpkt) {
     tex_cw_clear(b);
     __atomic_store_n(&b->cpu_texels_dirty, 0, __ATOMIC_RELEASE);
     free(pkt);
+    if (p2_t0) vk_profile_add_tex_flush_ticks(vk_profile_ticks_now() - p2_t0);
 }
 
 bool vk_tex_flush_texels(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_t nlayers,
@@ -2979,6 +3121,7 @@ bool vk_tex_flush_texels(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_
     if (!t || !t->backend || !h || !nlayers) return false;
     TexBackend *b = (TexBackend *)t->backend;
     if (level == 0u && layer0 == 0u && b->font_atlas_registered) {
+        pthread_mutex_lock(&g_fa_snap_mu);
         FontAtlasReg copy = {0};
         bool found = false;
         pthread_mutex_lock(&g_fa_mu);
@@ -2986,7 +3129,13 @@ bool vk_tex_flush_texels(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_
             if (g_fa_reg[i].b == b) { copy = g_fa_reg[i]; found = true; break; }
         }
         pthread_mutex_unlock(&g_fa_mu);
-        if (found) return font_atlas_queue_flush_rows(&copy, y0, h, src_tag);
+        bool queued = false;
+        if (found) {
+            FontAtlasSnapState *snap = font_atlas_snap_slot_locked(&copy);
+            queued = font_atlas_queue_flush_rows_locked(&copy, snap, y0, h, src_tag);
+        }
+        pthread_mutex_unlock(&g_fa_snap_mu);
+        if (queued) return true;
     }
     // Non-registered texture flushed via FlushTexels: invalidate per-frame cache so next bind re-checks it.
     if (src_tag && src_tag[0] == 'F' && !b->gpu_owned && b->uploaded) {
@@ -2996,133 +3145,120 @@ bool vk_tex_flush_texels(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_
     return false;
 }
 
-// Rotating 8-row-stride full-width NEON band sync for guarded linear glyph atlases:
-//   - If flush-hooked (FlushMappedRange / FlushTexels / WriteTexels already delivering snapshots): skips per-list
-//     hashing (0 ms/frame), running only a 1-phase 60-frame safety net.
-//   - Otherwise (pure CPU writes with no NVN flush): hashes 1 of 8 row phases across all 2,048 columns (1 MB/check,
-//     4x less than p6's 4 MB), copies dirty band(s) to cached scratch BEFORE updating all 8 phase hashes from scratch
-//     (exact GPU-matches-hash invariant), and uploads with WAR/RAW barriers on s->main if already sampled this submit.
-// Returns true if handled (no fallback full upload needed), false if >16 bands changed and caller should full-upload.
+// Render-thread band sync for guarded linear glyph atlases:
+//   - Once game-thread submit-snapshot / flush hooks are active (font_flush_hooked == 1) and !texels_dirty:
+//     returns immediately in O(1) (0 ms/frame on the render thread; every byte was already verified and
+//     snapshotted on the game thread before REQ_EXEC).
+//   - Fallback (before first submit-capture or explicit texels_dirty): 100%-all-row NEON 64-band scan (ZERO
+//     skipped rows), copies dirty bands to cached scratch BEFORE updating hashes, and uploads on s->main with
+//     WAR+WAW/RAW barriers whenever s->main already began or atlas was referenced in this submission.
 static bool font_atlas_sync_bands(NvnTexture *t, TexBackend *b, const LevelLayout *fa_l0, uint32_t fa_row,
                                   uint64_t fa_stride, const uint8_t *mem, uint64_t total, uint64_t frame,
                                   bool texels_dirty, bool can_end_pass, uint64_t *out_fh) {
-    (void)t;
-    if (!b->font_band_phase_hash || !b->font_band_count) return false;
+    if (!b->font_band_valid || !b->font_band_count) return false;
     uint32_t nb = b->font_band_count;
     bool flush_hooked = __atomic_load_n(&b->font_flush_hooked, __ATOMIC_ACQUIRE) != 0;
     b->font_checked_list = g_tex_list_gen;
     if (flush_hooked && !texels_dirty) {
-        if (b->font_band_odd_frame && frame >= b->font_band_odd_frame &&
-            frame - b->font_band_odd_frame < (uint64_t)HEAP_FONT_ATLAS_FLUSH_SAFETY_FRAMES) {
-            prof_tex_watch_skips++;
-            return true;
-        }
-        b->font_band_odd_frame = frame;
-    } else {
-        static bool logged_rot;
-        if (!logged_rot) {
-            logged_rot = true;
-            LOG("[vk] glyph atlas fast-check enabled (NEON full-width 8-row rotating stride, 64 dirty-bands)\n");
-        }
+        prof_tex_watch_skips++;
+        return true;
     }
     const uint8_t *src = mem + fa_l0->offset;
-    uint32_t ph = b->font_scan_phase++ & 7u;
-    uint64_t new_ph[HEAP_FONT_ATLAS_BANDS];
-    uint32_t got = heap_font_atlas_hash_bands_8row(src, fa_row, fa_stride, fa_l0->hb, ph, new_ph);
+    uint64_t cur_h[HEAP_FONT_ATLAS_BANDS];
+    uint32_t got = heap_font_atlas_hash_bands_all_rows(src, fa_row, fa_stride, fa_l0->hb, cur_h);
     if (got != nb) return false;
-    uint64_t dirty_mask = heap_font_atlas_band_dirty_mask(b->font_band_phase_hash[ph], new_ph, nb);
+    uint64_t dirty_mask = heap_font_atlas_band_dirty_mask(b->font_band_hash, cur_h, nb);
     if (dirty_mask == 0ull) {
         if (texels_dirty) tex_cw_clear(b);
         prof_tex_watch_skips++;
         return true;
     }
-    bool use_main = can_end_pass && (b->last_seq == vk_pending_seq());
-    if (use_main || heap_font_atlas_band_use_partial(dirty_mask)) {
-        uint32_t span_y0[HEAP_FONT_ATLAS_BANDS], span_h[HEAP_FONT_ATLAS_BANDS];
-        int nspans = heap_font_atlas_band_dirty_spans(dirty_mask, nb, fa_l0->hb, span_y0, span_h);
-        if (nspans > 0) {
-            VkCommandBuffer cb;
-            if (use_main) {
-                vk_end_pass();
-                cb = vk_cmd();
-                font_atlas_emit_war_barrier(cb, b->image);
-            } else {
-                cb = vk_upload_cmd();
-            }
-            uint32_t bw = level_w(b, 0), bh = level_h(b, 0);
-            uint32_t w = fa_l0->w < bw ? fa_l0->w : bw;
-            uint64_t uploaded_bytes = 0;
-            for (int k = 0; k < nspans; k++) {
-                uint32_t y0 = span_y0[k], rh = span_h[k];
-                if (y0 >= bh || !rh) continue;
-                uint32_t rh_c = y0 + rh <= bh ? rh : bh - y0;
-                uint64_t copy_sz = (uint64_t)fa_row * rh_c;
-                // Copy into cached RAM scratch FIRST, update ALL 8 phase hashes of every band in this span from
-                // scratch (exact GPU-matches-hash invariant), then one sequential write into WC transient memory.
-                uint8_t *scratch = texture_scratch(copy_sz);
-                if (fa_stride == (uint64_t)fa_row) {
-                    memcpy(scratch, src + (uint64_t)y0 * fa_stride, copy_sz);
-                } else {
-                    for (uint32_t y = 0; y < rh_c; y++)
-                        memcpy(scratch + (uint64_t)y * fa_row, src + (uint64_t)(y0 + y) * fa_stride, fa_row);
-                }
-                for (uint32_t bi = 0u; bi < nb; bi++) {
-                    if (!(dirty_mask & (1ull << bi))) continue;
-                    uint32_t by0 = 0u, by1 = 0u;
-                    heap_font_atlas_band_rows(bi, nb, fa_l0->hb, &by0, &by1);
-                    if (by0 >= y0 && by1 <= y0 + rh_c) {
-                        uint64_t ph_h[HEAP_FONT_ATLAS_STRIDE_ROWS];
-                        heap_font_atlas_hash_band_all_phases(scratch, y0, fa_row, (uint64_t)fa_row, by0, by1, bi, ph_h);
-                        for (uint32_t p = 0u; p < (uint32_t)HEAP_FONT_ATLAS_STRIDE_ROWS; p++)
-                            b->font_band_phase_hash[p][bi] = ph_h[p];
-                    }
-                }
-                VkSpan s = vk_transient(copy_sz, 16);
-                memcpy(s.ptr, scratch, copy_sz);
-                VkBufferImageCopy rg = {
-                    .bufferOffset = s.off, .bufferRowLength = fa_l0->wb, .bufferImageHeight = rh_c,
-                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                    .imageOffset = {0, (int32_t)y0, 0},
-                    .imageExtent = {w, rh_c, 1},
-                };
-                vk_dl_note_upload((void *)b->image, w, rh_c, 0);
-                vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
-                texture_trace_record(TEX_TRACE_NATIVE, copy_sz, copy_sz, 0);
-                uploaded_bytes += copy_sz;
-            }
-            if (use_main) font_atlas_emit_raw_barrier(cb, b->image);
-            prof_tex_full++;
-            prof_tex_full_bytes += uploaded_bytes;
-            if (b->dynamic) prof_tex_dyn++;
-            {
-                extern uint64_t drvt_tex_full[3], drvt_tex_full_bytes;
-                drvt_tex_full[uploaded_bytes < (256u << 10) ? 0 : uploaded_bytes < (2u << 20) ? 1 : 2]++;
-                drvt_tex_full_bytes += uploaded_bytes;
-            }
-            b->full_frame = frame;
-            b->checked_frame = frame;
-            b->data_hash = font_atlas_fold_bands(total, b->font_band_phase_hash[0], nb);
-            b->uploaded = true;
-            b->dynamic = true;
-            b->discarded = false;
-            tex_cw_clear(b);
-            __atomic_store_n(&b->cpu_texels_dirty, 0, __ATOMIC_RELEASE);
-            return true;
+    uint32_t span_y0[HEAP_FONT_ATLAS_BANDS], span_h[HEAP_FONT_ATLAS_BANDS];
+    int nspans = heap_font_atlas_band_dirty_spans(dirty_mask, nb, fa_l0->hb, span_y0, span_h);
+    if (nspans > 0) {
+        bool use_main = can_end_pass && ((b->last_seq == vk_pending_seq()) || vk_main_cmd_begun());
+        VkCommandBuffer cb;
+        if (use_main) {
+            vk_end_pass();
+            cb = vk_cmd();
+            font_atlas_emit_war_barrier(cb, b->image);
+        } else {
+            cb = vk_upload_cmd();
         }
+        uint32_t bw = level_w(b, 0), bh = level_h(b, 0);
+        uint32_t w = fa_l0->w < bw ? fa_l0->w : bw;
+        uint64_t uploaded_bytes = 0;
+        for (int k = 0; k < nspans; k++) {
+            uint32_t y0 = span_y0[k], rh = span_h[k];
+            if (y0 >= bh || !rh) continue;
+            uint32_t rh_c = y0 + rh <= bh ? rh : bh - y0;
+            uint64_t copy_sz = (uint64_t)fa_row * rh_c;
+            uint8_t *scratch = texture_scratch(copy_sz);
+            if (fa_stride == (uint64_t)fa_row) {
+                memcpy(scratch, src + (uint64_t)y0 * fa_stride, copy_sz);
+            } else {
+                for (uint32_t y = 0; y < rh_c; y++)
+                    memcpy(scratch + (uint64_t)y * fa_row, src + (uint64_t)(y0 + y) * fa_stride, fa_row);
+            }
+            for (uint32_t bi = 0u; bi < nb; bi++) {
+                if (!(dirty_mask & (1ull << bi))) continue;
+                uint32_t by0 = 0u, by1 = 0u;
+                heap_font_atlas_band_rows(bi, nb, fa_l0->hb, &by0, &by1);
+                if (by0 >= y0 && by1 <= y0 + rh_c) {
+                    b->font_band_hash[bi] = heap_font_atlas_hash_band_all_rows_ex(scratch, y0, fa_row,
+                                                                                  (uint64_t)fa_row, by0, by1, bi);
+                }
+            }
+            VkSpan s = vk_transient(copy_sz, 16);
+            memcpy(s.ptr, scratch, copy_sz);
+            VkBufferImageCopy rg = {
+                .bufferOffset = s.off, .bufferRowLength = fa_l0->wb, .bufferImageHeight = rh_c,
+                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .imageOffset = {0, (int32_t)y0, 0},
+                .imageExtent = {w, rh_c, 1},
+            };
+            vk_dl_note_upload((void *)b->image, w, rh_c, 0);
+            vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+            texture_trace_record(TEX_TRACE_NATIVE, copy_sz, copy_sz, 0);
+            uploaded_bytes += copy_sz;
+        }
+        if (use_main) font_atlas_emit_raw_barrier(cb, b->image);
+        font_diag_log_upload("fallback_bands", (uint32_t)__builtin_popcountll(dirty_mask),
+                             span_y0[0], span_y0[nspans - 1] + span_h[nspans - 1], use_main);
+        font_atlas_register(t, b, fa_l0, fa_row, fa_stride, b->font_band_hash, nb);
+        prof_tex_full++;
+        prof_tex_full_bytes += uploaded_bytes;
+        if (b->dynamic) prof_tex_dyn++;
+        {
+            extern uint64_t drvt_tex_full[3], drvt_tex_full_bytes;
+            drvt_tex_full[uploaded_bytes < (256u << 10) ? 0 : uploaded_bytes < (2u << 20) ? 1 : 2]++;
+            drvt_tex_full_bytes += uploaded_bytes;
+        }
+        b->full_frame = frame;
+        b->checked_frame = frame;
+        b->data_hash = font_atlas_fold_bands(total, b->font_band_hash, nb);
+        b->uploaded = true;
+        b->dynamic = true;
+        b->discarded = false;
+        tex_cw_clear(b);
+        __atomic_store_n(&b->cpu_texels_dirty, 0, __ATOMIC_RELEASE);
+        return true;
     }
-    // >16 dirty bands: fall back to full upload, re-seeding all 8 phases from live memory on full upload.
-    b->font_band_valid = false;
-    if (out_fh) *out_fh = font_atlas_fold_bands(total, new_ph, nb);
+    if (out_fh) *out_fh = font_atlas_fold_bands(total, cur_h, nb);
     return false;
 }
 
-// Called in draw() BEFORE begin_pass() when a draw binds a registered linear glyph atlas for the first time in
-// the current command list: allows mid-frame pop-up writes to upload cleanly with WAR/RAW barriers outside any pass.
+// Retained fallback pre-draw hook (inactive once game-thread submit-snapshot is active).
 void vk_font_atlas_prepare_draw(NvnTexture *t) {
     if (!t || !t->addr || !t->backend) return;
     TexBackend *b = (TexBackend *)t->backend;
-    if (!b->image || b->gpu_owned || !b->uploaded || !b->font_band_valid || !b->font_band_phase_hash) return;
+    if (!b->image || b->gpu_owned || !b->uploaded || !b->font_band_valid) return;
     if (b->font_checked_list == g_tex_list_gen) return;
+    if (__atomic_load_n(&b->font_flush_hooked, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&b->cpu_texels_dirty, __ATOMIC_ACQUIRE)) {
+        b->font_checked_list = g_tex_list_gen;
+        return;
+    }
     const FormatInfo *fi = t->layout.fmt;
     if (!fi || !fi->bpb) return;
     VkFmt mf = fmt_of(t->format);
@@ -3142,12 +3278,12 @@ void vk_font_atlas_prepare_draw(NvnTexture *t) {
     bool texels_dirty = __atomic_load_n(&b->cpu_texels_dirty, __ATOMIC_ACQUIRE) &&
                         __atomic_exchange_n(&b->cpu_texels_dirty, 0, __ATOMIC_ACQ_REL);
     uint64_t frame = vk_frame_counter();
+    uint64_t p2_t0 = __builtin_expect(vk_profile_on(), 0) ? vk_profile_ticks_now() : 0ull;
     extern uint64_t prof_up_ns;
     uint64_t t0 = prof_up_ns != ~0ull ? SDL_GetTicksNS() : 0;
     bool handled = font_atlas_sync_bands(t, b, &fa_l0, fa_row, fa_stride, (const uint8_t *)(uintptr_t)t->addr,
                                          total, frame, texels_dirty, true, NULL);
     if (!handled) {
-        // >16 dirty bands: invalidate epoch so vk_tex() performs a full verified upload (still outside render pass!).
         b->checked_frame = frame - 1ull;
         __atomic_store_n(&b->validated_frame, 0ull, __ATOMIC_RELEASE);
         vk_tex(t, false);
@@ -3156,6 +3292,7 @@ void vk_font_atlas_prepare_draw(NvnTexture *t) {
         if (!b->pending_rgba && !b->cw && !__atomic_load_n(&b->cpu_texels_dirty, __ATOMIC_RELAXED))
             __atomic_store_n(&b->validated_frame, cur_epoch, __ATOMIC_RELEASE);
     }
+    if (p2_t0) vk_profile_add_tex_ticks(vk_profile_ticks_now() - p2_t0);
     if (prof_up_ns != ~0ull) {
         extern uint64_t prof_up_cum;
         uint64_t d = SDL_GetTicksNS() - t0;
@@ -3180,6 +3317,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     // user's video, 2026-11-27). Few textures are linear, and page tracking makes most checks free.
     // LARECOMP_LIN_STAGGER=1: every 8th frame, as before.
     bool font_atlas = tex_is_font_atlas(t, b);
+    if (!b->uploaded) font_diag_log_tex(t, b, font_atlas);
     static int lin_every = -1;
     if (lin_every < 0) lin_every = !getenv("LARECOMP_LIN_STAGGER");
     if (b->uploaded && !b->dynamic && !texels_dirty && !(lin_every && (t->flags & 0x50)) &&
@@ -3429,21 +3567,53 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         extern uint64_t drvt_tex_full[3], drvt_tex_full_bytes;
         drvt_tex_full[total < (256u << 10) ? 0 : total < (2u << 20) ? 1 : 2]++, drvt_tex_full_bytes += total;
     }
+    // Initial or forced full upload of a guarded linear glyph atlas: copy guest rows into cached RAM scratch
+    // FIRST, seed all 64 100%-all-row band hashes directly from scratch (exact GPU-matches-hash invariant),
+    // upload via vk_upload_cmd() (NEVER vk_end_pass() since upload_texture_ex() may run inside draw_() after
+    // begin_pass()), and register for game-thread submit-time snapshotting (REQ_TEXFLUSH runs outside draw_()).
+    if (font_band_ok) {
+        uint64_t sz = (uint64_t)fa_row * fa_l0.hb;
+        uint8_t *scratch = texture_scratch(sz);
+        const uint8_t *src = mem + fa_l0.offset;
+        if (fa_stride == (uint64_t)fa_row) {
+            memcpy(scratch, src, sz);
+        } else {
+            for (uint32_t y = 0; y < fa_l0.hb; y++)
+                memcpy(scratch + (uint64_t)y * fa_row, src + (uint64_t)y * fa_stride, fa_row);
+        }
+        uint64_t h = font_atlas_seed_bands_from_buf(t, b, &fa_l0, fa_row, fa_stride, scratch, (uint64_t)fa_row, total, frame);
+        VkCommandBuffer cb = vk_upload_cmd();
+        uint32_t bw = level_w(b, 0), bh = level_h(b, 0);
+        uint32_t w = fa_l0.w < bw ? fa_l0.w : bw;
+        uint32_t hh = fa_l0.h < bh ? fa_l0.h : bh;
+        VkSpan s = vk_transient(sz, 16);
+        memcpy(s.ptr, scratch, sz);
+        VkBufferImageCopy rg = {
+            .bufferOffset = s.off, .bufferRowLength = fa_l0.wb, .bufferImageHeight = fa_l0.hb,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageExtent = {w, hh, 1},
+        };
+        vk_dl_note_upload((void *)b->image, w, hh, 0);
+        vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+        font_diag_log_upload("initial_full", b->font_band_count, 0u, hh, false);
+        texture_trace_record(TEX_TRACE_NATIVE, sz, sz, 0);
+        b->full_frame = frame;
+        b->checked_frame = frame;
+        b->data_hash = h;
+        b->uploaded = true;
+        b->dynamic = true;
+        b->discarded = false;
+        b->cw_partial_managed = false;
+        tex_cw_clear(b);
+        __atomic_store_n(&b->cpu_texels_dirty, 0, __ATOMIC_RELEASE);
+        return;
+    }
     uint64_t h = font_prehashed ? font_pre_h
-               : font_band_ok ? font_atlas_seed_bands(t, b, fi, mf, linear, mem, total, frame)
                : font_atlas ? font_atlas_hash_all_slices(mem, total, b->font_slice_hash)
                             : (has_prehash ? pre_h : (fast ? tex_hash_big(mem, total) : hash_full(mem, total)));
     if (font_atlas) {
-        if (font_band_ok) {
-            if (font_prehashed) {
-                b->font_band_valid = true;
-            } else if (!b->font_band_valid) {
-                h = font_atlas_seed_bands(t, b, fi, mf, linear, mem, total, frame);
-            }
-        } else {
-            b->font_slice_valid = true;
-            b->font_slice_cursor = 0;
-        }
+        b->font_slice_valid = true;
+        b->font_slice_cursor = 0;
     }
     uint64_t last_full = b->full_frame, old_sample = b->sample_hash;
     b->full_frame = frame;
@@ -3937,7 +4107,8 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
     // copy-to-texture writes, RGBA uploads, scale changes, or image destruction).
     if (b && !for_render && b->image && __atomic_load_n(&b->validated_frame, __ATOMIC_ACQUIRE) == cur_epoch &&
         !b->pending_rgba && !b->cw &&
-        (!b->font_atlas_registered || b->font_checked_list == g_tex_list_gen) &&
+        (!b->font_atlas_registered || b->font_checked_list == g_tex_list_gen ||
+         __atomic_load_n(&b->font_flush_hooked, __ATOMIC_ACQUIRE)) &&
         !__atomic_load_n(&b->cpu_texels_dirty, __ATOMIC_RELAXED)) {
         b->last_frame = (cur_epoch >> 16) - 1ull;
         b->last_seq = vk_pending_seq();
@@ -4169,6 +4340,7 @@ void vk_make_scalable_like(NvnTexture *t, NvnTexture *like) {
 }
 void backend_pool_written(uint64_t addr, uint64_t size) {
     if (!size || !__atomic_load_n(&g_fa_nreg, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_fa_snap_mu);
     FontAtlasReg hits[FONT_ATLAS_REG_MAX];
     uint32_t hy0[FONT_ATLAS_REG_MAX], hh[FONT_ATLAS_REG_MAX];
     int nhits = 0;
@@ -4184,8 +4356,11 @@ void backend_pool_written(uint64_t addr, uint64_t size) {
         }
     }
     pthread_mutex_unlock(&g_fa_mu);
-    for (int i = 0; i < nhits; i++)
-        font_atlas_queue_flush_rows(&hits[i], hy0[i], hh[i], "FlushMappedRange");
+    for (int i = 0; i < nhits; i++) {
+        FontAtlasSnapState *snap = font_atlas_snap_slot_locked(&hits[i]);
+        font_atlas_queue_flush_rows_locked(&hits[i], snap, hy0[i], hh[i], "FlushMappedRange");
+    }
+    pthread_mutex_unlock(&g_fa_snap_mu);
 }
 
 // Host-produced texel data (decoded video, any thread): applied on the render thread at the texture's next use.

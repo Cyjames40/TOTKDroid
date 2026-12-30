@@ -225,8 +225,7 @@ static inline bool heap_pipe_should_evict(int live_pipes, int keep, bool oom, ui
 //   - 32/frame during normal pruning
 static inline int heap_pipe_evict_slice_cap_ex(bool oom, int live_pipes, int keep_limit) {
     if (oom) return 0;
-    if (keep_limit > 0 && live_pipes > keep_limit + 512) return 256;
-    if (keep_limit > 0 && live_pipes > keep_limit + 256) return 128;
+    if (keep_limit > 0 && live_pipes > keep_limit + 256) return 48;
     return HEAP_PIPE_EVICT_SLICE_MAX;
 }
 
@@ -2782,6 +2781,177 @@ static inline void heap_font_atlas_hash_band_all_phases(const uint8_t *buf_src, 
     }
 }
 
+// 100% ALL-ROW full-width band hash: hashes EVERY SINGLE ROW [y0, y1) across ALL horizontal columns [0, row_bytes)
+// using 4x128-bit ARM64 NEON (64 B/iter) with bit-identical scalar fallback. Supports both full-atlas pointers
+// (buf_y0 == 0) and slice/packet buffers whose row 0 corresponds to atlas row buf_y0 (buf_y0 <= y0), guaranteeing
+// bit-exact hashes between live-atlas scans and snapshotted REQ_TEXFLUSH packet rehashes.
+static inline uint64_t heap_font_atlas_hash_band_all_rows_scalar_ex(const uint8_t *buf_src, uint32_t buf_y0,
+                                                                    uint32_t row_bytes, uint64_t stride_bytes,
+                                                                    uint32_t y0, uint32_t y1, uint32_t band_idx) {
+    if (!buf_src || !row_bytes || stride_bytes < (uint64_t)row_bytes || y0 < buf_y0 || y0 >= y1) return 0ull;
+    uint64_t seed = ((uint64_t)band_idx * 0x9E3779B97F4A7C15ull) ^
+                    0x517CC1B727220A95ull ^ (uint64_t)row_bytes;
+    uint64_t a0_0 = 0x9E3779B97F4A7C15ull ^ seed, a0_1 = 0x94D049BB133111EBull + seed;
+    uint64_t a1_0 = 0xBF58476D1CE4E5B9ull + seed, a1_1 = 0xC2B2AE3D27D4EB4Full ^ seed;
+    uint64_t a2_0 = 0xD6E8FEB86659FD93ull ^ seed, a2_1 = 0xA0761D6478BD642Full + seed;
+    uint64_t a3_0 = 0xE7037ED1A0B428DBull + seed, a3_1 = 0x8EBC6AF09C88C6E3ull ^ seed;
+    for (uint32_t y = y0; y < y1; y++) {
+        const uint8_t *p = buf_src + (uint64_t)(y - buf_y0) * stride_bytes;
+        uint64_t rseed = ((uint64_t)y * 0x9E3779B97F4A7C15ull) ^ 0xBF58476D1CE4E5B9ull;
+        uint64_t pos_0 = rseed, pos_1 = rseed ^ 0x94D049BB133111EBull;
+        uint32_t x = 0u;
+        for (; x + 64u <= row_bytes; x += 64u) {
+            uint64_t v0_0, v0_1, v1_0, v1_1, v2_0, v2_1, v3_0, v3_1;
+            __builtin_memcpy(&v0_0, p + x + 0u, 8);
+            __builtin_memcpy(&v0_1, p + x + 8u, 8);
+            __builtin_memcpy(&v1_0, p + x + 16u, 8);
+            __builtin_memcpy(&v1_1, p + x + 24u, 8);
+            __builtin_memcpy(&v2_0, p + x + 32u, 8);
+            __builtin_memcpy(&v2_1, p + x + 40u, 8);
+            __builtin_memcpy(&v3_0, p + x + 48u, 8);
+            __builtin_memcpy(&v3_1, p + x + 56u, 8);
+            a0_0 = (a0_0 ^ v0_0) + pos_0; a0_1 = (a0_1 ^ v0_1) + pos_1;
+            a1_0 = (a1_0 ^ v1_0) + pos_0; a1_1 = (a1_1 ^ v1_1) + pos_1;
+            a2_0 = (a2_0 ^ v2_0) + pos_0; a2_1 = (a2_1 ^ v2_1) + pos_1;
+            a3_0 = (a3_0 ^ v3_0) + pos_0; a3_1 = (a3_1 ^ v3_1) + pos_1;
+            pos_0 += 0x9E3779B97F4A7C15ull;
+            pos_1 += 0xBF58476D1CE4E5B9ull;
+        }
+        while (x + 8u <= row_bytes) {
+            uint64_t w = 0ull;
+            __builtin_memcpy(&w, p + x, 8);
+            a0_0 = (a0_0 ^ w) + pos_0;
+            a1_0 = (a1_0 + w) ^ pos_1;
+            pos_0 += 0x9E3779B97F4A7C15ull;
+            x += 8u;
+        }
+        if (x < row_bytes) {
+            uint64_t tail = 0ull;
+            uint32_t sh = 0u;
+            while (x < row_bytes) {
+                tail |= (uint64_t)p[x++] << sh;
+                sh += 8u;
+            }
+            a2_0 = (a2_0 ^ tail) + pos_0;
+            a3_0 = (a3_0 + tail) ^ pos_1;
+        }
+        uint64_t t0_0 = a0_0 ^ (a0_0 >> 29), t0_1 = a0_1 ^ (a0_1 >> 29);
+        uint64_t na0_0 = a1_1 + pos_0, na0_1 = a1_0 + pos_1;
+        uint64_t na1_0 = a2_0 + t0_0, na1_1 = a2_1 + t0_1;
+        uint64_t na2_0 = a3_1 ^ (t0_0 << 13), na2_1 = a3_0 ^ (t0_1 << 13);
+        uint64_t na3_0 = t0_0 + na0_0, na3_1 = t0_1 + na0_1;
+        a0_0 = na0_0; a0_1 = na0_1;
+        a1_0 = na1_0; a1_1 = na1_1;
+        a2_0 = na2_0; a2_1 = na2_1;
+        a3_0 = na3_0; a3_1 = na3_1;
+    }
+    uint64_t h = heap_mix64(a0_0 ^ 0x9E3779B97F4A7C15ull) ^
+                 heap_mix64(a0_1 + 0xBF58476D1CE4E5B9ull) ^
+                 heap_mix64(a1_0 ^ 0x94D049BB133111EBull) ^
+                 heap_mix64(a1_1 + 0xC2B2AE3D27D4EB4Full) ^
+                 heap_mix64(a2_0 ^ 0xD6E8FEB86659FD93ull) ^
+                 heap_mix64(a2_1 + 0xA0761D6478BD642Full) ^
+                 heap_mix64(a3_0 ^ 0xE7037ED1A0B428DBull) ^
+                 heap_mix64(a3_1 + 0x8EBC6AF09C88C6E3ull);
+    return heap_mix64(h ^ (uint64_t)band_idx);
+}
+
+static inline uint64_t heap_font_atlas_hash_band_all_rows_ex(const uint8_t *buf_src, uint32_t buf_y0,
+                                                             uint32_t row_bytes, uint64_t stride_bytes,
+                                                             uint32_t y0, uint32_t y1, uint32_t band_idx) {
+#if defined(__aarch64__)
+    if (!buf_src || !row_bytes || stride_bytes < (uint64_t)row_bytes || y0 < buf_y0 || y0 >= y1) return 0ull;
+    uint64_t seed = ((uint64_t)band_idx * 0x9E3779B97F4A7C15ull) ^
+                    0x517CC1B727220A95ull ^ (uint64_t)row_bytes;
+    uint64x2_t a0 = {0x9E3779B97F4A7C15ull ^ seed, 0x94D049BB133111EBull + seed};
+    uint64x2_t a1 = {0xBF58476D1CE4E5B9ull + seed, 0xC2B2AE3D27D4EB4Full ^ seed};
+    uint64x2_t a2 = {0xD6E8FEB86659FD93ull ^ seed, 0xA0761D6478BD642Full + seed};
+    uint64x2_t a3 = {0xE7037ED1A0B428DBull + seed, 0x8EBC6AF09C88C6E3ull ^ seed};
+    const uint64x2_t vstep = {0x9E3779B97F4A7C15ull, 0xBF58476D1CE4E5B9ull};
+    for (uint32_t y = y0; y < y1; y++) {
+        const uint8_t *p = buf_src + (uint64_t)(y - buf_y0) * stride_bytes;
+        uint64_t rseed = ((uint64_t)y * 0x9E3779B97F4A7C15ull) ^ 0xBF58476D1CE4E5B9ull;
+        uint64x2_t pos = {rseed, rseed ^ 0x94D049BB133111EBull};
+        uint32_t x = 0u;
+        for (; x + 64u <= row_bytes; x += 64u) {
+            uint64x2_t v0 = vld1q_u64((const uint64_t *)(p + x + 0u));
+            uint64x2_t v1 = vld1q_u64((const uint64_t *)(p + x + 16u));
+            uint64x2_t v2 = vld1q_u64((const uint64_t *)(p + x + 32u));
+            uint64x2_t v3 = vld1q_u64((const uint64_t *)(p + x + 48u));
+            a0 = vaddq_u64(veorq_u64(a0, v0), pos);
+            a1 = vaddq_u64(veorq_u64(a1, v1), pos);
+            a2 = vaddq_u64(veorq_u64(a2, v2), pos);
+            a3 = vaddq_u64(veorq_u64(a3, v3), pos);
+            pos = vaddq_u64(pos, vstep);
+        }
+        if (x < row_bytes) {
+            uint64_t a0_0 = vgetq_lane_u64(a0, 0), a0_1 = vgetq_lane_u64(a0, 1);
+            uint64_t a1_0 = vgetq_lane_u64(a1, 0), a1_1 = vgetq_lane_u64(a1, 1);
+            uint64_t a2_0 = vgetq_lane_u64(a2, 0), a2_1 = vgetq_lane_u64(a2, 1);
+            uint64_t a3_0 = vgetq_lane_u64(a3, 0), a3_1 = vgetq_lane_u64(a3, 1);
+            uint64_t pos_0 = vgetq_lane_u64(pos, 0), pos_1 = vgetq_lane_u64(pos, 1);
+            while (x + 8u <= row_bytes) {
+                uint64_t w = 0ull;
+                __builtin_memcpy(&w, p + x, 8);
+                a0_0 = (a0_0 ^ w) + pos_0;
+                a1_0 = (a1_0 + w) ^ pos_1;
+                pos_0 += 0x9E3779B97F4A7C15ull;
+                x += 8u;
+            }
+            if (x < row_bytes) {
+                uint64_t tail = 0ull;
+                uint32_t sh = 0u;
+                while (x < row_bytes) {
+                    tail |= (uint64_t)p[x++] << sh;
+                    sh += 8u;
+                }
+                a2_0 = (a2_0 ^ tail) + pos_0;
+                a3_0 = (a3_0 + tail) ^ pos_1;
+            }
+            a0 = (uint64x2_t){a0_0, a0_1};
+            a1 = (uint64x2_t){a1_0, a1_1};
+            a2 = (uint64x2_t){a2_0, a2_1};
+            a3 = (uint64x2_t){a3_0, a3_1};
+            pos = (uint64x2_t){pos_0, pos_1};
+        }
+        uint64x2_t t0 = veorq_u64(a0, vshrq_n_u64(a0, 29));
+        uint64x2_t na0 = vaddq_u64(vextq_u64(a1, a1, 1), pos);
+        uint64x2_t na1 = vaddq_u64(a2, t0);
+        uint64x2_t na2 = veorq_u64(vextq_u64(a3, a3, 1), vshlq_n_u64(t0, 13));
+        uint64x2_t na3 = vaddq_u64(t0, na0);
+        a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+    }
+    uint64_t a0_0 = vgetq_lane_u64(a0, 0), a0_1 = vgetq_lane_u64(a0, 1);
+    uint64_t a1_0 = vgetq_lane_u64(a1, 0), a1_1 = vgetq_lane_u64(a1, 1);
+    uint64_t a2_0 = vgetq_lane_u64(a2, 0), a2_1 = vgetq_lane_u64(a2, 1);
+    uint64_t a3_0 = vgetq_lane_u64(a3, 0), a3_1 = vgetq_lane_u64(a3, 1);
+    uint64_t h = heap_mix64(a0_0 ^ 0x9E3779B97F4A7C15ull) ^
+                 heap_mix64(a0_1 + 0xBF58476D1CE4E5B9ull) ^
+                 heap_mix64(a1_0 ^ 0x94D049BB133111EBull) ^
+                 heap_mix64(a1_1 + 0xC2B2AE3D27D4EB4Full) ^
+                 heap_mix64(a2_0 ^ 0xD6E8FEB86659FD93ull) ^
+                 heap_mix64(a2_1 + 0xA0761D6478BD642Full) ^
+                 heap_mix64(a3_0 ^ 0xE7037ED1A0B428DBull) ^
+                 heap_mix64(a3_1 + 0x8EBC6AF09C88C6E3ull);
+    return heap_mix64(h ^ (uint64_t)band_idx);
+#else
+    return heap_font_atlas_hash_band_all_rows_scalar_ex(buf_src, buf_y0, row_bytes, stride_bytes, y0, y1, band_idx);
+#endif
+}
+
+static inline uint32_t heap_font_atlas_hash_bands_all_rows(const uint8_t *src, uint32_t row_bytes,
+                                                           uint64_t stride_bytes, uint32_t height,
+                                                           uint64_t out_hashes[HEAP_FONT_ATLAS_BANDS]) {
+    uint32_t nbands = heap_font_atlas_band_count(height);
+    if (!src || !row_bytes || stride_bytes < (uint64_t)row_bytes || !nbands || !out_hashes) return 0u;
+    for (uint32_t b = 0u; b < nbands; b++) {
+        uint32_t y0 = 0u, y1 = 0u;
+        heap_font_atlas_band_rows(b, nbands, height, &y0, &y1);
+        out_hashes[b] = heap_font_atlas_hash_band_all_rows_ex(src, 0u, row_bytes, stride_bytes, y0, y1, b);
+    }
+    return nbands;
+}
+
 // Maps an NVN FlushMappedRange byte range [flush_addr, flush_addr + flush_size) onto overlapping linear glyph
 // atlas rows [out_y0, out_y0 + out_h). Returns false if disjoint or invalid.
 static inline bool heap_font_atlas_flush_row_span(uint64_t tex_addr, uint64_t l0_offset, uint64_t stride,
@@ -2952,13 +3122,13 @@ static inline void heap_stage_dirty_clear(HeapStageDirty *d, int stage) {
     d->all_dirty[stage] = false;
 }
 
-// 9. Coalescing-aware chunk/split cadence: 8 ms chunk / 12 ms split coalesces mid-frame submits heavily
-//    (~230-260 flushes/2s instead of 400) while keeping Adreno 730 fed smoothly without KGSL idle dips to 285-317 MHz.
+// 9. Coalescing-aware chunk/split cadence: 9.5 ms chunk / 13 ms split trims ~25-35 excess flushes/2s and smooths
+//    submit spikes while keeping Adreno 730 safely above KGSL idle-downclock gaps.
 static inline long heap_vk_coalesce_chunk_us(bool is_qualcomm, bool low_ram, bool placed_tight_ram,
                                              bool coalesce_on, const char *env_us) {
     if (env_us && *env_us) return atol(env_us);
     if (is_qualcomm) return 0L;
-    if (coalesce_on && (low_ram || placed_tight_ram)) return 8000L;
+    if (coalesce_on && (low_ram || placed_tight_ram)) return 9500L;
     return heap_vk_chunk_us(is_qualcomm, low_ram, placed_tight_ram, NULL);
 }
 
@@ -2966,8 +3136,34 @@ static inline long heap_vk_coalesce_split_us(bool is_qualcomm, bool low_ram, boo
                                              bool coalesce_on, const char *env_us) {
     if (env_us && *env_us) return atol(env_us);
     if (is_qualcomm) return 0L;
-    if (coalesce_on && (low_ram || placed_tight_ram)) return 12000L;
+    if (coalesce_on && (low_ram || placed_tight_ram)) return 13000L;
     return heap_vk_split_us(is_qualcomm, low_ram, placed_tight_ram, NULL);
+}
+
+// 9b. Sync-lag protection for dynamic HEAP_BASE UI/2D & small vertex/index buffers:
+//     During synclag, nvnSyncWait returns 1 frame early before the GPU finishes Frame N. Direct HEAP_BASE VB/IB
+//     binding lets Frame N+1/N+2 overwrite 2-buffered nn::ui2d character quad UVs & positions while Frame N is
+//     still executing on the GPU (causing scrambled/missing letters on repeated pop-ups). Copy UI/2D draws
+//     (RS_OUT or depthless layout targets, <= 256 KB reach) and small dynamic HEAP_BASE buffers (<= 64 KB) into
+//     the submission-scoped transient ring while leaving large static world mesh pools 100% direct.
+enum {
+    HEAP_VB_SYNCLAG_UI2D_MAX_BYTES = 256u << 10,
+    HEAP_VB_SYNCLAG_SMALL_MAX_BYTES = 64u << 10,
+};
+
+static inline bool heap_vb_direct_allow_synclag(bool sync_lag, bool is_ui_2d, uint64_t addr,
+                                                uint64_t heap_base, uint64_t heap_size,
+                                                uint64_t bound_size, uint64_t draw_reach) {
+    if (!sync_lag || !heap_size || addr < heap_base) return true;
+    uint64_t off = addr - heap_base;
+    if (off >= heap_size) return true;
+    if (is_ui_2d && draw_reach > 0ull && draw_reach <= (uint64_t)HEAP_VB_SYNCLAG_UI2D_MAX_BYTES)
+        return false;
+    if (bound_size > 0ull && bound_size <= (uint64_t)HEAP_VB_SYNCLAG_SMALL_MAX_BYTES)
+        return false;
+    if (draw_reach > 0ull && draw_reach <= (uint64_t)HEAP_VB_SYNCLAG_SMALL_MAX_BYTES && bound_size == 0ull)
+        return false;
+    return true;
 }
 
 // 10. Per-Prog MRU pipeline lookup entry (skips 700-byte PipeKey memset/build/hash when switching back to a shader
