@@ -157,16 +157,16 @@ int main(void) {
     assert(gpufloor_smart_update(&s, 4500 * MS, 265 * MS, 39500, 3, 1050, 43000));
     assert(s.gpuwait_pct == 20 && s.gpu_bound && !s.temp_hot && gpufloor_smart_allow_auto(&s));
 
-    // Still allowed at thermal 3 and 42.4 C (< 42.5 C cap).
-    assert(!gpufloor_smart_update(&s, 4550 * MS, 265 * MS, 42400, 3, 1050, 43000));
+    // Still allowed at thermal 3 and 41.7 C (< 41.8 C p18 cap).
+    assert(!gpufloor_smart_update(&s, 4550 * MS, 265 * MS, 41700, 3, 1050, 43000));
     assert(!s.temp_hot && gpufloor_smart_allow_auto(&s));
 
-    // Blocked at thermal 3 once battery reaches 42.5 C (>= 42.5 C cap), stays blocked at 41.5 C (hysteresis), clears <= 40.5 C.
-    assert(gpufloor_smart_update(&s, 4600 * MS, 265 * MS, 42500, 3, 1050, 43000));
+    // Blocked at thermal 3 once battery reaches 41.8 C (>= 41.8 C p18 cap), stays blocked at 40.8 C (legacy 2 C hysteresis), clears <= 39.8 C.
+    assert(gpufloor_smart_update(&s, 4600 * MS, 265 * MS, 41800, 3, 1050, 43000));
     assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
-    assert(!gpufloor_smart_update(&s, 4650 * MS, 265 * MS, 41500, 3, 1050, 43000));
+    assert(!gpufloor_smart_update(&s, 4650 * MS, 265 * MS, 40800, 3, 1050, 43000));
     assert(s.temp_hot && !gpufloor_smart_allow_auto(&s));
-    assert(gpufloor_smart_update(&s, 4700 * MS, 265 * MS, 40500, 3, 1050, 43000));
+    assert(gpufloor_smart_update(&s, 4700 * MS, 265 * MS, 39800, 3, 1050, 43000));
     assert(!s.temp_hot && gpufloor_smart_allow_auto(&s));
 
     // Hard-disable at batt >= 43.0 C even when thermal == 1; cools at <= 41.0 C (2 C hysteresis).
@@ -2826,15 +2826,15 @@ int main(void) {
             assert(heap_scudo_purge_select_op(36, false) == -101);
             assert(heap_scudo_purge_select_op(33, true) == -101);
 
-            // 2. gpufloor sustained-gpuwait (p17: >= 15% & batt < 42.0 C & thermal <= 3; hard-blocked >= 42.0 C or thermal >= 4) + >= 3 misses in ~2.5 s (75f):
+            // 2. gpufloor sustained-gpuwait (p18: >= 15% & batt < 41.2 C & thermal <= 3; hard-blocked >= 41.2 C or thermal >= 4) + >= 3 misses in ~2.5 s (75f):
             GpuFloorSmart gs = {0};
             gs.gpu_bound = true;
             gs.temp_hot = false;
             gs.gpuwait_pct = 18u;
             assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 2) == true);   // cool + thermal 2 + gpuwait 18% -> allowed
-            assert(gpufloor_smart_allow_sustained_gw(&gs, 41500, 3) == true);   // p17: S22 thermal 3 @ 41.5 C -> allowed!
-            assert(gpufloor_smart_allow_sustained_gw(&gs, 41999, 3) == true);   // p17: thermal 3 @ 41.999 C -> allowed
-            assert(gpufloor_smart_allow_sustained_gw(&gs, 42000, 3) == false);  // >= 42.0 C -> blocked
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 40800, 3) == true);   // p18: S22 thermal 3 @ 40.8 C -> allowed!
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 41199, 3) == true);   // p18: thermal 3 @ 41.199 C -> allowed
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 41200, 3) == false);  // p18: >= 41.2 C -> blocked
             assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 4) == false);  // thermal >= 4 -> blocked
             gs.gpuwait_pct = 14u;
             assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 3) == false);  // gpuwait < 15% -> blocked
@@ -2946,8 +2946,227 @@ int main(void) {
             assert(HEAP_VK_COALESCE_SPLIT_US == 22000L);
             assert(HEAP_VK_CHUNK_MIN_OPS == 128u);
         }
+
+        // p18: Hyrule-Field OOM-fix, hard VRAM-cap enforcement, feedback pass-break optimization,
+        // and thermal-clamp gpufloor pass:
+        {
+            const uint64_t MB = 1ull << 20;
+            const uint64_t KB = 1ull << 10;
+            const uint64_t BUD = 285ull * MB;
+            const uint64_t TGT = heap_tex_evict_low_water_bytes(BUD);
+
+            // 1. Hyrule-Field MemAvailable pressure tiers, effective budget tightening, Scudo cadence, & OOM recovery:
+            assert(heap_mem_pressure_level(0ull, true, false) == HEAP_MEM_PRESSURE_NONE);
+            assert(heap_mem_pressure_level(550ull, true, false) == HEAP_MEM_PRESSURE_NONE);
+            assert(heap_mem_pressure_level(549ull, true, false) == HEAP_MEM_PRESSURE_WARN);
+            assert(heap_mem_pressure_level(380ull, true, false) == HEAP_MEM_PRESSURE_WARN);
+            assert(heap_mem_pressure_level(379ull, true, false) == HEAP_MEM_PRESSURE_CRIT);
+            assert(heap_mem_pressure_level(300ull, false, false) == HEAP_MEM_PRESSURE_NONE);  // 12 GB+ unaffected
+            assert(heap_mem_pressure_level(300ull, false, true) == HEAP_MEM_PRESSURE_CRIT);    // low-RAM protected
+
+            assert(heap_tex_effective_budget_bytes(0ull, HEAP_MEM_PRESSURE_CRIT) == 0ull);
+            assert(heap_tex_effective_budget_bytes(BUD, HEAP_MEM_PRESSURE_NONE) == BUD);
+            assert(heap_tex_effective_budget_bytes(BUD, HEAP_MEM_PRESSURE_WARN) == (BUD * 85ull) / 100ull);
+            assert(heap_tex_effective_budget_bytes(BUD, HEAP_MEM_PRESSURE_CRIT) == (BUD * 75ull) / 100ull);
+            assert(heap_tex_effective_budget_bytes(140ull * MB, HEAP_MEM_PRESSURE_CRIT) == 128ull * MB);
+
+            // Extended Scudo purge cadence: 60 s normal, 30 s < 1100 MB, 8 s < 550 MB, plus >= 48 MB slack & >= 12 cold shaders:
+            assert(heap_scudo_periodic_purge_due_ex(17999ull, 10000ull, 500ull) == false);
+            assert(heap_scudo_periodic_purge_due_ex(18000ull, 10000ull, 500ull) == true);
+            assert(heap_scudo_periodic_purge_due_ex(39999ull, 10000ull, 900ull) == false);
+            assert(heap_scudo_periodic_purge_due_ex(40000ull, 10000ull, 900ull) == true);
+            assert(heap_scudo_periodic_purge_due_ex(69999ull, 10000ull, 1500ull) == false);
+            assert(heap_scudo_periodic_purge_due_ex(70000ull, 10000ull, 1500ull) == true);
+            // Malloc mapped slack >= 48 MB triggers after 20 s gap even when MemAvailable is healthy:
+            assert(heap_scudo_periodic_or_slack_purge_due(29999ull, 10000ull, 1500ull, 64ull) == false);
+            assert(heap_scudo_periodic_or_slack_purge_due(30000ull, 10000ull, 1500ull, 47ull) == false);
+            assert(heap_scudo_periodic_or_slack_purge_due(30000ull, 10000ull, 1500ull, 48ull) == true);
+            // Cold shader translation burst (>= 12 new cold translates, >= 20 s gap):
+            assert(heap_scudo_cold_translate_purge_due(11ull, 0ull, 50000ull, 10000ull) == false);
+            assert(heap_scudo_cold_translate_purge_due(12ull, 0ull, 29999ull, 10000ull) == false);
+            assert(heap_scudo_cold_translate_purge_due(12ull, 0ull, 30000ull, 10000ull) == true);
+            assert(heap_scudo_cold_translate_purge_due(23ull, 12ull, 60000ull, 30000ull) == false);
+            assert(heap_scudo_cold_translate_purge_due(24ull, 12ull, 60000ull, 30000ull) == true);
+
+            // Hard-OOM format preservation & aggressive target:
+            assert(heap_tex_oom_retry_keep_format(-2) == true);   // VK_ERROR_OUT_OF_DEVICE_MEMORY
+            assert(heap_tex_oom_retry_keep_format(-1) == true);   // VK_ERROR_OUT_OF_HOST_MEMORY
+            assert(heap_tex_oom_retry_keep_format(-11) == false); // VK_ERROR_FORMAT_NOT_SUPPORTED -> RGBA8 fallback
+            assert(heap_tex_oom_target_bytes(240ull * MB, BUD, 8ull * MB, false) == BUD / 2ull);
+            assert(heap_tex_oom_target_bytes(240ull * MB, BUD, 8ull * MB, true) == (BUD * 40ull) / 100ull);
+            assert(heap_tex_oom_target_bytes(100ull * MB, BUD, 40ull * MB, false) == 20ull * MB);
+
+            // 2. High-pressure VRAM-cap enforcement (live > budget + 48 MB = 333 MB OR gpu_mem > 540 MB):
+            assert(heap_tex_hard_ceiling_bytes(BUD) == 333ull * MB);
+            assert(heap_tex_hard_ceiling_bytes(0ull) == 0ull);
+            assert(heap_tex_high_pressure_active(333ull * MB, BUD, 400ull * MB) == false);
+            assert(heap_tex_high_pressure_active(334ull * MB, BUD, 400ull * MB) == true);
+            assert(heap_tex_high_pressure_active(290ull * MB, BUD, 540ull * MB) == false);
+            assert(heap_tex_high_pressure_active(290ull * MB, BUD, 541ull * MB) == true);
+            assert(heap_tex_high_pressure_active(280ull * MB, BUD, 600ull * MB) == false);  // under budget -> no thrash
+            assert(HEAP_TEX_HIGH_PRESSURE_IDLE_FRAMES == 30);
+            assert(HEAP_TEX_HIGH_PRESSURE_BACKOFF_FRAMES == 15);
+            assert(HEAP_TEX_HIGH_PRESSURE_CLEAR_MB == 315);
+            int hcnt = 0;
+            uint64_t hbytes = 0;
+            heap_tex_evict_slice_limits_p18(true, true, false, &hcnt, &hbytes);
+            assert(hcnt == HEAP_TEX_EVICT_HARD_CAP_SLICE_COUNT && hbytes == 48ull * MB);
+            assert(heap_tex_evict_slice_should_stop_p18(true, true, false, 63, 47ull * MB) == false);
+            assert(heap_tex_evict_slice_should_stop_p18(true, true, false, 64, 10ull * MB) == true);
+            assert(heap_tex_evict_slice_should_stop_p18(true, true, false, 8, 48ull * MB) == true);
+
+            // Frame slice gate bypasses 90-300f low-yield lockouts & post-menu settle above 333 MB or gpu_mem > 540 MB:
+            bool hcap = false, hemerg = false, hcont = false;
+            assert(heap_tex_budget_should_evict_slice_p18(336ull * MB, BUD, 450ull * MB, TGT, 1000ull, 995ull, 999ull, 995ull,
+                                                          3u, 0ull, false, false, &hcap, &hemerg, &hcont) == true);
+            assert(hcap && hemerg && !hcont);
+            // Also triggers high-pressure when live=300 MB (> 285 MB) and gpu_mem=550 MB (> 540 MB):
+            assert(heap_tex_budget_should_evict_slice_p18(300ull * MB, BUD, 550ull * MB, TGT, 1000ull, 995ull, 999ull, 995ull,
+                                                          3u, 0ull, false, false, &hcap, &hemerg, &hcont) == true);
+            assert(hcap && hemerg && !hcont);
+            // Same-frame dedup still prevents double eviction in one frame:
+            assert(heap_tex_budget_should_evict_slice_p18(336ull * MB, BUD, 550ull * MB, TGT, 1000ull, 995ull, 1000ull, 0ull,
+                                                          0u, 0ull, false, false, &hcap, &hemerg, &hcont) == false);
+            // High-pressure low-yield enforces <= 15-frame anti-spin backoff (never 90-300f lockout):
+            assert(heap_tex_budget_should_evict_slice_p18(336ull * MB, BUD, 450ull * MB, TGT, 1014ull, 1000ull, 1000ull, 0ull,
+                                                          3u, 1000ull, true, false, &hcap, &hemerg, &hcont) == false);
+            assert(heap_tex_budget_should_evict_slice_p18(336ull * MB, BUD, 450ull * MB, TGT, 1015ull, 1000ull, 1000ull, 0ull,
+                                                          3u, 1000ull, true, false, &hcap, &hemerg, &hcont) == true && hcap);
+            // Pre-alloc gate catches sub-4 MB (>= 512 KB) Hyrule-Field streaming floods above 333 MB or gpu_mem > 540 MB:
+            assert(heap_tex_prealloc_should_evict_p18(333ull * MB, BUD, 450ull * MB, 256ull * KB, 1000ull, 990ull, 999ull,
+                                                      2u, 0ull, false, &hcap, &hemerg) == false);
+            assert(heap_tex_prealloc_should_evict_p18(333ull * MB, BUD, 450ull * MB, 512ull * KB, 1000ull, 990ull, 999ull,
+                                                      2u, 0ull, false, &hcap, &hemerg) == true && hcap && hemerg);
+            assert(heap_tex_prealloc_should_evict_p18(333ull * MB, BUD, 450ull * MB, 1ull * MB, 1000ull, 990ull, 1000ull,
+                                                      0u, 0ull, false, &hcap, &hemerg) == false);
+
+            // 3. Feedback pass-break optimization:
+            //   - Filter dummy BeginRecording CMD_BARRIER=0 & non-fb/tex barriers:
+            assert(heap_fb_barrier_flushes_dirty(0x00u) == false);  // BeginRecording sentinel
+            assert(heap_fb_barrier_flushes_dirty(0x08u) == false);  // ORDER_INDIRECT_DATA
+            assert(heap_fb_barrier_flushes_dirty(0x20u) == false);  // INVALIDATE_SHADER
+            assert(heap_fb_barrier_flushes_dirty(0x40u) == false);  // INVALIDATE_TEXTURE_DESCRIPTOR
+            assert(heap_fb_barrier_flushes_dirty(0x80u) == false);  // INVALIDATE_ZCULL
+            assert(heap_fb_barrier_flushes_dirty(0xE8u) == false);  // all non-fb/tex combined
+            assert(heap_fb_barrier_flushes_dirty(0x01u) == true);   // ORDER_PRIMITIVES
+            assert(heap_fb_barrier_flushes_dirty(0x02u) == true);   // ORDER_FRAGMENTS
+            assert(heap_fb_barrier_flushes_dirty(0x04u) == true);   // ORDER_FRAGMENTS_TILED
+            assert(heap_fb_barrier_flushes_dirty(0x10u) == true);   // INVALIDATE_TEXTURE
+            //   - Spec-valid depth pass-break enabled on both Turnip & Mali by default, env overridable:
+            assert(heap_fb_depth_break_on(true, false, NULL, NULL) == true);
+            assert(heap_fb_depth_break_on(false, true, NULL, NULL) == true);
+            assert(heap_fb_depth_break_on(false, false, NULL, NULL) == false);
+            assert(heap_fb_depth_break_on(false, true, "1", NULL) == false);  // LARECOMP_FEEDBACK_DEPTH_COPY=1
+            assert(heap_fb_depth_break_on(false, true, NULL, "0") == false);  // LARECOMP_FEEDBACK_DEPTH_BREAK=0
+            assert(heap_fb_depth_break_on(false, false, NULL, "1") == true);  // LARECOMP_FEEDBACK_DEPTH_BREAK=1
+            //   - Smart snap_tex[8] slot picker prefers inactive slots over active slots:
+            bool sok[8] = {true, true, false, true, true, true, true, true};
+            uint32_t rr = 0u;
+            assert(heap_fb_pick_snap_slot(sok, &rr) == 2);
+            sok[2] = true;
+            assert(heap_fb_pick_snap_slot(sok, &rr) == 0 && rr == 1u);
+            assert(heap_fb_pick_snap_slot(sok, &rr) == 1 && rr == 2u);
+            //   - Narrow barrier & dynamic-rendering pass-state preservation eligibility:
+            assert(heap_fb_narrow_barrier_allow(true, true, false, false, false, 0x3u) == true);
+            assert(heap_fb_narrow_barrier_allow(false, true, false, false, false, 0x3u) == false);
+            assert(heap_fb_narrow_barrier_allow(true, false, false, false, false, 0x3u) == false);
+            assert(heap_fb_narrow_barrier_allow(true, true, true, false, false, 0x3u) == false);
+            assert(heap_fb_narrow_barrier_allow(true, true, false, true, false, 0x3u) == false);
+            assert(heap_fb_narrow_barrier_allow(true, true, false, false, true, 0x3u) == false);
+            assert(heap_fb_narrow_barrier_allow(true, true, false, false, false, 0u) == false);
+            assert(heap_fb_keep_pass_state(true, true, true) == true);
+            assert(heap_fb_keep_pass_state(true, false, true) == false);
+            assert(heap_fb_keep_pass_state(true, true, false) == false);
+            //   - Turnip VK_KHR_dynamic_rendering_local_read in-pass barrier (self-feedback color decals only; read-only
+            //     Ultrahand/glow/water & depth still take the clean pass-break for 100% cross-tile visibility):
+            assert(heap_fb_inpass_barrier_env_on(NULL) == true);
+            assert(heap_fb_inpass_barrier_env_on("") == true);
+            assert(heap_fb_inpass_barrier_env_on("1") == true);
+            assert(heap_fb_inpass_barrier_env_on("0") == false);
+            assert(heap_fb_inpass_barrier_allow(true, true, true, true, true, 1u << 0, 1u << 0, 1u << 0) == true);   // self-feedback C0
+            assert(heap_fb_inpass_barrier_allow(true, true, true, true, true, 1u << 0, 0u, 1u << 0) == false);       // read-only (Ultrahand/glow) -> pass break!
+            assert(heap_fb_inpass_barrier_allow(true, true, true, true, true, 1u << 8, 1u << 8, 1u << 8) == false);  // depth -> pass break!
+            assert(heap_fb_inpass_barrier_allow(true, true, false, true, true, 1u << 0, 1u << 0, 1u << 0) == false); // no local_read ext -> pass break!
+            assert(heap_fb_inpass_barrier_allow(true, true, true, true, false, 1u << 0, 1u << 0, 1u << 0) == false); // non-Turnip -> pass break!
+            assert(heap_fb_inpass_barrier_allow(false, true, true, true, true, 1u << 0, 1u << 0, 1u << 0) == false); // env=0 -> pass break!
+
+            // 4. Thermal-clamp gpufloor pass (41.8 C T3 cutoff, 41.2 C sust-gw cutoff, os_clamp <= 285 MHz -> 20 s backoff):
+            //   - 1.0 C thermal-3 hysteresis (41.8 -> 40.8 C recovery) vs 2.0 C hard hysteresis (43.0 -> 41.0 C):
+            GpuFloorSmart sp18 = {0};
+            const uint64_t MS18 = 1000000ull;
+            gpufloor_smart_update_p18(&sp18, 1000 * MS18, 0, 39000, 3, 1000, 43000);
+            gpufloor_smart_update_p18(&sp18, 1500 * MS18, 150 * MS18, 41800, 3, 1000, 43000);
+            assert(sp18.gpu_bound && sp18.temp_hot);
+            gpufloor_smart_update_p18(&sp18, 1600 * MS18, 150 * MS18, 40900, 3, 1000, 43000);
+            assert(sp18.temp_hot);  // still above 40.8 C
+            gpufloor_smart_update_p18(&sp18, 1700 * MS18, 150 * MS18, 40800, 3, 1000, 43000);
+            assert(!sp18.temp_hot); // recovered at <= 40.8 C
+            //   - Escalation to hard >= 43.0 C enforces full 2.0 C hysteresis (stays hot at 41.5 C, clears at <= 41.0 C):
+            gpufloor_smart_update_p18(&sp18, 1750 * MS18, 150 * MS18, 43000, 3, 1000, 43000);
+            assert(sp18.temp_hot && sp18.hard_hot);
+            gpufloor_smart_update_p18(&sp18, 1800 * MS18, 150 * MS18, 41500, 3, 1000, 43000);
+            assert(sp18.temp_hot);
+            gpufloor_smart_update_p18(&sp18, 1850 * MS18, 150 * MS18, 40800, 3, 1000, 43000);
+            assert(!sp18.temp_hot && !sp18.hard_hot);
+            //   - Severe gpuwait (>= 25%) rescue allowed in 41.2..41.7 C thermal-3 band:
+            assert(sp18.gpuwait_pct == 30u);
+            assert(gpufloor_smart_allow_severe_gw(&sp18, 41500, 3) == true);
+            assert(gpufloor_smart_allow_severe_gw(&sp18, 41800, 3) == false);
+            assert(gpufloor_smart_allow_severe_gw(&sp18, 41500, 4) == false);
+            //   - OS thermal-clamp detector (gated=os_clamp): <= 285 MHz at thermal >= 3 for >= 2 s (or >= 200 beats) -> 20 s backoff:
+            GpuFloorClamp cl = {0};
+            // Time-based trigger (>= 2 s at 220 MHz):
+            assert(!gpufloor_clamp_update(&cl, 1000 * MS18, true, 100ull, 220, -1, 41500, 3));
+            assert(!gpufloor_clamp_update(&cl, 1500 * MS18, true, 140ull, 220, -1, 41500, 3) && !cl.clock_clamped);
+            assert(!gpufloor_clamp_update(&cl, 2500 * MS18, true, 220ull, 220, -1, 41500, 3) && !cl.clock_clamped);
+            assert(gpufloor_clamp_update(&cl, 3000 * MS18, true, 260ull, 220, -1, 41500, 3) && cl.clock_clamped);
+            assert(!gpufloor_clamp_update(&cl, 15000 * MS18, false, 260ull, 220, 220, 41500, 3) && cl.clock_clamped);
+            assert(gpufloor_clamp_update(&cl, 16000 * MS18, false, 260ull, 220, 525, 41500, 3) && !cl.clock_clamped);
+            // Beat-based trigger (>= 200 beats while <= 285 MHz across >= 2 samples):
+            assert(!gpufloor_clamp_update(&cl, 20000 * MS18, true, 500ull, 285, -1, 41500, 3));
+            assert(gpufloor_clamp_update(&cl, 21000 * MS18, true, 700ull, 285, -1, 41500, 3) && cl.clock_clamped);
+            // Holds for full 20 s unless max_freq >= 450 MHz or cooled <= 39.5 C & thermal < 3:
+            assert(!gpufloor_clamp_update(&cl, 40999 * MS18, false, 700ull, 220, -1, 41200, 3) && cl.clock_clamped);
+            assert(gpufloor_clamp_update(&cl, 41000 * MS18, false, 700ull, 220, -1, 41200, 3) && !cl.clock_clamped);
+            // Immediate trigger when sysfs max_freq <= 285 MHz at thermal >= 3:
+            assert(gpufloor_clamp_update(&cl, 42000 * MS18, true, 710ull, 220, 220, 41200, 3) && cl.clock_clamped);
+            assert(gpufloor_clamp_update(&cl, 62000 * MS18, false, 710ull, 220, -1, 41200, 3) && !cl.clock_clamped);
+            // Above 285 MHz (e.g. 317 MHz) or thermal < 3 does NOT trip os_clamp:
+            assert(!gpufloor_clamp_update(&cl, 63000 * MS18, true, 800ull, 317, -1, 41200, 3));
+            assert(!gpufloor_clamp_update(&cl, 66000 * MS18, true, 1200ull, 317, -1, 41200, 3) && !cl.clock_clamped);
+            assert(!gpufloor_clamp_update(&cl, 67000 * MS18, true, 1200ull, 220, -1, 38000, 2));
+            assert(!gpufloor_clamp_update(&cl, 70000 * MS18, true, 1500ull, 220, -1, 38000, 2) && !cl.clock_clamped);
+            //   - Warm/thermal-3 bounded burst hold (180f hold / 300f max continuous + 90f breath; no 600..4800 runaway):
+            GpuFloorAuto ga18 = {0};
+            GpuFloorClamp cl18 = {0};
+            const uint64_t p30 = 33333333ull;
+            bool started = false;
+            uint64_t start_f = 0, dropped_f = 0;
+            for (uint64_t f = 1; f <= 420; f++) {
+                bool b = gpufloor_auto_step_p18(&ga18, &cl18, f, 45000000ull, p30, true, true, false, true);
+                if (b && !started) { started = true; start_f = f; assert(ga18.hold == GPUFLOOR_CLAMP_HOLD_FRAMES); }
+                else if (!b && started && !dropped_f) { dropped_f = f; break; }
+            }
+            assert(started && dropped_f == start_f + GPUFLOOR_CLAMP_MAX_CONT_FRAMES);
+            assert(cl18.breath_until_frame == dropped_f + GPUFLOOR_CLAMP_BREATH_FRAMES);
+            //   - During 90-frame cool-off breath, floor stays 0 even with misses:
+            assert(gpufloor_auto_step_p18(&ga18, &cl18, dropped_f + 10, 45000000ull, p30, true, true, false, true) == false);
+            //   - Manual Mode 1 hard overheat safety (43.0 C / thermal 4 trip, 41.0 C cool):
+            bool m1hot = false;
+            assert(gpufloor_mode1_allow(true, 42900, 3, 43000, &m1hot) == true && !m1hot);
+            assert(gpufloor_mode1_allow(true, 43000, 3, 43000, &m1hot) == false && m1hot);
+            assert(gpufloor_mode1_allow(true, 41500, 3, 43000, &m1hot) == false && m1hot);
+            assert(gpufloor_mode1_allow(true, 41000, 3, 43000, &m1hot) == true && !m1hot);
+            assert(gpufloor_mode1_allow(true, 38000, 4, 43000, &m1hot) == false && m1hot);
+            assert(gpufloor_mode1_allow(false, 45000, 4, 43000, &m1hot) == true && !m1hot);
+            //   - Adaptive KGSL beat period (8 ms cool, 10 ms warm/thermal-3, env overrides):
+            assert(gpufloor_beat_period_ms(0L, 38000, 1) == 8L);
+            assert(gpufloor_beat_period_ms(0L, 40500, 2) == 10L);
+            assert(gpufloor_beat_period_ms(0L, 38000, 3) == 10L);
+            assert(gpufloor_beat_period_ms(12L, 41500, 3) == 12L);
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix + p17_sust_gw15_t3_42c, eco_cpu + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 64/285/2000/1200 + vma2mb + wb256_96_48_6 + scudo_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring60f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier28mb_xsub_snap_16ms_vb_fast_t3_42c, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 64/285/2000/1200 + vma2mb + wb256_96_48_6 + scudo_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring60f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier28mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_slack48_highpress333_540_inpass_localread_os_clamp, snap_large)\n");
     return 0;
 }

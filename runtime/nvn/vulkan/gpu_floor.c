@@ -157,6 +157,7 @@ static int beat_fd = -1;
 static unsigned beat_ctx, beat_buf_id;
 static uint64_t beat_va, beat_last, beat_count, beat_fail;
 static _Atomic int beat_wanted;  // (the game thread's policy: the render thread's submissions beat while it is set)
+static _Atomic long beat_period_ms = GPUFLOOR_BEAT_COOL_MS;  // p18: 8 ms cool, 10 ms warm/thermal-3 (unless env overrides)
 
 static bool beat_enabled(void) {
     const char *e = getenv("LARECOMP_GPU_FLOOR_BEAT");
@@ -212,8 +213,8 @@ fail:
 
 void vk_gpu_floor_beat(void) {  // (exec.c, each submission, on the render thread)
     if (!atomic_load_explicit(&beat_wanted, memory_order_relaxed) || beat_state < 0) return;
-    static long ms = -1;
-    if (ms < 0) ms = getenv("LARECOMP_GPU_FLOOR_BEAT_MS") ? atol(getenv("LARECOMP_GPU_FLOOR_BEAT_MS")) : 8;
+    long ms = atomic_load_explicit(&beat_period_ms, memory_order_relaxed);
+    if (ms < 1) ms = GPUFLOOR_BEAT_COOL_MS;
     uint64_t now = plat_now_ns();
     if (beat_state && now - beat_last < (uint64_t)ms * 1000000ull) return;
     pthread_mutex_lock(&beat_mu);
@@ -231,7 +232,7 @@ void vk_gpu_floor_beat(void) {  // (exec.c, each submission, on the render threa
         if (r) {
             if (++beat_fail <= 4) LOG("[gpufloor] beat: submission refused (%d)%s\n", r, beat_fail >= 4 ? ": off" : "");
             if (beat_fail >= 4) beat_state = -1;
-        } else if (++beat_count == 1)
+        } else if (__atomic_add_fetch(&beat_count, 1, __ATOMIC_RELAXED) == 1)
             LOG("[gpufloor] beat: first command submitted (timestamp %u)\n", gc.timestamp);
     }
     pthread_mutex_unlock(&beat_mu);
@@ -293,6 +294,23 @@ static int gpu_clock_mhz(void) {  // (-1 when the app may not read it)
     b[n] = 0;
     unsigned long long v = strtoull(b, NULL, 10);
     return (int)(v >= 1000000ull ? v / 1000000ull : v);  // (Hz; a bare MHz is left as it is)
+}
+
+static int gpu_max_clock_mhz(void) {  // (-1 when unreadable; detects kernel thermal devfreq max_freq clamps)
+    static const char *const paths[] = {"/sys/class/kgsl/kgsl-3d0/devfreq/max_freq",
+                                        "/sys/class/devfreq/3d00000.qcom,kgsl-3d0/max_freq"};
+    static int fd = -2;
+    if (fd == -2) {
+        fd = -1;
+        for (size_t i = 0; i < sizeof paths / sizeof *paths && fd < 0; i++) fd = open(paths[i], O_RDONLY | O_CLOEXEC);
+    }
+    if (fd < 0) return -1;
+    char b[32];
+    ssize_t n = pread(fd, b, sizeof b - 1, 0);
+    if (n <= 0) return -1;
+    b[n] = 0;
+    unsigned long long v = strtoull(b, NULL, 10);
+    return (int)(v >= 1000000ull ? v / 1000000ull : v);
 }
 
 // GPU turbo (LARECOMP_GPU_TURBO=1; LARECOMP_AB=<n>:gputurbo for an A/B): the device's power control off through KGSL
@@ -369,13 +387,17 @@ void vk_gpu_floor_frame(uint64_t frame) {
     // or a pause, does not count). With LARECOMP_GPUFLOOR_SMART=1 (default), mode auto always tracks missed frames first
     // and gates floor 1 on GPU-wait pressure (>= 10% enter, < 5% exit for 2 windows) and the thermal ceiling
     // (hard-disable at thermal >= 4 or batt >= 43.0 C; thermal 3 allows gentle recovery while batt < 42.5 C).
-    static uint64_t last_ns;
+    static uint64_t last_ns, clk_poll_ns;
     static int cur_mode = -1;
     static int smart_on = -1, max_temp_mc = -1;
+    static long env_beat_ms = -1;
     static GpuFloorSmart smart;
     static GpuFloorAuto auto_st;
+    static GpuFloorClamp clamp_st;
     if (smart_on < 0) {
         const char *se = getenv("LARECOMP_GPUFLOOR_SMART");
+        const char *be = getenv("LARECOMP_GPU_FLOOR_BEAT_MS");
+        env_beat_ms = (be && *be) ? atol(be) : 0L;
         smart_on = !se || !*se || atoi(se) != 0;
         max_temp_mc = gpufloor_parse_max_temp_mc(getenv("LARECOMP_GPUFLOOR_MAX_TEMP"), GPUFLOOR_DEFAULT_MAX_TEMP_MC);
         if (smart_on) {
@@ -383,10 +405,12 @@ void vk_gpu_floor_frame(uint64_t frame) {
                             ? max_temp_mc
                             : GPUFLOOR_THERM3_MAX_BATT_MC;
             if (max_temp_mc > 0)
-                LOG("[gpufloor] smart cutoff: enter gpuwait>=%u%% exit<%u%%, hard thermal>=%d or batt>=%.1f C (thermal %d allowed <%.1f C)\n",
+                LOG("[gpufloor] smart cutoff: enter gpuwait>=%u%% exit<%u%%, hard thermal>=%d or batt>=%.1f C (thermal %d allowed <%.1f C w/ 1.0 C hyst, warm burst <=%uf/%uf + %uf breath, clock clamp <=%d MHz)\n",
                     (unsigned)GPUFLOOR_GW_ENTER_PCT, (unsigned)GPUFLOOR_GW_EXIT_PCT,
                     (int)GPUFLOOR_THERM_STATUS_HOT, max_temp_mc / 1000.0,
-                    (int)GPUFLOOR_THERM_STATUS_SOFT, t3_mc / 1000.0);
+                    (int)GPUFLOOR_THERM_STATUS_SOFT, t3_mc / 1000.0,
+                    (unsigned)GPUFLOOR_CLAMP_HOLD_FRAMES, (unsigned)GPUFLOOR_CLAMP_MAX_CONT_FRAMES,
+                    (unsigned)GPUFLOOR_CLAMP_BREATH_FRAMES, (int)GPUFLOOR_CLAMP_STUCK_MHZ);
             else
                 LOG("[gpufloor] smart cutoff: enter gpuwait>=%u%% exit<%u%%, thermal ceiling disabled\n",
                     (unsigned)GPUFLOOR_GW_ENTER_PCT, (unsigned)GPUFLOOR_GW_EXIT_PCT);
@@ -397,9 +421,30 @@ void vk_gpu_floor_frame(uint64_t frame) {
     int temp_mc = plat_batt_temp_mc();
     int tstat = plat_thermal_status();
     int hroom = plat_thermal_headroom_milli();
-    bool smart_changed = gpufloor_smart_update(&smart, now, vk_cum_wait_ns(), temp_mc, tstat, hroom, max_temp_mc);
+    atomic_store_explicit(&beat_period_ms, gpufloor_beat_period_ms(env_beat_ms, temp_mc, tstat), memory_order_relaxed);
+    bool smart_changed = gpufloor_smart_update_p18(&smart, now, vk_cum_wait_ns(), temp_mc, tstat, hroom, max_temp_mc);
+    bool want_prev = atomic_load_explicit(&beat_wanted, memory_order_relaxed) != 0;
+    uint64_t cur_beats = __atomic_load_n(&beat_count, __ATOMIC_RELAXED);
+    if (smart_on && mode == 2 && (want_prev || clamp_st.clock_clamped) &&
+        (!clk_poll_ns || now >= clk_poll_ns + GPUFLOOR_GW_WINDOW_NS)) {
+        clk_poll_ns = now;
+        int cur_mhz = gpu_clock_mhz();
+        int max_mhz = gpu_max_clock_mhz();
+        if (gpufloor_clamp_update(&clamp_st, now, want_prev, cur_beats, cur_mhz, max_mhz, temp_mc, tstat) && log_on()) {
+            LOG("[gpufloor] OS thermal clock clamp %s (cur %d MHz, max %d MHz, batt %.1f C, thermal %d, beats %llu)\n",
+                clamp_st.clock_clamped ? "detected (gated=os_clamp) -> 20s os_clamp backoff" : "cleared",
+                cur_mhz, max_mhz, temp_mc >= 0 ? temp_mc / 1000.0 : -1.0, tstat, (unsigned long long)cur_beats);
+        }
+    } else if (!smart_on || mode != 2) {
+        clamp_st.clock_clamped = false;
+        clamp_st.clamp_start_ns = 0;
+        clamp_st.clamp_start_beats = 0;
+        clamp_st.clamp_samples = 0;
+    }
     bool auto_allow = !smart_on || gpufloor_smart_allow_auto(&smart);
     bool sust_gw_allow = smart_on && gpufloor_smart_allow_sustained_gw(&smart, temp_mc, tstat);
+    bool severe_gw_allow = smart_on && gpufloor_smart_allow_severe_gw(&smart, temp_mc, tstat);
+    bool warm_zone = smart_on && gpufloor_is_warm_zone(temp_mc, tstat);
     if (smart_on && mode == 2 && smart_changed && log_on()) {
         LOG("[gpufloor] smart gate: %s (gpuwait %u%%, batt %.1f C / hard %.1f C, thermal %d / hard %d, headroom %.2f)\n",
             smart.temp_hot ? "thermal ceiling" : smart.gpu_bound ? "GPU-bound" : "CPU-bound",
@@ -409,19 +454,26 @@ void vk_gpu_floor_frame(uint64_t frame) {
     bool auto_want = false;
     if (mode == 2) {
         uint64_t dt = last_ns && now >= last_ns ? now - last_ns : 0;
-        auto_want = gpufloor_auto_step_ex(&auto_st, frame, dt, framepace_period_ns(), auto_allow, sust_gw_allow);
+        auto_want = gpufloor_auto_step_p18(&auto_st, smart_on ? &clamp_st : NULL, frame, dt, framepace_period_ns(),
+                                           auto_allow, sust_gw_allow, severe_gw_allow, warm_zone);
     } else {
         gpufloor_auto_reset_active(&auto_st);
+        gpufloor_clamp_reset_burst(&clamp_st);
     }
     last_ns = now;
-    bool want = mode == 1 || (mode == 2 && auto_want);
+    bool mode1_ok = mode == 1 && gpufloor_mode1_allow(smart_on, temp_mc, tstat, max_temp_mc, &clamp_st.mode1_hard_hot);
+    bool want = mode1_ok || (mode == 2 && auto_want);
 
-    if (mode != cur_mode || want != (bool)atomic_load(&beat_wanted)) {
+    if (mode != cur_mode || want != want_prev) {
         if (log_on() || mode != cur_mode)
             LOG("[gpufloor] mode %s, floor %s%s (frame %llu, gpuwait %u%%, batt %.1f C, thermal %d, headroom %.2f)\n",
                 mode == 0 ? "off" : mode == 1 ? "on" : "auto",
                 want ? "on" : "off",
-                mode == 2 && want ? " (GPU-bound, frames missing deadline)"
+                mode == 1 && !want ? " (hard thermal clamp)"
+                : mode == 2 && want ? (clamp_st.rescue_burst ? " (warm severe-gw rescue burst)"
+                                       : warm_zone ? " (warm bounded burst)" : " (GPU-bound, frames missing deadline)")
+                : mode == 2 && smart_on && clamp_st.clock_clamped ? " (gated=os_clamp 20s backoff)"
+                : mode == 2 && smart_on && clamp_st.breath_until_frame && frame < clamp_st.breath_until_frame ? " (warm cool-off breath)"
                 : mode == 2 && smart_on && smart.temp_hot ? " (thermal ceiling)"
                 : mode == 2 && smart_on && !smart.gpu_bound ? " (CPU-bound)" : "",
                 (unsigned long long)frame, smart.gpuwait_pct,
@@ -453,18 +505,20 @@ void vk_gpu_floor_frame(uint64_t frame) {
     if ((want || log_on() || mode != 0) && now - last_log >= every) {
         last_log = now;
         if (!want && mode == 2 && smart.gpuwait_pct >= GPUFLOOR_GW_ENTER_PCT) {
-            const char *why = smart_on && smart.temp_hot ? "temp_hot"
+            const char *why = smart_on && clamp_st.clock_clamped ? "os_clamp"
+                            : smart_on && clamp_st.breath_until_frame && frame < clamp_st.breath_until_frame ? "warm_breath"
+                            : smart_on && smart.temp_hot ? "temp_hot"
                             : smart_on && !smart.gpu_bound ? "cpu_bound"
                             : "no_miss";
             LOG("[gpufloor] clock %d MHz, floor %d (mode auto, gated=%s win_miss=%u/%u, batt %.1f C, thermal %d, headroom %.2f), %llu frames missed in all, %llu beats, gpuwait %u%%%s\n",
                 gpu_clock_mhz(), want, why, auto_st.win_miss, (unsigned)GPUFLOOR_AUTO_MISS_TRIG,
                 temp_mc >= 0 ? temp_mc / 1000.0 : -1.0, tstat, hroom >= 0 ? hroom / 1000.0 : -1.0,
-                (unsigned long long)auto_st.misses_total, (unsigned long long)beat_count, smart.gpuwait_pct,
+                (unsigned long long)auto_st.misses_total, (unsigned long long)cur_beats, smart.gpuwait_pct,
                 beat_state < 0 ? ", beat off" : "");
         } else {
             LOG("[gpufloor] clock %d MHz, floor %d (mode %s), %llu frames missed in all, %llu beats, gpuwait %u%%%s\n",
                 gpu_clock_mhz(), want, mode == 0 ? "off" : mode == 1 ? "on" : "auto", (unsigned long long)auto_st.misses_total,
-                (unsigned long long)beat_count, smart.gpuwait_pct, beat_state < 0 ? ", beat off" : "");
+                (unsigned long long)cur_beats, smart.gpuwait_pct, beat_state < 0 ? ", beat off" : "");
         }
     }
 }

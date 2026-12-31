@@ -4068,3 +4068,276 @@ static inline void heap_pipe_mru_store(HeapPipeMru *m, void *pipe, uint64_t stat
 static inline void heap_pipe_mru_invalidate(HeapPipeMru *m, const void *pipe) {
     if (m && (!pipe || m->pipe == pipe)) m->pipe = NULL;
 }
+
+// ================================================================== p18: Hyrule-Field OOM-fix, VRAM-cap enforcement,
+// and feedback pass-break optimization helpers
+enum {
+    // MemAvailable pressure tiers on <10 GB placed-heap / low-RAM devices (prevents Android lmkd kills in Hyrule Field)
+    HEAP_MEM_PRESSURE_NONE = 0,
+    HEAP_MEM_PRESSURE_WARN = 1,            // MemAvailable < 550 MB: tighten tex cap -15%, trim idle vcache/snaps, faster Scudo purge
+    HEAP_MEM_PRESSURE_CRIT = 2,            // MemAvailable < 380 MB: tighten tex cap -25%, aggressive idle vcache/snaps/pipe/prog trim
+    HEAP_MEM_PRESSURE_WARN_MB = 550u,
+    HEAP_MEM_PRESSURE_CRIT_MB = 380u,
+    HEAP_SCUDO_PURGE_PRESSURE_GAP_MS = 8000u,  // 8 s Scudo purge cadence under < 550 MB MemAvailable pressure
+    HEAP_VC_TRIM_IDLE_WARN_FRAMES = 300u,      // ~10 s idle vcache trim under WARN pressure (down to 50% of VC_BUDGET)
+    HEAP_VC_TRIM_IDLE_CRIT_FRAMES = 60u,       // ~2 s idle vcache trim under CRIT pressure (down to 16 MB)
+    HEAP_VC_TRIM_CRIT_TARGET_BYTES = (16u << 20),
+    HEAP_SNAP_TRIM_IDLE_WARN_FRAMES = 30u,
+    HEAP_SNAP_TRIM_IDLE_CRIT_FRAMES = 8u,
+    HEAP_SNAP_BYTES_PRESSURE_CAP = (16u << 20),
+
+    // Hard VRAM-cap & high-pressure eviction tier (live > budget + 48 MB = 333 MB or gpu_mem > 540 MB):
+    // closes <4 MB Hyrule-Field streaming floods, 90-300f low-yield lockouts, and slow 24 MB/frame drain caps.
+    HEAP_TEX_HIGH_PRESSURE_OVER_MB = 48,                // live > budget + 48 MB (333 MB on 285 MB budget)
+    HEAP_TEX_HIGH_PRESSURE_GPU_MEM_MB = 540,            // total GPU VRAM > 540 MB also activates high-pressure trim
+    HEAP_TEX_HIGH_PRESSURE_CLEAR_MB = 315,              // log cleanly once high-pressure trim brings live < 315 MB
+    HEAP_TEX_HIGH_PRESSURE_IDLE_FRAMES = 30,            // lower non-RT non-font-atlas stale threshold (30f vs 150f)
+    HEAP_TEX_HIGH_PRESSURE_BACKOFF_FRAMES = 15,         // cap low-yield backoff to <= 15f while live > 333 MB
+    HEAP_TEX_HARD_CEILING_OVER_MB = 48,                 // alias for high-pressure ceiling (+48 MB -> 333 MB)
+    HEAP_TEX_PREALLOC_HARD_MIN_BYTES = (512 << 10),     // 512 KB pre-alloc trigger once projected > high-pressure ceiling
+    HEAP_TEX_EVICT_HARD_CAP_SLICE_COUNT = 64,           // up to 64 textures/frame under high pressure
+    HEAP_TEX_EVICT_HARD_CAP_SLICE_BYTES = (48 << 20),   // up to 48 MB/frame under high pressure
+    HEAP_TEX_HARD_CAP_IDLE_FRAMES = 12,                 // warm floor (never touches current-frame 0..11f active textures)
+    HEAP_TEX_HARD_CAP_BACKOFF_FRAMES = 15,              // <= 15f anti-spin backoff under high pressure (never 90-300f)
+    HEAP_TEX_HARD_CAP_LOW_YIELD_BYTES = (2 << 20),
+    HEAP_TEX_OOM_MIN_FREE_BYTES = (32 << 20),           // hard-OOM eviction tries to free at least 32 MB (or 2x req_bytes)
+    HEAP_TEX_DEAD_COLLECT_THRESH_BYTES = (8 << 20),     // eagerly collect dead VMA images when >= 8 MB queued
+
+    // Periodic & event-driven Scudo M_PURGE_ALL (-104) thresholds (reclaims 218 MB shaderc/glslang mapped slack)
+    HEAP_SCUDO_PURGE_COLD_SHADERS = 12u,                // trigger purge when cold translations increase by >= 12
+    HEAP_SCUDO_PURGE_SLACK_MB = 48u,                    // trigger purge when malloc mapped slack >= 48 MB
+    HEAP_SCUDO_PURGE_MIN_EVENT_GAP_MS = 20000u,         // rate-limit event-driven purges to >= 20 s gap
+    HEAP_SCUDO_PURGE_LOW_MEM_PERIOD_MS = 30000u,        // every 30 s while MemAvailable < 1100 MB or high slack
+
+    // Feedback pass-break optimization (NVNbarrierBits that actually publish framebuffer writes to sampled textures):
+    //   0x01 ORDER_PRIMITIVES | 0x02 ORDER_FRAGMENTS | 0x04 ORDER_FRAGMENTS_TILED | 0x10 INVALIDATE_TEXTURE.
+    // Excludes dummy BeginRecording sentinel (0x00) and non-fb/tex barriers (INDIRECT 0x08, SHADER 0x20, TEXDESC 0x40, ZCULL 0x80).
+    HEAP_NVN_BARRIER_FB_FLUSH_MASK = 0x17u,
+};
+
+// Classifies MemAvailable pressure (0 = NONE, 1 = WARN < 550 MB, 2 = CRIT < 380 MB) on tight-RAM / low-RAM devices.
+// avail_mb == 0 means /proc/meminfo could not be read -> NONE.
+static inline int heap_mem_pressure_level(uint64_t avail_mb, bool placed_tight_ram, bool low_ram) {
+    if (!avail_mb || !(placed_tight_ram || low_ram)) return HEAP_MEM_PRESSURE_NONE;
+    if (avail_mb < (uint64_t)HEAP_MEM_PRESSURE_CRIT_MB) return HEAP_MEM_PRESSURE_CRIT;
+    if (avail_mb < (uint64_t)HEAP_MEM_PRESSURE_WARN_MB) return HEAP_MEM_PRESSURE_WARN;
+    return HEAP_MEM_PRESSURE_NONE;
+}
+
+// Effective GPU texture budget adjusted for live MemAvailable pressure (0 stays 0 when cap is disabled):
+//   - NONE: 100% of base_budget (285 MB on 8 GB placed-heap)
+//   - WARN (< 550 MB): 85% (~242 MB)
+//   - CRIT (< 380 MB): 75% (~214 MB)
+static inline uint64_t heap_tex_effective_budget_bytes(uint64_t base_budget, int mem_pressure) {
+    if (!base_budget) return 0ull;
+    uint64_t eff = base_budget;
+    if (mem_pressure >= HEAP_MEM_PRESSURE_CRIT) eff = (base_budget * 75ull) / 100ull;
+    else if (mem_pressure >= HEAP_MEM_PRESSURE_WARN) eff = (base_budget * 85ull) / 100ull;
+    uint64_t floor_b = base_budget < (128ull << 20) ? base_budget : (128ull << 20);
+    return eff < floor_b ? floor_b : eff;
+}
+
+// Extended periodic Scudo purge cadence: 60 s normal, 30 s when MemAvailable < 1100 MB or malloc slack >= 48 MB,
+// 8 s when MemAvailable < 550 MB (Hyrule-Field lmkd defense).
+static inline bool heap_scudo_periodic_purge_due_ex(uint64_t now_ms, uint64_t last_purge_ms, uint64_t avail_mb) {
+    uint64_t period = (uint64_t)HEAP_SCUDO_PURGE_PERIOD_MS;
+    if (avail_mb > 0ull && avail_mb < (uint64_t)HEAP_MEM_PRESSURE_WARN_MB)
+        period = (uint64_t)HEAP_SCUDO_PURGE_PRESSURE_GAP_MS;
+    else if (avail_mb > 0ull && avail_mb < (uint64_t)HEAP_SCUDO_PURGE_LOW_MEM_MB)
+        period = (uint64_t)HEAP_SCUDO_PURGE_LOW_MEM_PERIOD_MS;
+    if (!last_purge_ms || now_ms < last_purge_ms) return now_ms >= period;
+    return (now_ms - last_purge_ms) >= period;
+}
+
+static inline bool heap_scudo_periodic_or_slack_purge_due(uint64_t now_ms, uint64_t last_purge_ms,
+                                                          uint64_t avail_mb, uint64_t malloc_slack_mb) {
+    if (heap_scudo_periodic_purge_due_ex(now_ms, last_purge_ms, avail_mb)) return true;
+    if (malloc_slack_mb >= (uint64_t)HEAP_SCUDO_PURGE_SLACK_MB) {
+        if (!last_purge_ms || now_ms < last_purge_ms) return now_ms >= (uint64_t)HEAP_SCUDO_PURGE_MIN_EVENT_GAP_MS;
+        return (now_ms - last_purge_ms) >= (uint64_t)HEAP_SCUDO_PURGE_MIN_EVENT_GAP_MS;
+    }
+    return false;
+}
+
+// Event-driven Scudo purge trigger after cold shader translation bursts (>= 12 new cold translates, >= 20 s gap).
+static inline bool heap_scudo_cold_translate_purge_due(uint64_t cold_total, uint64_t last_purged_cold,
+                                                       uint64_t now_ms, uint64_t last_purge_ms) {
+    if (cold_total < last_purged_cold + (uint64_t)HEAP_SCUDO_PURGE_COLD_SHADERS) return false;
+    if (!last_purge_ms || now_ms < last_purge_ms) return true;
+    return (now_ms - last_purge_ms) >= (uint64_t)HEAP_SCUDO_PURGE_MIN_EVENT_GAP_MS;
+}
+
+// Returns true when a vmaCreateImage / vmaCreateBuffer VkResult is an OOM error (-1 HOST_MEM / -2 DEVICE_MEM)
+// where retrying MUST preserve the original image format (never fallback compressed/depth -> 4x-8x bigger RGBA8).
+static inline bool heap_tex_oom_retry_keep_format(int vk_result) {
+    return vk_result == -1 || vk_result == -2;  // VK_ERROR_OUT_OF_HOST_MEMORY / VK_ERROR_OUT_OF_DEVICE_MEMORY
+}
+
+// Computes aggressive hard-OOM eviction target so recovery frees real headroom (>= max(32 MB, 2*req_bytes) and <= budget/2).
+static inline uint64_t heap_tex_oom_target_bytes(uint64_t live_bytes, uint64_t budget_bytes,
+                                                 uint64_t req_bytes, bool deep_sync) {
+    if (!live_bytes) return 0ull;
+    uint64_t want_free = (uint64_t)HEAP_TEX_OOM_MIN_FREE_BYTES;
+    uint64_t req2 = req_bytes <= (UINT64_MAX / 2ull) ? (req_bytes * 2ull) : UINT64_MAX;
+    if (req2 > want_free) want_free = req2;
+    if (deep_sync && want_free < (64ull << 20)) want_free = (64ull << 20);
+    uint64_t by_drop = live_bytes > want_free ? (live_bytes - want_free) : 0ull;
+    uint64_t by_cap = budget_bytes ? (deep_sync ? (budget_bytes * 40ull) / 100ull : budget_bytes / 2ull)
+                                   : (live_bytes / 2ull);
+    return by_drop < by_cap ? by_drop : by_cap;
+}
+
+// High-pressure VRAM ceiling (budget + 48 MB, e.g. 333 MB on 285 MB budget) or total GPU VRAM > 540 MB.
+static inline uint64_t heap_tex_hard_ceiling_bytes(uint64_t budget_bytes) {
+    return budget_bytes ? budget_bytes + ((uint64_t)HEAP_TEX_HIGH_PRESSURE_OVER_MB << 20) : 0ull;
+}
+
+static inline bool heap_tex_high_pressure_active(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                 uint64_t gpu_mem_bytes) {
+    if (!budget_bytes) return false;
+    if (eff_live_bytes > heap_tex_hard_ceiling_bytes(budget_bytes)) return true;
+    return gpu_mem_bytes > ((uint64_t)HEAP_TEX_HIGH_PRESSURE_GPU_MEM_MB << 20) && eff_live_bytes > budget_bytes;
+}
+
+static inline void heap_tex_evict_slice_limits_p18(bool hard_cap, bool emergency, bool hard_oom,
+                                                   int *out_max_count, uint64_t *out_max_bytes) {
+    if (hard_oom) {
+        if (out_max_count) *out_max_count = HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT;
+        if (out_max_bytes) *out_max_bytes = UINT64_MAX;
+        return;
+    }
+    if (hard_cap) {
+        if (out_max_count) *out_max_count = HEAP_TEX_EVICT_HARD_CAP_SLICE_COUNT;
+        if (out_max_bytes) *out_max_bytes = (uint64_t)HEAP_TEX_EVICT_HARD_CAP_SLICE_BYTES;
+        return;
+    }
+    heap_tex_evict_slice_limits_ex(emergency, false, out_max_count, out_max_bytes);
+}
+
+static inline bool heap_tex_evict_slice_should_stop_p18(bool hard_cap, bool emergency, bool hard_oom,
+                                                        int evicted, uint64_t freed_bytes) {
+    int max_cnt = 0;
+    uint64_t max_bytes = 0ull;
+    heap_tex_evict_slice_limits_p18(hard_cap, emergency, hard_oom, &max_cnt, &max_bytes);
+    return evicted >= max_cnt || (max_bytes != UINT64_MAX && freed_bytes >= max_bytes);
+}
+
+// p18 High-pressure VRAM-cap-enforcing frame slice gate:
+//   - When live > budget + 48 MB (> 333 MB) OR gpu_mem > 540 MB (while live > budget): bypasses 90-300f low-yield
+//     lockouts and post-menu settle deferral, enforcing only same-frame dedup and <= 15-frame anti-spin backoff.
+//   - Otherwise delegates cleanly to heap_tex_budget_should_evict_slice_v2().
+static inline bool heap_tex_budget_should_evict_slice_p18(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                          uint64_t gpu_mem_bytes, uint64_t target_bytes,
+                                                          uint64_t now_frame, uint64_t last_evict_frame,
+                                                          uint64_t last_slice_frame, uint64_t menu_exit_frame,
+                                                          uint32_t low_yield_streak, uint64_t last_hard_cap_frame,
+                                                          bool hard_cap_low_yield, bool draining,
+                                                          bool *out_hard_cap, bool *out_emergency,
+                                                          bool *out_continue_drain) {
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (out_continue_drain) *out_continue_drain = false;
+    if (!budget_bytes) return false;
+    if (last_slice_frame && now_frame == last_slice_frame) return false;
+    if (heap_tex_high_pressure_active(eff_live_bytes, budget_bytes, gpu_mem_bytes)) {
+        if (hard_cap_low_yield && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+            now_frame - last_hard_cap_frame < (uint64_t)HEAP_TEX_HIGH_PRESSURE_BACKOFF_FRAMES)
+            return false;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        if (out_continue_drain) *out_continue_drain = draining;
+        return true;
+    }
+    return heap_tex_budget_should_evict_slice_v2(eff_live_bytes, budget_bytes, target_bytes, now_frame,
+                                                 last_evict_frame, last_slice_frame, menu_exit_frame,
+                                                 low_yield_streak, draining, out_emergency, out_continue_drain);
+}
+
+// p18 Pre-allocation VRAM-cap enforcement guard:
+//   - When projected > budget + 48 MB (> 333 MB) OR gpu_mem > 540 MB: triggers EVEN for >= 512 KB allocations
+//     (closes sub-4 MB Hyrule-Field texture streaming floods) and caps low-yield backoff at <= 15 frames.
+//   - Otherwise delegates to heap_tex_prealloc_should_evict_v3() (>= 4 MB threshold).
+static inline bool heap_tex_prealloc_should_evict_p18(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                      uint64_t gpu_mem_bytes, uint64_t req_bytes,
+                                                      uint64_t now_frame, uint64_t last_evict_frame,
+                                                      uint64_t last_slice_frame, uint32_t low_yield_streak,
+                                                      uint64_t last_hard_cap_frame, bool hard_cap_low_yield,
+                                                      bool *out_hard_cap, bool *out_emergency) {
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (!budget_bytes || !req_bytes) return false;
+    uint64_t projected = (UINT64_MAX - eff_live_bytes < req_bytes) ? UINT64_MAX : (eff_live_bytes + req_bytes);
+    if (req_bytes >= (uint64_t)HEAP_TEX_PREALLOC_HARD_MIN_BYTES &&
+        heap_tex_high_pressure_active(projected, budget_bytes, gpu_mem_bytes)) {
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        if (hard_cap_low_yield && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+            now_frame - last_hard_cap_frame < (uint64_t)HEAP_TEX_HIGH_PRESSURE_BACKOFF_FRAMES)
+            return false;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        return true;
+    }
+    return heap_tex_prealloc_should_evict_v3(eff_live_bytes, budget_bytes, req_bytes, now_frame,
+                                             last_evict_frame, last_slice_frame, low_yield_streak, out_emergency);
+}
+
+// p18 Feedback pass-break optimization helpers:
+// 1. Only flush snap_fb_dirty on real NVN framebuffer/texture barriers (ignores dummy BeginRecording CMD_BARRIER=0
+//    and non-fb/tex barriers like ORDER_INDIRECT_DATA / INVALIDATE_SHADER / INVALIDATE_TEXTURE_DESCRIPTOR / ZCULL).
+static inline bool heap_fb_barrier_flushes_dirty(uint64_t barrier_bits) {
+    return (barrier_bits & (uint64_t)HEAP_NVN_BARRIER_FB_FLUSH_MASK) != 0ull;
+}
+
+// 2. Depth sampled without depth/stencil writes after earlier depth writes in the same pass:
+//    use spec-valid pass break instead of full-screen D32S8 snapshot copy on both Mali and Turnip by default
+//    (LARECOMP_FEEDBACK_DEPTH_COPY=1 forces copy; LARECOMP_FEEDBACK_DEPTH_BREAK=1/0 overrides).
+static inline bool heap_fb_depth_break_on(bool is_mali, bool is_turnip, const char *env_copy, const char *env_break) {
+    if (env_copy && *env_copy && atoi(env_copy) != 0) return false;
+    if (env_break && *env_break) return atoi(env_break) != 0;
+    return is_mali || is_turnip;
+}
+
+// 3. Smart snap_tex[8] slot picker: prefers any inactive slot (!snap_ok[k]) before round-robin evicting an active one.
+static inline int heap_fb_pick_snap_slot(const bool snap_ok[8], uint32_t *rr_cursor) {
+    if (snap_ok) {
+        for (int k = 0; k < 8; k++) {
+            if (!snap_ok[k]) return k;
+        }
+    }
+    uint32_t idx = rr_cursor ? ((*rr_cursor)++ & 7u) : 0u;
+    return (int)idx;
+}
+
+// 4. Narrow attachment-to-fragment barrier eligibility on same-target feedback pass-breaks:
+//    avoids ALL_COMMANDS_BIT / MEMORY_WRITE_BIT flushing unrelated stages/CCUs when the only un-barriered writes
+//    belong to the closing pass's attachments.
+static inline bool heap_fb_narrow_barrier_allow(bool fb_break_only, bool frag_only, bool prev_elided_barrier,
+                                                bool open_reads_dirty, bool force_barrier_next, uint32_t prev_written) {
+    return fb_break_only && frag_only && !prev_elided_barrier && !open_reads_dirty &&
+           !force_barrier_next && (prev_written != 0u);
+}
+
+// 5. Dynamic-rendering pipeline & dynamic-state preservation across same-target feedback pass-breaks:
+//    vkCmdEndRendering + vkCmdBeginRendering on identical attachment formats/scales preserves bound pipeline and
+//    dynamic state under VK_KHR_dynamic_rendering, skipping redundant rebinds & vkCmdSet* churn.
+static inline bool heap_fb_keep_pass_state(bool fb_break_only, bool pass_keep, bool same_attachments_and_scale) {
+    return fb_break_only && pass_keep && same_attachments_and_scale;
+}
+
+// 6. p18 Turnip in-pass feedback barrier (VK_KHR_dynamic_rendering_local_read):
+//    Eliminates the 53,660/2s shrine/interior render-pass break storm by issuing an in-pass BY_REGION barrier
+//    for self-feedback color read-modify-write draws ((draw_written & bit) != 0, e.g. shrine & terrain decals)
+//    without ending vkCmdBeginRendering, while keeping read-only color/depth passes (!(draw_written & bit), e.g.
+//    Ultrahand outline/picking/glow/water) on the single clean pass-break for 100% cross-tile visibility.
+static inline bool heap_fb_inpass_barrier_env_on(const char *env_val) {
+    if (!env_val || !*env_val) return true;
+    return atoi(env_val) != 0;
+}
+
+static inline bool heap_fb_inpass_barrier_allow(bool env_on, bool dyn_render, bool dyn_render_local_read,
+                                                bool sync2, bool is_turnip, uint32_t bit,
+                                                uint32_t draw_written, uint32_t pass_written) {
+    if (!env_on || !dyn_render || !dyn_render_local_read || !sync2 || !is_turnip) return false;
+    if (!bit || bit >= (1u << 8)) return false;
+    return ((pass_written & bit) != 0u) && ((draw_written & bit) != 0u);
+}

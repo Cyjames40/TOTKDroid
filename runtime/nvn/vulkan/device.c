@@ -74,11 +74,21 @@ static uint64_t pcache_mem_avail_mb(void) {
     return p ? (uint64_t)(atoll(p + 13) / 1024) : 0;
 }
 
+static uint64_t pcache_malloc_slack_mb(void) {
+    struct mallinfo mi = mallinfo();
+    long long hb = (long long)mi.hblkhd;
+    long long uo = (long long)mi.uordblks;
+    if (hb > uo && hb > 0 && uo >= 0) return (uint64_t)(hb - uo) >> 20;
+    long long fo = (long long)mi.fordblks;
+    return fo > 0 ? ((uint64_t)fo >> 20) : 0ull;
+}
+
 // Safely purges Android Scudo primary + secondary large-block caches (M_PURGE_ALL (-104) on API >= 34, else M_PURGE).
-static void scudo_purge_now(void) {
+static void scudo_purge_now(const char *reason) {
     if (getenv("LARECOMP_NO_MALLOC_TRIM")) return;
     static int api = -1;
     if (api < 0) api = android_get_device_api_level();
+    uint64_t slack_before = pcache_malloc_slack_mb();
     bool try_all = heap_scudo_should_use_purge_all(api);
     bool all_ok = false;
     if (try_all) {
@@ -87,14 +97,24 @@ static void scudo_purge_now(void) {
     } else {
         (void)mallopt(M_PURGE, 0);
     }
+    uint64_t slack_after = pcache_malloc_slack_mb();
     static bool logged;
+    static uint32_t purge_count;
+    purge_count++;
     if (!logged) {
         logged = true;
         if (try_all)
-            LOG("[vk] Scudo purge: M_PURGE_ALL (-104) %s (API %d)%s\n",
-                all_ok ? "succeeded" : "failed", api, all_ok ? "" : " -> fell back to M_PURGE (-101)");
+            LOG("[vk] Scudo purge: M_PURGE_ALL (-104) %s (API %d, reason=%s, slack %llu->%llu MB)%s\n",
+                all_ok ? "succeeded" : "failed", api, reason ? reason : "init",
+                (unsigned long long)slack_before, (unsigned long long)slack_after,
+                all_ok ? "" : " -> fell back to M_PURGE (-101)");
         else
-            LOG("[vk] Scudo purge: M_PURGE (-101) (API %d < 34)\n", api);
+            LOG("[vk] Scudo purge: M_PURGE (-101) (API %d < 34, reason=%s, slack %llu->%llu MB)\n",
+                api, reason ? reason : "init", (unsigned long long)slack_before, (unsigned long long)slack_after);
+    } else if (slack_before >= 16ull && (purge_count <= 24u || (purge_count % 8u) == 0u)) {
+        LOG("[vk] Scudo purge #%u (%s): slack %llu -> %llu MB\n",
+            purge_count, reason ? reason : "periodic",
+            (unsigned long long)slack_before, (unsigned long long)slack_after);
     }
 }
 #endif
@@ -777,6 +797,9 @@ static void create_device(void) {
         ext[n_ext++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
     }
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);  // (below: dynamic vertex input)
+#ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
+    bool have_drlr = has_ext(ep, ne, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+#endif
 #endif
     free(ep);
 
@@ -1097,6 +1120,24 @@ static void create_device(void) {
         vids.pNext = f.pNext;
         f.pNext = &vids;
     }
+#ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR drlr = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
+        .dynamicRenderingLocalRead = VK_TRUE};
+    if (g_vk.dyn_render && g_vk.sync2 && have_drlr) {
+        VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR q_drlr = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &q_drlr};
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &q);
+        if (q_drlr.dynamicRenderingLocalRead) {
+            g_vk.dyn_render_local_read = true;
+            ext[n_ext++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
+            drlr.pNext = f.pNext;
+            f.pNext = &drlr;
+            LOG("[vk-cap] dynamic rendering local read: on (in-pass feedback barriers enabled)\n");
+        }
+    }
+#endif
     // Enable Vulkan 1.3 pipelineCreationCacheControl on verified Mali r49+ and RADV drivers so warm cache hits
     // resolve inline without skipping frames (LARECOMP_VK_CACHE_CTRL=1/0 overrides, LARECOMP_VK_NO_CACHE_CTRL=1: off).
     const char *pcc_env = getenv("LARECOMP_VK_CACHE_CTRL");
@@ -1241,7 +1282,7 @@ static void create_device(void) {
     }
     if (sz > 0) {
         LOG("[vk-cache] loaded %zu KB (limit %zu MB)\n", sz >> 10, cache_cap >> 20);
-        scudo_purge_now();
+        scudo_purge_now("cache-load");
     }
 #else
     free(data);
@@ -1321,7 +1362,7 @@ static bool vk_pipeline_cache_save_ex(bool check_mem, bool request_purge, size_t
     pthread_mutex_unlock(&g_pcache_io_lock);
     if (saved_ok && out_saved_bytes) *out_saved_bytes = sz;
 #ifdef __ANDROID__
-    if (saved_ok && request_purge) vk_malloc_purge_request(true);
+    if (saved_ok && request_purge) vk_purge_scudo("cache-save", true);
 #else
     (void)request_purge;
 #endif
@@ -3192,12 +3233,13 @@ static pthread_mutex_t pcs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t pcs_pipe_idle = PTHREAD_COND_INITIALIZER;
 static bool pcs_req, pcs_bg_req, pcs_up, pcs_purge_req, pcs_purge_force, pcs_pipe_busy;
+static const char *pcs_purge_reason;
 enum { PCS_PIPE_Q_CAP = 1024 };
 static VkPipeline pcs_pipe_q[PCS_PIPE_Q_CAP];
 static uint32_t pcs_pipe_head, pcs_pipe_tail;
 static uint32_t pcs_pipes_destroyed_since_purge;
 static size_t pcs_saved;      // (the cache's size at the last read or save)
-static uint64_t pcs_saved_ms, pcs_last_purge_ms;
+static uint64_t pcs_saved_ms, pcs_last_purge_ms, pcs_last_cold_purged;
 static unsigned pcs_big_mb(void) {
     extern bool vk_low_ram(void), vk_placed_tight_ram(void);
     return heap_pcache_big_mb(vk_low_ram(), vk_placed_tight_ram(), getenv("LARECOMP_PCACHE_BIG_MB"));
@@ -3246,10 +3288,12 @@ static void *pcache_saver(void *a) {
         bool do_bg_save = pcs_bg_req;
         bool do_purge = pcs_purge_req;
         bool force_purge = pcs_purge_force;
+        const char *purge_reason = pcs_purge_reason;
         pcs_req = false;
         pcs_bg_req = false;
         pcs_purge_req = false;
         pcs_purge_force = false;
+        pcs_purge_reason = NULL;
         pthread_mutex_unlock(&pcs_lock);
         if (nbatch > 0) {
             for (int i = 0; i < nbatch; i++) {
@@ -3261,21 +3305,24 @@ static void *pcache_saver(void *a) {
             bool queue_empty = (pcs_pipe_head == pcs_pipe_tail);
             if (queue_empty) pthread_cond_broadcast(&pcs_pipe_idle);
             pthread_mutex_unlock(&pcs_lock);
-            if (queue_empty && pcs_pipes_destroyed_since_purge >= 32u) {
+            if (queue_empty && pcs_pipes_destroyed_since_purge >= 8u) {
                 pcs_pipes_destroyed_since_purge = 0;
                 do_purge = true;
+                if (!purge_reason) purge_reason = "pipe-evict";
             }
         }
         if (do_bg_save) {
             pcs_save_if_grown(true);
             do_purge = true;
             force_purge = true;
+            purge_reason = "bg-save";
         } else if (do_save) {
             size_t before = pcs_saved;
             pcs_save_if_grown(false);
             if (pcs_saved != before) {
                 do_purge = true;
                 force_purge = true;
+                purge_reason = "autosave";
             }
         }
         if (do_purge && !getenv("LARECOMP_NO_MALLOC_TRIM")) {
@@ -3283,7 +3330,8 @@ static void *pcache_saver(void *a) {
             uint64_t last_ms = __atomic_load_n(&pcs_last_purge_ms, __ATOMIC_RELAXED);
             if (heap_scudo_purge_allowed(now_ms, last_ms, force_purge)) {
                 __atomic_store_n(&pcs_last_purge_ms, now_ms ? now_ms : 1ull, __ATOMIC_RELAXED);
-                scudo_purge_now();
+                __atomic_store_n(&pcs_last_cold_purged, vk_cold_translate_count(), __ATOMIC_RELAXED);
+                scudo_purge_now(purge_reason ? purge_reason : "periodic");
             }
         }
     }
@@ -3305,26 +3353,31 @@ static bool pcache_saver_ensure_thread(void) {
     pthread_mutex_unlock(&pcs_lock);
     return up;
 }
-void vk_malloc_purge_request(bool immediate) {
+void vk_purge_scudo(const char *reason, bool immediate) {
     if (getenv("LARECOMP_NO_MALLOC_TRIM")) return;
     if (!pcache_saver_ensure_thread()) {
         uint64_t now_ms = SDL_GetTicks();
         uint64_t last_ms = __atomic_load_n(&pcs_last_purge_ms, __ATOMIC_RELAXED);
         if (heap_scudo_purge_allowed(now_ms, last_ms, immediate)) {
             __atomic_store_n(&pcs_last_purge_ms, now_ms ? now_ms : 1ull, __ATOMIC_RELAXED);
-            scudo_purge_now();
+            __atomic_store_n(&pcs_last_cold_purged, vk_cold_translate_count(), __ATOMIC_RELAXED);
+            scudo_purge_now(reason);
         }
         return;
     }
     pthread_mutex_lock(&pcs_lock);
     pcs_purge_req = true;
     if (immediate) pcs_purge_force = true;
+    if (reason && (!pcs_purge_reason || immediate)) pcs_purge_reason = reason;
     pthread_cond_signal(&pcs_cond);
     pthread_mutex_unlock(&pcs_lock);
 }
+void vk_malloc_purge_request(bool immediate) {
+    vk_purge_scudo(immediate ? "evict-force" : "evict", immediate);
+}
 static void pcache_request_background_save(void) {
     if (!g_vk.dev || !g_vk.pcache || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) {
-        vk_malloc_purge_request(true);
+        vk_purge_scudo("background", true);
         return;
     }
     if (pcache_saver_ensure_thread()) {
@@ -3332,11 +3385,12 @@ static void pcache_request_background_save(void) {
         pcs_bg_req = true;
         pcs_purge_req = true;
         pcs_purge_force = true;
+        pcs_purge_reason = "bg-save";
         pthread_cond_signal(&pcs_cond);
         pthread_mutex_unlock(&pcs_lock);
     } else {
         pcs_save_if_grown(true);
-        scudo_purge_now();
+        scudo_purge_now("bg-save");
     }
 }
 void vk_defer_destroy_pipeline(VkPipeline pipe) {
@@ -3383,17 +3437,29 @@ static void pcache_autosave_poll(void) {
             pcs_save_if_grown(false);
         }
     }
-    // Periodic Scudo M_PURGE_ALL sweep (~every 60 s, or every 20 s when MemAvailable < 1100 MB) to return
-    // freed scudo:secondary large blocks back to Android and avoid lmkd kills over 20+ min sessions.
-    if (!getenv("LARECOMP_NO_MALLOC_TRIM") && now - last_mem_poll >= 10000) {
+    // Periodic & event-driven Scudo M_PURGE_ALL (-104) sweep off the hot draw path:
+    //   1) >= 12 new cold shader translations since last purge (reclaims shaderc/glslang scudo:secondary slabs),
+    //   2) every 30 s while MemAvailable < 1100 MB (or every 8 s < 550 MB),
+    //   3) >= 20 s rate-limited whenever malloc mapped slack >= 48 MB, or 60 s normal cadence.
+    if (!getenv("LARECOMP_NO_MALLOC_TRIM") && now - last_mem_poll >= 5000) {
         last_mem_poll = now;
-        uint64_t av = pcache_mem_avail_mb();
         uint64_t last_ms = __atomic_load_n(&pcs_last_purge_ms, __ATOMIC_RELAXED);
-        if (heap_scudo_periodic_purge_due(now, last_ms, av))
-            vk_malloc_purge_request(false);
+        uint64_t cold_now = vk_cold_translate_count();
+        uint64_t cold_prev = __atomic_load_n(&pcs_last_cold_purged, __ATOMIC_RELAXED);
+        if (heap_scudo_cold_translate_purge_due(cold_now, cold_prev, now, last_ms)) {
+            vk_purge_scudo("cold-shaders", false);
+        } else {
+            uint64_t av = pcache_mem_avail_mb();
+            uint64_t slack_mb = pcache_malloc_slack_mb();
+            if (heap_scudo_periodic_or_slack_purge_due(now, last_ms, av, slack_mb)) {
+                vk_purge_scudo(slack_mb >= (uint64_t)HEAP_SCUDO_PURGE_SLACK_MB ? "malloc-slack" : "periodic",
+                               av > 0 && av < (uint64_t)HEAP_MEM_PRESSURE_CRIT_MB);
+            }
+        }
     }
 }
 #else
+void vk_purge_scudo(const char *reason, bool immediate) { (void)reason; (void)immediate; }
 void vk_malloc_purge_request(bool immediate) { (void)immediate; }
 void vk_defer_destroy_pipeline(VkPipeline pipe) { if (pipe && g_vk.dev) vkDestroyPipeline(g_vk.dev, pipe, NULL); }
 void vk_defer_destroy_pipeline_drain(void) {}

@@ -60,6 +60,7 @@ typedef struct {
     unsigned subgroup_stages;  // (1 << STAGE_*) the stages whose shaders may use subgroup operations (device.c)
     bool null_desc, shader_float16;  // (TOTK_LSFG) VK_EXT_robustness2's null descriptors and 16-bit floats on (framegen.c)
     bool dyn_render;              // VK_KHR_dynamic_rendering in use; without it, classic render passes (rpcompat.c)
+    bool dyn_render_local_read;   // p18: VK_KHR_dynamic_rendering_local_read enabled (in-pass feedback barriers on Turnip)
     bool sync2;                   // synchronization2 in use; without it, Vulkan 1.0 barriers (device.c sync1_*)
     bool eds;                     // extended dynamic state in use; without it, those states (and extended dynamic state
                                   // 2's) baked into pipelines (exec.c PipeKey.fx)
@@ -265,7 +266,15 @@ void vk_defer_image(VkImage img, VmaAllocation mem);
 void vk_defer_view(VkImageView v);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
 void vk_textures_evict(void);         // stale menu/map RT trimmer + LRU texture budget eviction (with emergency ceiling bypass)
-void vk_textures_evict_prealloc(uint64_t req_bytes);  // pre-allocation emergency eviction for >= 1 MB textures/RTs when over budget
+void vk_textures_evict_prealloc(uint64_t req_bytes);  // pre-allocation emergency/hard-cap eviction when over budget
+void vk_textures_oom_reclaim(uint64_t req_bytes, bool deep_sync);  // p18: staged hard-OOM texture/cache/scratch reclamation
+void vk_exec_oom_reclaim(bool deep_sync);  // p18: exec-side OOM reclaim (snaps, idle ring, idle vcache, pipe_oom)
+uint64_t vk_snaps_bytes(void);        // p18: live bytes held by feedback snapshot images (exec.c)
+uint64_t vk_gpu_mem_bytes_cached(void); // p18: per-frame cached total VMA GPU allocation bytes (exec.c)
+void vk_snaps_trim_pressure(uint64_t done, uint64_t min_idle);  // p18: trim idle snaps under VRAM cap / MemAvailable pressure
+uint64_t vk_mem_avail_cached_mb(void); // p18: 2s-cached Android /proc/meminfo MemAvailable in MB (0 if unavailable)
+uint64_t vk_cold_translate_count(void); // p18: total cold shader translations since boot (exec.c, triggers Scudo purge)
+void vk_purge_scudo(const char *reason, bool immediate);  // p18: async off-render-thread Scudo M_PURGE_ALL (-104)
 void vk_malloc_purge_request(bool immediate);         // Android: async low-priority Scudo M_PURGE off the render thread
 void vk_textures_reload_trim(void);   // prompt stale-RT + dead-resource trim on [synclag] off save-reload transitions
 void vk_note_reload_trim(void);       // game/render signal for [synclag] off save-reload resource cleanup
@@ -275,6 +284,7 @@ void vk_gcopy_frame_end(void);        // clears frame-scoped gcopy table cleanly
 void vk_set_sync_lag_active(bool active); // live nvnSyncWait lag state so placed-heap UBO direct-bind avoids CPU-ahead races
 bool vk_sync_lag_active(void);
 bool vk_heap_is_placed(void);         // true when guest HEAP_BASE is currently GPU-placed (exec.c)
+bool vk_low_ram(void);                // true on low-RAM devices or Video > RAM saving On (exec.c)
 bool vk_placed_tight_ram(void);       // true on <10 GB RAM with GPU-placed guest heap (exec.c)
 bool vk_tex_pinned(const NvnTexture *t);  // true if t is bound/aliased/feedback/writeback-active in exec.c
 bool vk_in_world(void);                   // true while 3D scene passes are active (false on loading/title screens)

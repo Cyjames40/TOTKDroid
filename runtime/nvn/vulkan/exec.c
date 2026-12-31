@@ -88,6 +88,7 @@ static void break_note(uint32_t bit, const NvnTexture *t, uint32_t count, uint64
 }
 static uint64_t stat_inplace_bars;  // (LARECOMP_AB=<frames>:fbbar: in-pass barriers instead of those pass ends)
 static bool inplace_bar_due;       // (this draw's: emitted once its pass is open - draw)
+static uint32_t inplace_bar_mask;  // (p18: colour target bits written/read via in-pass BY_REGION barrier)
 static uint64_t stat_inplace_atts;  // (LARECOMP_FEEDBACK_INPUT_ATT: draws that read a target their pass wrote as an input attachment, no pass end)
 static bool inplace_att_due;        // (this draw's barrier for them: emitted once its pass is open - draw)
 static void break_flush(void) {
@@ -120,6 +121,9 @@ void vk_note_reload_trim(void) { atomic_store_explicit(&g_reload_trim_pending, t
 void vk_set_sync_lag_active(bool active) { atomic_store_explicit(&g_sync_lag_live, active, memory_order_relaxed); }
 bool vk_sync_lag_active(void) { return atomic_load_explicit(&g_sync_lag_live, memory_order_relaxed); }
 static void vk_snaps_trim_idle(uint64_t done, bool force_idle);
+static void vc_trim_idle(uint64_t done, uint64_t now, uint64_t idle_frames, uint64_t target_bytes);
+static uint64_t vc_budget(void);
+static void ring_trim_idle(uint64_t done, uint64_t now);
 static uint64_t stat_cb_bytes[2], stat_cb_n[2], stat_cb_copied, stat_cbwin;  // (LARECOMP_LOG_CBUF_BYTES: game constant buffers bound,
                                                                  // fixed [0] / dynamically indexed [1], and bytes copied)
 static uint64_t stat_pipe_binds, stat_set_binds;  // (graphics draws: pipelines / descriptor sets bound)
@@ -250,6 +254,8 @@ static inline void warm_inline_budget_refresh(uint64_t frame) {
 }
 #endif  // (.smeta: programs taken from it / translated with it on; renderer_stats; BOTWRecomp b4e80e7)
 static _Atomic uint64_t stat_meta_hits_all, stat_meta_misses_all;
+static _Atomic uint64_t g_cold_translates_total;  // (p18: cold Maxwell->GLSL->SPIR-V translations for periodic Scudo purge)
+uint64_t vk_cold_translate_count(void) { return atomic_load_explicit(&g_cold_translates_total, memory_order_relaxed); }
 static _Atomic int live_programs, live_gpipes, live_cpipes;  // (made so far: the memory mappings log, vk_live_counts)
 static _Atomic int pipe_oom;  // (out of memory building a pipeline: pipe_evict runs immediately)
 static uint64_t hk_last_frame;  // (vk_submit_extra: run non-emergency post-submit housekeeping once per frame)
@@ -309,6 +315,10 @@ static uint32_t pass_written;  // (the attachments this pass's draws wrote so fa
 static uint32_t pass_att_used;  // (LARECOMP_FEEDBACK_INPUT_ATT: colour targets this pass's draws read as input attachments - memory
                                 // lacks the pass's writes to them, a sampled read of one ends the pass: resolve_feedback)
 static uint32_t pass_dup_null;  // (color slots left unbound: their image is bound in another slot - begin_pass)
+static bool pass_fb_break_only; // p18: st.rt_dirty was triggered solely by an in-place feedback pass-break on identical targets
+static bool g_in_begin_pass;
+static bool g_fb_break_ending;
+static uint64_t stat_fb_narrow_barriers, stat_fb_state_kept;
 
 // ---- Color targets a pass never draws into, left out of it (a tiler's: Mali; LARECOMP_DETACH=0 / 1: off / on any
 // GPU). A tiler loads every attachment into tile memory when a pass begins and stores it all back when it ends, and
@@ -1693,9 +1703,11 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     uint64_t ta = drvt_t0();
     bool reload_trim = atomic_exchange_explicit(&g_reload_trim_pending, false, memory_order_acq_rel);
     if (reload_trim) {
+        uint64_t done_r = vk_completed_seq();
         vk_collect_dead();
         vk_textures_reload_trim();
-        vk_snaps_trim_idle(vk_completed_seq(), true);
+        vk_snaps_trim_idle(done_r, true);
+        vc_trim_idle(done_r, renderer_present_count(), 120ull, 0ull);
     }
     vk_collect_dead();
     uint64_t hk_frame = vk_frame_counter() + 1ull;
@@ -1704,11 +1716,27 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                   atomic_load_explicit(&pipe_oom, memory_order_relaxed) != 0;
     if (hk_due) {
         hk_last_frame = hk_frame;
+        int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_placed_tight_ram(), vk_low_ram());
         plat_crash_phase_set("ring_retire");
         ring_retire();
         plat_crash_phase_set("tex_evict");
         vk_textures_evict();
-        if (!reload_trim && vk_placed_tight_ram()) vk_snaps_trim_idle(vk_completed_seq(), false);
+        if (!reload_trim && (vk_placed_tight_ram() || mem_p > HEAP_MEM_PRESSURE_NONE)) {
+            uint64_t done_hk = vk_completed_seq();
+            if (mem_p >= HEAP_MEM_PRESSURE_CRIT) {
+                vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_CRIT_FRAMES);
+                vc_trim_idle(done_hk, renderer_present_count(), (uint64_t)HEAP_VC_TRIM_IDLE_CRIT_FRAMES,
+                             (uint64_t)HEAP_VC_TRIM_CRIT_TARGET_BYTES);
+            } else if (mem_p >= HEAP_MEM_PRESSURE_WARN) {
+                vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
+                vc_trim_idle(done_hk, renderer_present_count(), (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
+                             vc_budget() / 2ull);
+            } else if (vk_snaps_bytes() > (uint64_t)HEAP_SNAP_BYTES_PRESSURE_CAP) {
+                vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
+            } else {
+                vk_snaps_trim_idle(done_hk, false);
+            }
+        }
         g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s, Pipe.used_s)
         plat_crash_phase_set("pipe_evict");
         pipe_evict();
@@ -2038,9 +2066,6 @@ static inline bool ring_pin_chunk_gen(uint64_t cgen, uint64_t cur_frame, uint64_
 }
 
 static int new_chunk(uint64_t size) {
-    chunks = realloc(chunks, (nchunks + 1) * sizeof *chunks);
-    Chunk *c = &chunks[nchunks];
-    memset(c, 0, sizeof *c);
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
                              .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -2050,8 +2075,43 @@ static int new_chunk(uint64_t size) {
                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT |
                                            (dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0)};
     if (getenv("LARECOMP_VK_RING_SYSMEM")) ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;  // (test: a GPU without resizable BAR)
-    VmaAllocationInfo info;
-    VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &c->buf, &c->mem, &info));
+    VkBuffer nbuf = VK_NULL_HANDLE;
+    VmaAllocation nmem = VK_NULL_HANDLE;
+    VmaAllocationInfo info = {0};
+    VkResult vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &nbuf, &nmem, &info);
+    if (vr != VK_SUCCESS && heap_tex_oom_retry_keep_format((int)vr)) {
+        // p18 Hyrule-Field OOM-fix: reuse an in-flight non-active ring chunk (zero allocation) before reclaiming VRAM.
+        uint64_t cur_frame = ring_cur_frame_id();
+        int best = -1;
+        for (int i = 0; i < nchunks; i++) {
+            if (i == active || chunks[i].size < size || chunks[i].seq > submit_seq) continue;
+            if (heap_ring_chunk_pinned_for_frame(chunks[i].frame_pin, cur_frame)) continue;
+            if (best < 0 || chunks[i].seq < chunks[best].seq) best = i;
+        }
+        if (best >= 0) {
+            LOG("[vk] ring chunk OOM (%d, %llu MB): waiting for in-flight chunk %d (seq %llu) to reuse\n",
+                vr, (unsigned long long)(size >> 20), best, (unsigned long long)chunks[best].seq);
+            vk_wait_seq(chunks[best].seq);
+            return best;
+        }
+        LOG("[vk] ring chunk OOM (%d, %llu MB): staged reclaim\n", vr, (unsigned long long)(size >> 20));
+        vk_textures_oom_reclaim(size, false);
+        vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &nbuf, &nmem, &info);
+        if (vr != VK_SUCCESS && (ai.flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)) {
+            ai.flags &= ~VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+            vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &nbuf, &nmem, &info);
+        }
+        if (vr != VK_SUCCESS && heap_tex_oom_retry_keep_format((int)vr)) {
+            vk_textures_oom_reclaim(size, true);
+            vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &nbuf, &nmem, &info);
+        }
+    }
+    VK_CHECK(vr);
+    chunks = realloc(chunks, (nchunks + 1) * sizeof *chunks);
+    Chunk *c = &chunks[nchunks];
+    memset(c, 0, sizeof *c);
+    c->buf = nbuf;
+    c->mem = nmem;
     c->ptr = info.pMappedData;
     c->size = size;
     if (!nchunks) {  // where the ring lives: device-local (resizable BAR) or system memory read across PCIe
@@ -2230,7 +2290,20 @@ VkSpan vk_readback(uint64_t size) {
                                                     ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT
                                                     : 0)};
         VmaAllocationInfo info;
-        VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &buf, &rb_mem, &info));
+        VkResult vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &buf, &rb_mem, &info);
+        if (vr != VK_SUCCESS && heap_tex_oom_retry_keep_format((int)vr)) {
+            vk_textures_oom_reclaim(cap, false);
+            vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &buf, &rb_mem, &info);
+            if (vr != VK_SUCCESS && (ai.flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)) {
+                ai.flags &= ~VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+                vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &buf, &rb_mem, &info);
+            }
+            if (vr != VK_SUCCESS && heap_tex_oom_retry_keep_format((int)vr)) {
+                vk_textures_oom_reclaim(cap, true);
+                vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &buf, &rb_mem, &info);
+            }
+        }
+        VK_CHECK(vr);
         ptr = info.pMappedData;
     }
     return (VkSpan){buf, 0, ptr};
@@ -3078,6 +3151,24 @@ static uint64_t gate_mem_avail_mb(void) {
     const char *p = strstr(b, "MemAvailable:");
     return p ? (uint64_t)(atoll(p + 13) / 1024) : 0;
 }
+
+uint64_t vk_mem_avail_cached_mb(void) {
+    static _Atomic uint64_t cached_mb;
+    static _Atomic uint64_t next_ns;
+    uint64_t now = SDL_GetTicksNS();
+    uint64_t nxt = atomic_load_explicit(&next_ns, memory_order_relaxed);
+    if (now >= nxt && atomic_compare_exchange_strong_explicit(&next_ns, &nxt, now + 2000000000ull,
+                                                              memory_order_relaxed, memory_order_relaxed)) {
+        uint64_t av = gate_mem_avail_mb();
+        atomic_store_explicit(&cached_mb, av, memory_order_relaxed);
+        return av;
+    }
+    return atomic_load_explicit(&cached_mb, memory_order_relaxed);
+}
+#else
+uint64_t vk_mem_avail_cached_mb(void) { return 0; }
+#endif
+#ifdef __ANDROID__
 
 // (the lines of /proc/self/maps, counted in a stack buffer; vm.max_map_count read once)
 static long gate_maps(long *max) {
@@ -4560,7 +4651,11 @@ void vk_end_pass(void) { vk_end_pass_at(0); }
 static int nfg_composite;  // S2NFG: 1 the draw being recorded is the scene's composite, 2 it is in the open pass
 static TexBackend *nfg_final;  // (2) the image it draws into
 static void vk_end_pass_at(int line) {
-    if (!in_pass) return;
+    if (!in_pass) {
+        if (!g_in_begin_pass) pass_fb_break_only = false;
+        return;
+    }
+    if (!g_in_begin_pass) pass_fb_break_only = false;
     uint64_t p2_ep_t0_ = (!g_p2_in_begin_pass && __builtin_expect(vk_profile_on(), 0)) ? p2_ticks() : 0;
     if (prof && line < 4096) prof_end_line[line]++;
     if (g_vk.dyn_render && rp_on) rpCmdEndRendering(vk_cmd_rp());  // (a packet for the replay thread, replay.h)
@@ -4570,7 +4665,8 @@ static void vk_end_pass_at(int line) {
     pass_draws = 0;
     pass_start_ns = 0;
 #endif
-    det_note(pass_key, (uint8_t)(pass_written & 0xFF));  // (what it drew into or cleared: the next such pass, begin_pass)
+    if (!g_fb_break_ending)
+        det_note(pass_key, (uint8_t)(pass_written & 0xFF));  // (what it drew into or cleared: the next such pass, begin_pass)
     pass_key = 0;
     pass_detached = 0;
     if (nfg_composite == 2) nfg_composite = 0, vk_nfg_scene(nfg_final);
@@ -4783,15 +4879,27 @@ static void begin_pass(void) {
     uint64_t p2_bp_sub0_ = p2_bp_t0_ ? p2_submit_ticks : 0;
     bool prev_ibp_ = g_p2_in_begin_pass;
     g_p2_in_begin_pass = true;
-    mark_pipe_dirty();
-    g_dyn_state_gen++;
-    g_vp_sc_gen++;
+    bool fb_break_only = pass_fb_break_only && in_pass;
+    pass_fb_break_only = false;
+    uint32_t prev_written = pass_written;
+    bool prev_elided = pass_elided_barrier;
+    uint64_t prev_submit_seq = submit_seq;
+    uint32_t prev_ncolor = pass_ncolor, prev_samples = pass_samples, prev_dup_null = pass_dup_null;
+    uint8_t prev_detached = pass_detached;
+    VkFormat prev_color[8];
+    memcpy(prev_color, pass_color, sizeof prev_color);
+    VkFormat prev_depth = pass_depth, prev_stencil = pass_stencil;
+    float prev_sx = pass_sx, prev_sy = pass_sy;
     uint64_t new_key = det_key();
     uint8_t present = 0;
     for (int i = 0; i < st.rt.ncolor && i < 8; i++) if (st.rt.color[i]) present |= (uint8_t)(1u << i);
-    uint8_t new_detached = det_predict(new_key, present, st.rt.depth != NULL);
+    uint8_t new_detached = fb_break_only ? prev_detached : det_predict(new_key, present, st.rt.depth != NULL);
     det_clear_next = false;
-    vk_end_pass();  // (notes what the pass that ends wrote under its own key)
+    g_in_begin_pass = true;
+    g_fb_break_ending = fb_break_only;
+    vk_end_pass();  // (notes what the pass that ends wrote under its own key, unless split by feedback)
+    g_fb_break_ending = false;
+    g_in_begin_pass = false;
     pass_key = new_key;
     pass_detached = new_detached;
     if (new_key) {
@@ -4876,6 +4984,7 @@ static void begin_pass(void) {
                      !pass_open_reads_dirty && !pass_force_barrier_next &&
                      det_known_no_dirty_read(pass_key) &&
                      !pass_dirty_overlaps_rt(pass_detached);
+    bool prev_force_bar = pass_force_barrier_next;
     pass_frag_only = frag_only;
     pass_elided_barrier = elide_bar;
     pass_vs_reads_next = false;
@@ -4884,6 +4993,28 @@ static void begin_pass(void) {
         pass_dirty_clear();
     } else if (elide_bar) {
         stat_pass_bar_elided++;
+    } else if (heap_fb_narrow_barrier_allow(fb_break_only && submit_seq == prev_submit_seq, frag_only, prev_elided,
+                                            pass_open_reads_dirty, prev_force_bar, prev_written)) {
+        // p18 feedback pass-break optimization: narrow attachment-write -> fragment-read barrier instead of
+        // ALL_COMMANDS_BIT / MEMORY_WRITE_BIT (avoids flushing unrelated CCUs/compute/transfer on Adreno 730).
+        pass_dirty_clear();
+        stat_frag_barriers++;
+        stat_fb_narrow_barriers++;
+        VkPipelineStageFlags2 ss = 0, ds = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        VkAccessFlags2 sa = 0, da = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        if (prev_written & 0xFFu) {
+            ss |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            sa |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            ds |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            da |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        }
+        if (prev_written & (1u << 8)) {
+            ss |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            sa |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            ds |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            da |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        }
+        rpMemBarrier(cb, ss, sa, ds, da);
     } else if (frag_only) {  // (only the fragment work waits: the vertex work may overlap the passes before - a tiler's)
         pass_dirty_clear();
         stat_frag_barriers++;
@@ -4900,11 +5031,12 @@ static void begin_pass(void) {
         static uint64_t next;
         uint64_t now = plat_now_ns();
         if (frag_barrier_on() && now >= next) {
-            if (next) LOG("[vk] pass barriers: %llu held to fragment work, %llu elided, %llu passes restarted for a vertex stage's reads, %llu elide misses (10 s)\n",
-                          (unsigned long long)stat_frag_barriers, (unsigned long long)stat_pass_bar_elided,
+            if (next) LOG("[vk] pass barriers: %llu held to fragment work (%llu narrow fb, %llu fb state kept), %llu elided, %llu passes restarted for a vertex stage's reads, %llu elide misses (10 s)\n",
+                          (unsigned long long)stat_frag_barriers, (unsigned long long)stat_fb_narrow_barriers,
+                          (unsigned long long)stat_fb_state_kept, (unsigned long long)stat_pass_bar_elided,
                           (unsigned long long)stat_frag_restarts, (unsigned long long)stat_pass_bar_miss);
             next = now + 10000000000ull;
-            stat_frag_barriers = stat_frag_restarts = stat_pass_bar_elided = stat_pass_bar_miss = 0;
+            stat_frag_barriers = stat_fb_narrow_barriers = stat_fb_state_kept = stat_frag_restarts = stat_pass_bar_elided = stat_pass_bar_miss = 0;
         }
     }
     {
@@ -5190,6 +5322,17 @@ static void begin_pass(void) {
             pass_keep = heap_pass_keep_state_should_enable(g_vk.dyn_render, g_vk.props.vendorID == 0x13B5,
                                                            getenv("LARECOMP_VK_PASS_KEEP_STATE")) ? 1 : 0;
         if (!pass_keep) ss_forget();  // (classic render passes or Mali: external/pass state reset)
+        bool same_att = submit_seq == prev_submit_seq && pass_ncolor == prev_ncolor && pass_samples == prev_samples &&
+                        pass_depth == prev_depth && pass_stencil == prev_stencil && pass_detached == prev_detached &&
+                        pass_dup_null == prev_dup_null && pass_sx == prev_sx && pass_sy == prev_sy &&
+                        memcmp(pass_color, prev_color, sizeof pass_color) == 0;
+        if (heap_fb_keep_pass_state(fb_break_only, pass_keep != 0, same_att)) {
+            stat_fb_state_kept++;
+        } else {
+            mark_pipe_dirty();
+            g_dyn_state_gen++;
+            g_vp_sc_gen++;
+        }
     }
     in_pass = true;
 #ifdef __ANDROID__
@@ -5198,6 +5341,8 @@ static void begin_pass(void) {
 #endif
     pass_written = 0;
     pass_att_used = 0;
+    inplace_bar_due = false;
+    inplace_bar_mask = 0;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
     g_p2_in_begin_pass = prev_ibp_;
@@ -6027,6 +6172,7 @@ static void translate_program(void *arg) {
         signal_build_done(&p->state, 2);
         return;
     }
+    atomic_fetch_add_explicit(&g_cold_translates_total, 1, memory_order_relaxed);
     if (p->vkey.perf & MW_PERF_VSTRIM) maxwell_trim_outputs(p->vi, p->fi->attr_mask);  // (what the fragment shader reads)
 #ifdef __ANDROID__
     {   // LARECOMP_DUMP_FS=<fs hash, as [gpuprof] / [fshash] / [wdraw] print it>[,...]: those fragment shaders' GLSL
@@ -6647,6 +6793,8 @@ static uint64_t pipe_evict_slice_frame;
 
 static void pipe_evict(void) {
     int keep = pipe_keep();
+    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_placed_tight_ram(), vk_low_ram());
+    if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     bool oom = atomic_exchange(&pipe_oom, 0) != 0;  // (out of memory: now, uncapped, down to 3/4 of live)
     int approx = atomic_load_explicit(&live_gpipes, memory_order_relaxed);
     uint64_t now_frame = vk_frame_counter() + 1ull;
@@ -6734,7 +6882,7 @@ static void pipe_evict(void) {
         if (slice_cap && gone >= slice_cap && live > target) return;  // continue next frame
         pipe_evict_draining = false;
         pipe_evict_next_s = g_exec_s + 10;
-        if (pipe_evict_drain_gone >= 32) vk_malloc_purge_request(false);
+        if (pipe_evict_drain_gone > 0) vk_purge_scudo("pipe-evict", false);
         static int nlog;
         if (pipe_evict_drain_gone && nlog++ < 24)
             LOG("[vk] pipelines: %d %s ones destroyed (%d slices, max %d/frame), %d kept (cap %d)\n",
@@ -6745,7 +6893,7 @@ static void pipe_evict(void) {
         pipe_evict_drain_max_slice = 0;
         return;
     }
-    if (gone > 0) vk_malloc_purge_request(false);
+    if (gone > 0) vk_purge_scudo("pipe-evict-oom", true);
     static int nlog_oom;
     if (gone && nlog_oom++ < 24)
         LOG("[vk] pipelines: %d oom ones destroyed, %d kept (cap %d)\n", gone, live, keep);
@@ -6861,8 +7009,10 @@ static int prog_keep(void) {
 static void prog_evict(void) {
     static uint32_t next;
     int keep = prog_keep(), live = atomic_load(&live_programs);
+    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_placed_tight_ram(), vk_low_ram());
+    if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     if (keep <= 0 || g_exec_s < next || live <= keep) return;
-    next = g_exec_s + 10;  // (every 10 s)
+    next = g_exec_s + (mem_p >= HEAP_MEM_PRESSURE_WARN ? 5u : 10u);  // (faster under MemAvailable pressure)
     uint64_t done = vk_completed_seq();
     int target = heap_prog_evict_target_count(keep), freed = 0, fpipes = 0;
     int prog_slice_budget = 32;  // cap single-frame program/pipeline teardown to avoid frame stalls
@@ -6885,7 +7035,7 @@ static void prog_evict(void) {
     }
     for (int pass = 0; pass < npasses && live > target && freed < prog_slice_budget && fpipes < HEAP_PIPE_EVICT_SLICE_MAX; pass++) {
         int pass_target = pass < 2 ? target : keep;
-        if (pass == 3 && live <= keep + 64) break;
+        if (pass == 3 && mem_p == HEAP_MEM_PRESSURE_NONE && live <= keep + 64) break;
         if (live <= pass_target) break;
         int want = live - pass_target;
         if (want > prog_slice_budget - freed) want = prog_slice_budget - freed;
@@ -6912,7 +7062,7 @@ static void prog_evict(void) {
         cache_drop(&prog_cache, prog_gone);
         freed += marked, live -= marked;
     }
-    if (freed > 0) vk_malloc_purge_request(true);
+    if (freed > 0) vk_purge_scudo("prog-evict", true);
     static int nlog;
     if (freed && nlog++ < 20) LOG("[vk] programs: %d unused ones freed with %d pipeline keys, %d kept\n", freed, fpipes, live);
 }
@@ -7420,7 +7570,21 @@ static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                       .flags = ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
         VmaAllocationInfo sinfo = {0};
-        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, &sinfo));
+        VkResult sr = vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, &sinfo);
+        if (sr != VK_SUCCESS && heap_tex_oom_retry_keep_format((int)sr)) {
+            vk_snaps_trim_pressure(vk_completed_seq(), 0ull);
+            vk_textures_oom_reclaim(est, false);
+            sr = vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, &sinfo);
+            if (sr != VK_SUCCESS && (ai.flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)) {
+                ai.flags &= ~VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+                sr = vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, &sinfo);
+            }
+            if (sr != VK_SUCCESS && heap_tex_oom_retry_keep_format((int)sr)) {
+                vk_textures_oom_reclaim(est, true);
+                sr = vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, &sinfo);
+            }
+        }
+        VK_CHECK(sr);
         vmaGetAllocationInfo(g_vk.vma, d->mem, &sinfo);
         d->alloc_bytes = sinfo.size;
         d->format = src->format; d->width = src->width; d->height = src->height; d->depth = 1; d->layers = nl; d->levels = nm;
@@ -7736,18 +7900,21 @@ void vk_alias_reset(void) {
     g_alias_gen++;
 }  // (reboot: every texture goes)
 
-static void vk_snaps_trim_idle(uint64_t done, bool force_idle) {
+uint64_t vk_snaps_bytes(void) {
+    uint64_t total = 0;
+    for (int i = 0; i < nsnaps; i++)
+        if (snaps[i].copy.image) total += snaps[i].copy.alloc_bytes;
+    return total;
+}
+
+void vk_snaps_trim_pressure(uint64_t done, uint64_t min_idle) {
     if (!nsnaps) return;
-    static uint64_t last_trim_frame;
     uint64_t now = renderer_present_count();
-    if (!force_idle && now >= last_trim_frame && now - last_trim_frame < 60) return;
-    last_trim_frame = now;
-    uint64_t min_idle = force_idle ? 4ull : 90ull;
     for (int i = 0; i < nsnaps; i++) {
         NvnTexture *t = snaps[i].key;
         TexBackend *c = &snaps[i].copy;
         if (!c->image || c->last_seq > done) continue;
-        if (now >= c->last_frame && now - c->last_frame < min_idle) continue;
+        if (min_idle && now >= c->last_frame && now - c->last_frame < min_idle) continue;
         bool active_snap = false;
         for (int k = 0; k < nfeedback && !active_snap; k++) active_snap = feedback_tex[k] == t;
         for (int k = 0; k < 8 && !active_snap; k++) active_snap = snap_ok[k] && snap_tex[k] == t;
@@ -7759,6 +7926,15 @@ static void vk_snaps_trim_idle(uint64_t done, bool force_idle) {
         c->alloc_bytes = 0;
         snaps[i].key = NULL;
     }
+}
+
+static void vk_snaps_trim_idle(uint64_t done, bool force_idle) {
+    if (!nsnaps) return;
+    static uint64_t last_trim_frame;
+    uint64_t now = renderer_present_count();
+    if (!force_idle && now >= last_trim_frame && now - last_trim_frame < 60) return;
+    last_trim_frame = now;
+    vk_snaps_trim_pressure(done, force_idle ? 4ull : 90ull);
 }
 
 // (renderer_stats, once per stats interval) copies made aliases / renamed / partly or fully copied later
@@ -7837,6 +8013,8 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written, uint64_t rt_bloo
     ninplace = 0;
     fetch_base = NULL;
     inplace_att_due = false;
+    inplace_bar_due = false;
+    inplace_bar_mask = 0;
     uint64_t fa_mask = 0;  // (the fragment textures - bit per slot - the variant reads as input attachments: no pass end for those)
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_NO_FEEDBACK") != NULL;
@@ -7999,15 +8177,19 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written, uint64_t rt_bloo
                 extern int vk_ab(const char *what);
                 // Depth sampled without this draw writing depth/stencil, after an earlier draw in the same pass wrote it:
                 // ending the pass flushes those depth writes behind begin_pass's barrier, and the new pass has no depth
-                // writer (no feedback loop, and no full-screen D32S8 copy on tile GPUs). Mali only by default (Turnip's
-                // in-place reads are measured without it); LARECOMP_FEEDBACK_DEPTH_COPY=1: off, LARECOMP_FEEDBACK_DEPTH_BREAK=1:
-                // on any GPU.
+                // writer (no feedback loop, and no full-screen D32S8 copy on tile GPUs). p18: enabled on both Mali and
+                // Turnip by default (LARECOMP_FEEDBACK_DEPTH_COPY=1 forces copy, LARECOMP_FEEDBACK_DEPTH_BREAK=0 disables).
                 static int dcopy = -1;
-                if (dcopy < 0)
-                    dcopy = getenv("LARECOMP_FEEDBACK_DEPTH_COPY") != NULL ||
-                            (g_vk.props.vendorID != 0x13B5 && !getenv("LARECOMP_FEEDBACK_DEPTH_BREAK"));
+                if (dcopy < 0) {
+                    extern bool vk_driver_is_turnip(void);
+                    bool dbreak = heap_fb_depth_break_on(g_vk.props.vendorID == 0x13B5, vk_driver_is_turnip(),
+                                                         getenv("LARECOMP_FEEDBACK_DEPTH_COPY"),
+                                                         getenv("LARECOMP_FEEDBACK_DEPTH_BREAK"));
+                    dcopy = dbreak ? 0 : 1;
+                }
                 if (!g_inplace_copy && !dcopy && bit == (1u << 8) && !(draw_written & bit) && AB("copy") != 1 && AB("dcopy") != 1) {
-                    if (in_pass && !st.rt_dirty && (pass_written & bit) && AB("fbnobreak") != 1) st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
+                    if (in_pass && !st.rt_dirty && (pass_written & bit) && AB("fbnobreak") != 1)
+                        st.rt_dirty = true, pass_fb_break_only = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
                     stat_feedback_reads++;
                     continue;
                 }
@@ -8016,24 +8198,31 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written, uint64_t rt_bloo
                     if (!large_counted) large_counted = true, snap_large_count(&snap);
                 }
                 if (!g_inplace_copy && !fresh && bit && bit < 1u << 8 && AB("copy") != 1) {
+                    static int inpass_fb = -1;
+                    if (inpass_fb < 0) inpass_fb = heap_fb_inpass_barrier_env_on(getenv("LARECOMP_FEEDBACK_INPASS_BARRIER")) ? 1 : 0;
+                    extern bool vk_driver_is_turnip(void);
+                    bool inpass_ok = heap_fb_inpass_barrier_allow(inpass_fb != 0, g_vk.dyn_render, g_vk.dyn_render_local_read,
+                                                                  g_vk.sync2, vk_driver_is_turnip(), bit, draw_written, pass_written);
                     int si = -1;
                     for (int k = 0; k < 8; k++) if (snap_tex[k] == t) si = k;
                     if (sg == 1 && ((fa_mask >> i) & 1)) inplace_att_due = true;  // (the variant reads it in the pass)
                     else if (in_pass && !st.rt_dirty && (pass_written & bit) && (pass_att_used & bit) && si >= 0 && snap_ok[si] &&
-                             AB("fbnobreak") != 1)
-                        // (a read the snapshot would let through, after input attachment draws of this pass wrote the
-                        // target without ending it: memory doesn't have their writes - the pass ends)
-                        st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
+                             !inpass_ok && AB("fbnobreak") != 1)
+                        // (a non-local/read-only draw after input-attachment or in-pass-barrier draws of this pass wrote the
+                        // target without ending it: memory doesn't have their writes - end the pass so Ultrahand/glow/water see it)
+                        st.rt_dirty = true, pass_fb_break_only = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
                     if (si < 0 || !snap_ok[si]) {
-                        // (LARECOMP_AB=<frames>:fbbar, a measurement: a barrier per region inside the pass - its
-                        // self-dependency's - instead of ending it; the sampled read stays undefined, what the barrier
-                        // costs a tile GPU is the point: the price of reading the target as an input attachment)
+                        // p18: On Turnip with VK_KHR_dynamic_rendering_local_read, self-feedback color read-modify-write
+                        // draws ((draw_written & bit) != 0, e.g. shrine/terrain decals) use an in-pass BY_REGION barrier
+                        // instead of ending/reopening vkCmdBeginRendering (~53,660 breaks/2s -> ~0), while read-only color
+                        // passes (!(draw_written & bit), e.g. Ultrahand outline/picking/glow/water) still end the pass once
+                        // for 100% cross-tile visibility.
                         if (in_pass && !st.rt_dirty && (pass_written & bit) && AB("fbnobreak") != 1) {
                             if (sg == 1 && ((fa_mask >> i) & 1)) inplace_att_due = true;  // (the variant reads it in the pass)
-                            else if (AB("fbbar") == 1) inplace_bar_due = true;
-                            else st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
+                            else if (AB("fbbar") == 1 || inpass_ok) inplace_bar_due = true, inplace_bar_mask |= bit;
+                            else st.rt_dirty = true, pass_fb_break_only = true, stat_inplace_breaks++, prof_dirty[0]++, break_note(bit, t, fb_draw_count, g_cur_fs_hash);
                         }
-                        if (si < 0) { static int rr; si = rr++ & 7; snap_tex[si] = t; }
+                        if (si < 0) { static uint32_t rr; si = heap_fb_pick_snap_slot(snap_ok, &rr); snap_tex[si] = t; }
                         snap_ok[si] = true, snap_any = true;
                         snap_fb_dirty[si] = false;
                     }
@@ -8102,11 +8291,12 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written, uint64_t rt_bloo
             feedback_tex[nfeedback] = t;
             feedback_snap[nfeedback] = dst;
             feedback_view[nfeedback++] = vk_image_view(dst, VK_IMAGE_VIEW_TYPE_2D, src->format, 0, 1, 0, 1, id, sa);
-            if (si < 0) { static int rr; si = rr++ & 7; snap_tex[si] = t; }
+            if (si < 0) { static uint32_t rr; si = heap_fb_pick_snap_slot(snap_ok, &rr); snap_tex[si] = t; }
             snap_ok[si] = true, snap_any = true;
             snap_fb_dirty[si] = false;
             if (in_pass && !st.rt_dirty) prof_dirty[1]++;
             st.rt_dirty = true;
+            pass_fb_break_only = false;
         }
 }
 
@@ -11785,6 +11975,39 @@ static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it
     return true;
 }
 
+// p18: Reclaim idle device-local vertex/index cache entries under MemAvailable pressure, reload, or hard OOM.
+static void vc_trim_idle(uint64_t done, uint64_t now, uint64_t idle_frames, uint64_t target_bytes) {
+    if (!vc_bytes || vc_bytes <= target_bytes) {
+        if (vc_ndead) vc_free_dead(false);
+        return;
+    }
+    uint64_t pend = vk_pending_seq();
+    int dropped = 0;
+    for (int i = 0; i < VC_TAB && vc_bytes > target_bytes; i++) {
+        VcEnt *e = &vc_tab[i];
+        if (!e->buf || e->used_seq >= pend || e->used_seq > done) continue;
+        if (idle_frames && now >= e->frame && now - e->frame < idle_frames) continue;
+        if (vc_drop(e)) dropped++;
+    }
+    if (dropped || vc_ndead) vc_free_dead(false);
+}
+
+// p18: Exec-side hard-OOM reclamation (called by textures.c / new_chunk / snapshot_image / vk_readback on OOM).
+// deep_sync waits strictly on already-submitted submit_seq (never pending_seq -> deadlock-free mid-command-buffer).
+void vk_exec_oom_reclaim(bool deep_sync) {
+    if (deep_sync) {
+        uint64_t sub_s = submit_seq;
+        if (sub_s > vk_completed_seq()) vk_wait_seq(sub_s);
+    }
+    uint64_t done = vk_completed_seq();
+    uint64_t now = renderer_present_count();
+    vk_snaps_trim_pressure(done, 0ull);
+    ring_trim_idle(done, now + 1000000ull);
+    vc_trim_idle(done, now, deep_sync ? 2ull : 30ull, 0ull);
+    atomic_store_explicit(&pipe_oom, 1, memory_order_relaxed);
+    vk_collect_dead();
+}
+
 // The page tables (vc_page_gen / vc_page_gpu) exist whenever the OS gives write tracking: the vertex cache and the
 // texture upload checks (vk_pages_changed) share them. Each write tracking query resets the OS bits, so every query
 // stamps the pages it saw written with a new generation, and each user compares against the generation it last saw.
@@ -12452,6 +12675,7 @@ void vk_exec_reset(void) {
     ev_head = ev_tail = 0;
     pthread_mutex_unlock(&cq_lock);
     g_inplace_copy = -1;  // (the next boot reads the setting again: resolve_feedback)
+    pass_fb_break_only = false;
 #ifdef __ANDROID__
     gmem_placed = gmem_file = false;
     atomic_store_explicit(&g_heap_place_done, false, memory_order_relaxed);
@@ -14393,7 +14617,7 @@ static void draw_(CmdRec *r, bool indexed) {
     scene_up.t = NULL;
     if (__builtin_expect(r->x[2] <= 6 && cur_rt0_group == RS_OUT && pr->fi->ntex > 0, 0))
         scene_upscale(pr, r);
-    if (__builtin_expect(nsnaps != 0, 0)) {
+    if (__builtin_expect(snap_any, 0)) {
         snap_reason = "draw-depthwrite";
         if (st.rt.depth && st.ds[0] && st.ds[1]) {
             bool fb = false;
@@ -14405,8 +14629,8 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     if (in_pass && !st.rt_dirty && (draw_w & pass_detached))  // (a color target left out of the pass: det_tab learns it)
         det_note(pass_key, (uint8_t)(draw_w & 0xFF)), stat_det_miss++;
-    if (in_pass && (draw_w & pass_dup_null)) st.rt_dirty = true, prof_dirty[2]++;  // (writes a slot begin_pass left unbound)
-    if (__builtin_expect(nsnaps != 0, 0)) {
+    if (in_pass && (draw_w & pass_dup_null)) st.rt_dirty = true, pass_fb_break_only = false, prof_dirty[2]++;  // (writes a slot begin_pass left unbound)
+    if (__builtin_expect(snap_any, 0)) {
         snap_reason = "draw-colorwrite";
         for (int i = 0; i < st.rt.ncolor; i++) {
             if ((draw_w >> i) & 1) {
@@ -14421,7 +14645,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (in_pass && pass_noatt) {
         uint32_t nw, nh;
         noatt_dims(&nw, &nh);
-        if (nw > pass_w || nh > pass_h) st.rt_dirty = true;
+        if (nw > pass_w || nh > pass_h) st.rt_dirty = true, pass_fb_break_only = false;
     }
 #ifdef __ANDROID__
     if (gcopy_mode && (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))
@@ -14429,7 +14653,7 @@ static void draw_(CmdRec *r, bool indexed) {
 #endif
     {   // (depth the pass only reads: depth_none_on) a draw writing depth into a pass that won't store it ends it first
         bool writes_depth = st.ds[0] && st.ds[1];
-        if (in_pass && pass_dnone && writes_depth) st.rt_dirty = true, stat_dnone_split++, dnone_note_split(st.rt.depth);
+        if (in_pass && pass_dnone && writes_depth) st.rt_dirty = true, pass_fb_break_only = false, stat_dnone_split++, dnone_note_split(st.rt.depth);
         pass_open_dw = writes_depth;
         // (pass barriers held to fragment work: a vertex stage reading textures or memory another pass or dispatch may
         // have just written begins its pass behind a full barrier - ending one held to fragment work)
@@ -14443,7 +14667,7 @@ static void draw_(CmdRec *r, bool indexed) {
             if (vs_haz) {
                 uint64_t dk = (in_pass && !st.rt_dirty) ? pass_key : det_key();
                 if (dk && vs_haz_narrow_on()) det_note_vs(dk);
-                if (in_pass && pass_frag_only && !st.rt_dirty) st.rt_dirty = true, stat_frag_restarts++;
+                if (in_pass && pass_frag_only && !st.rt_dirty) st.rt_dirty = true, pass_fb_break_only = false, stat_frag_restarts++;
                 pass_vs_reads_next = true;
             }
         }
@@ -14463,6 +14687,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 if (dk) det_note_reads_dirty(dk);
                 if (in_pass && pass_elided_barrier && !st.rt_dirty) {
                     st.rt_dirty = true;
+                    pass_fb_break_only = false;
                     pass_force_barrier_next = true;
                     stat_pass_bar_miss++;
                 }
@@ -14479,6 +14704,8 @@ static void draw_(CmdRec *r, bool indexed) {
         }
         if (inplace_att_due) {  // (LARECOMP_FEEDBACK_INPUT_ATT: resolve_feedback) the pass's writes to its targets, visible to the input attachment reads, per region
             inplace_att_due = false;
+    inplace_bar_due = false;
+    inplace_bar_mask = 0;
             if (in_pass && pr->fetch_n) {
                 rpMemBarrierFlags(vk_cmd_rp(), VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT);
@@ -14486,11 +14713,19 @@ static void draw_(CmdRec *r, bool indexed) {
                 stat_inplace_atts++;
             }
         }
-        if (inplace_bar_due) {  // (LARECOMP_AB=<frames>:fbbar: resolve_feedback)
+        if (inplace_bar_due) {  // (p18 VK_KHR_dynamic_rendering_local_read or LARECOMP_AB=<frames>:fbbar)
             inplace_bar_due = false;
+            uint32_t bm = inplace_bar_mask;
+            inplace_bar_mask = 0;
             if (in_pass) {
-                rpMemBarrierFlags(vk_cmd_rp(), VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT);
+                rpMemBarrierFlags(vk_cmd_rp(),
+                                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
+                                      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                  VK_DEPENDENCY_BY_REGION_BIT);
+                pass_att_used |= bm;
                 stat_inplace_bars++;
             }
         }
@@ -17018,6 +17253,7 @@ static void exec_list(uint64_t handle, int depth) {
             if (always || memcmp(&prev, &st.rt, sizeof prev)) {
                 if (in_pass && !st.rt_dirty) prof_dirty[3]++;
                 st.rt_dirty = true;
+                pass_fb_break_only = false;
                 g_rt_gen++;
                 g_dyn_state_gen++;
                 g_vp_sc_gen++;
@@ -17080,8 +17316,10 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_SET_DEPTH_CLAMP: if (st.depth_clamp != (r->x[0] != 0)) { mark_pipe_dirty(); st.depth_clamp = r->x[0] != 0; } break;
         case CMD_SET_COPY_STRIDES: break;  // (no longer recorded: each copy carries its strides)
         case CMD_CLEAR_COLOR: {
-            snap_reason = "clear-color"; snapshots_invalidate(NULL);
             int index = (int)r->x[0];
+            snap_reason = "clear-color";
+            if (index >= 0 && index < st.rt.ncolor && st.rt.color[index]) snapshots_invalidate(st.rt.color[index]);
+            else snapshots_invalidate(NULL);
             static long clears_from = -1;  // (LARECOMP_LOG_CLEARS=<from frame>)
             if (clears_from < 0) clears_from = getenv("LARECOMP_LOG_CLEARS") ? atol(getenv("LARECOMP_LOG_CLEARS")) : 0x7fffffffL;
             if ((long)renderer_present_count() >= clears_from && index < st.rt.ncolor && st.rt.color[index]) {
@@ -17115,7 +17353,7 @@ static void exec_list(uint64_t handle, int depth) {
             NvnTexture *t = (NvnTexture *)(uintptr_t)ct->tex;
             if (!t) break;
             heap_stage_dirty_mark_all(&g_stage_dirty);
-            snap_reason = "clear-texture"; snapshots_invalidate(NULL);
+            snap_reason = "clear-texture"; snapshots_invalidate(t);
             alias_before_write(t, 0, "clear");
             RtState saved = st.rt;
             int32_t sc[4];
@@ -17171,7 +17409,9 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_CLEAR_DEPTH_STENCIL:
-            snap_reason = "clear-depth"; snapshots_invalidate(NULL);
+            snap_reason = "clear-depth";
+            if (st.rt.depth) snapshots_invalidate(st.rt.depth);
+            else snapshots_invalidate(NULL);
             if (ct_on() && st.rt.depth)
                 LOG("[ct] clear-depth %p d%d s%d sc %d %d %d %d\n", (void *)st.rt.depth, r->x[0] != 0, r->x[2] != 0, st.scissor[0][0],
                     st.scissor[0][1], st.scissor[0][2], st.scissor[0][3]);
@@ -17245,7 +17485,9 @@ static void exec_list(uint64_t handle, int depth) {
             }
             break;
         }
-        case CMD_BARRIER: snapshots_flush_fb_dirty("barrier"); break;
+        case CMD_BARRIER:
+            if (heap_fb_barrier_flushes_dirty(r->x[0])) snapshots_flush_fb_dirty("barrier");
+            break;
         case CMD_FENCE_SYNC: {
             static int fence_flush = -1;
             if (fence_flush < 0) fence_flush = getenv("LARECOMP_FENCE_FLUSH") ? 1 : 0;
@@ -17524,6 +17766,25 @@ bool vk_tex_pinned(const NvnTexture *t) {
     for (int i = 0; i < 8; i++)
         if (snap_ok[i] && snap_tex[i] == t) return true;
     return false;
+}
+
+uint64_t vk_gpu_mem_bytes_cached(void) {
+    static uint64_t cached_frame = UINT64_MAX;
+    static uint64_t cached_bytes = 0;
+    uint64_t now = vk_frame_counter();
+    if (now == cached_frame) return cached_bytes;
+    if (!g_vk.vma) return 0ull;
+    VmaBudget bud[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(g_vk.vma, bud);
+    const VkPhysicalDeviceMemoryProperties *mp = NULL;
+    vmaGetMemoryProperties(g_vk.vma, &mp);
+    uint64_t vma_blk = 0;
+    if (mp) {
+        for (uint32_t i = 0; i < mp->memoryHeapCount; i++) vma_blk += bud[i].statistics.blockBytes;
+    }
+    cached_frame = now;
+    cached_bytes = vma_blk;
+    return vma_blk;
 }
 
 // What the Vulkan side holds, for the memory mappings log (platform/android.c): on a Mali the process's large mallocs
