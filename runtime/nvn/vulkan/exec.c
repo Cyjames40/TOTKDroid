@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include "../../platform/android_game_hooks.h"
 #include "../../platform/eco_cpu.h"
 #include "vc_coalesce.h"
 #endif
@@ -116,8 +117,16 @@ static uint64_t stat_upload_bytes;
 static uint64_t stat_vb_direct_bytes, stat_vb_vcache_bytes, stat_vc_refresh_bytes, stat_vb_ring_bytes, stat_ubo_ring_bytes, stat_ubo_direct_bytes;
 static uint64_t stat_async_skip_blended;
 static _Atomic bool g_reload_trim_pending;
+static _Atomic bool g_post_load_ring_trim_pending;
+static _Atomic int g_mem_trim_pending;
 static _Atomic bool g_sync_lag_live;
 void vk_note_reload_trim(void) { atomic_store_explicit(&g_reload_trim_pending, true, memory_order_release); }
+void vk_note_post_load_ring_trim(void) { atomic_store_explicit(&g_post_load_ring_trim_pending, true, memory_order_release); }
+void vk_note_mem_trim(int severity) {
+    int cur = atomic_load_explicit(&g_mem_trim_pending, memory_order_relaxed);
+    while (severity > cur && !atomic_compare_exchange_weak_explicit(&g_mem_trim_pending, &cur, severity,
+                                                                    memory_order_release, memory_order_relaxed)) {}
+}
 void vk_set_sync_lag_active(bool active) { atomic_store_explicit(&g_sync_lag_live, active, memory_order_relaxed); }
 bool vk_sync_lag_active(void) { return atomic_load_explicit(&g_sync_lag_live, memory_order_relaxed); }
 static void vk_snaps_trim_idle(uint64_t done, bool force_idle);
@@ -890,10 +899,11 @@ void vk_pace_frame(void) {
     // comfortable, the clocks stayed low and so did the mode)
     static int follow = -1;  // LARECOMP_ADPF_FOLLOW=1: the old target (the mode's own)
     if (follow < 0) follow = getenv("LARECOMP_ADPF_FOLLOW") != NULL;
-    {   // LARECOMP_ADPF_GPU=1 (a test): the GPU's time too (API 35+), so its governor would raise its clock for 60 fps
-        // as well. Accepted on the Snapdragon 8 Elite (2026-10-16) but nothing measurable changed: off by default.
-        static int no_gpu = -1;
-        if (no_gpu < 0) no_gpu = getenv("LARECOMP_ADPF_GPU") == NULL;
+    {   // p19 Android 15/16 (API 35+): report GPU duration via reportActualWorkDuration2 by default so PowerHAL
+        // coordinates CPU+GPU clocks like Game Hub (LARECOMP_ADPF_GPU=0 disables, =1 forces on any API with report2).
+        static int adpf_gpu_on = -1;
+        if (adpf_gpu_on < 0)
+            adpf_gpu_on = android_adpf_gpu_timing_env_on(getenv("LARECOMP_ADPF_GPU"), plat_api_level()) ? 1 : 0;
         static uint64_t last_busy;
         uint64_t total = gpu_busy_total, gpu = total - last_busy;
         last_busy = total;
@@ -926,8 +936,16 @@ void vk_pace_frame(void) {
                 if (n) plat_adpf_extra_threads(tids, n);
             }
         }
-        plat_frame_work_gpu((uint64_t)(hint_busy * 1e6), no_gpu ? 0 : gpu, follow && pace_slow ? 33333333ull : 16666667ull,
+        uint64_t adpf_target = follow && pace_slow ? 33333333ull : 16666667ull;
+        plat_frame_work_gpu((uint64_t)(hint_busy * 1e6), adpf_gpu_on ? gpu : 0, adpf_target,
                             (uint64_t)(game_busy * 1e6));
+        extern uint64_t framepace_period_ns(void);
+        uint64_t fp_per = framepace_period_ns();
+        if (fp_per > 0 && p > fp_per + fp_per / 8 && p < 100000000ull) {
+            bool gpu_hot = adpf_gpu_on && gpu > (fp_per / 2);
+            bool cpu_hot = (uint64_t)(hint_busy * 1e6) > (fp_per / 2) || !gpu_hot;
+            plat_adpf_notify_workload(false, cpu_hot, gpu_hot, "frame-miss");
+        }
     }
 #endif
 #ifdef __ANDROID__
@@ -1274,7 +1292,7 @@ static Sub *sub(void) {
             if (s->cur_pool == 0) s->overflow_idle_reuses++;
             else s->overflow_idle_reuses = 0;
             extern bool vk_low_ram(void);
-            if (heap_sub_overflow_pool_should_trim(vk_low_ram(), vk_placed_tight_ram(), s->npools, s->overflow_idle_reuses)) {
+            if (heap_sub_overflow_pool_should_trim(vk_low_ram(), vk_tight_ram_8gb(), s->npools, s->overflow_idle_reuses)) {
                 for (int i = 1; i < s->npools; i++) {
                     vkDestroyDescriptorPool(g_vk.dev, s->pools[i], NULL);
                     s->pools[i] = VK_NULL_HANDLE;
@@ -1698,30 +1716,48 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         if (log) LOG("[syncseq] t %.2f submitted seq %llu%s\n", SDL_GetTicksNS() / 1e6, (unsigned long long)submit_seq, signal ? " (present)" : "");
     }
     cur_sub = (cur_sub + 1) % SUBS;
+    ring_pending_sub_bytes = 0;
     stat_flushes++;
     cum_submits++;
     uint64_t ta = drvt_t0();
     bool reload_trim = atomic_exchange_explicit(&g_reload_trim_pending, false, memory_order_acq_rel);
+    bool post_load_ring_trim = atomic_exchange_explicit(&g_post_load_ring_trim_pending, false, memory_order_acq_rel);
+    int mem_trim_sev = atomic_exchange_explicit(&g_mem_trim_pending, 0, memory_order_acq_rel);
     if (reload_trim) {
         uint64_t done_r = vk_completed_seq();
         vk_collect_dead();
+        ring_trim_idle(done_r, renderer_present_count() + 1000000ull);  // p19: immediately reclaim loading/burst ring chunks
         vk_textures_reload_trim();
         vk_snaps_trim_idle(done_r, true);
         vc_trim_idle(done_r, renderer_present_count(), 120ull, 0ull);
+    } else if (post_load_ring_trim) {
+        uint64_t done_p = vk_completed_seq();
+        ring_trim_idle(done_p, renderer_present_count() + 1000000ull);  // p19: drop loading ring to steady keep=2 on world entry
+    }
+    if (mem_trim_sev > 0) {
+        uint64_t done_m = vk_completed_seq();
+        uint64_t now_m = renderer_present_count();
+        vk_collect_dead();
+        ring_trim_idle(done_m, now_m + 1000000ull);
+        vk_snaps_trim_pressure(done_m, mem_trim_sev >= 2 ? 0ull : (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
+        vc_trim_idle(done_m, now_m,
+                     mem_trim_sev >= 2 ? (uint64_t)HEAP_VC_TRIM_IDLE_CRIT_FRAMES : (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
+                     mem_trim_sev >= 2 ? (uint64_t)HEAP_VC_TRIM_CRIT_TARGET_BYTES : (vc_budget() / 2ull));
+        vk_textures_mem_trim(mem_trim_sev);
     }
     vk_collect_dead();
     uint64_t hk_frame = vk_frame_counter() + 1ull;
-    bool hk_due = reload_trim || hk_frame != hk_last_frame ||
+    bool hk_due = reload_trim || post_load_ring_trim || mem_trim_sev > 0 || hk_frame != hk_last_frame ||
                   wait != VK_NULL_HANDLE || signal != VK_NULL_HANDLE ||
                   atomic_load_explicit(&pipe_oom, memory_order_relaxed) != 0;
     if (hk_due) {
         hk_last_frame = hk_frame;
-        int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_placed_tight_ram(), vk_low_ram());
+        int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
         plat_crash_phase_set("ring_retire");
         ring_retire();
         plat_crash_phase_set("tex_evict");
         vk_textures_evict();
-        if (!reload_trim && (vk_placed_tight_ram() || mem_p > HEAP_MEM_PRESSURE_NONE)) {
+        if (!reload_trim && (vk_tight_ram_8gb() || mem_p > HEAP_MEM_PRESSURE_NONE)) {
             uint64_t done_hk = vk_completed_seq();
             if (mem_p >= HEAP_MEM_PRESSURE_CRIT) {
                 vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_CRIT_FRAMES);
@@ -1880,7 +1916,7 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
         if (s->cur_pool == s->npools) {
             if (s->npools == 16) FATAL("descriptor pools exhausted\n");
             bool vk_low_ram(void);
-            HeapDescPoolCaps caps = heap_desc_pool_caps(vk_low_ram(), vk_placed_tight_ram());
+            HeapDescPoolCaps caps = heap_desc_pool_caps(vk_low_ram(), vk_tight_ram_8gb());
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, caps.ubo},
                                             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, caps.sbuf},
                                             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, caps.cis},
@@ -1972,7 +2008,24 @@ bool vk_placed_tight_ram(void) {
     return false;
 #endif
 }
-static bool ring_placed_tight_ram(void) { return vk_placed_tight_ram(); }
+bool vk_tight_ram_8gb(void) {
+#ifdef __ANDROID__
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        long total_mb = 0;
+        vk_low_ram_auto(&total_mb);
+        uint64_t ram_b = total_mb > 0 ? ((uint64_t)total_mb << 20) : 0ull;
+        v = heap_tight_ram_8gb_env(ram_b, getenv("LARECOMP_TIGHT_8GB")) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+        if (v) LOG("[vk] unified <=8 GB tight-RAM caps: on (%ld MB; both GPU-Mem-On and GPU-Mem-Off)\n", total_mb);
+    }
+    return v != 0;
+#else
+    return false;
+#endif
+}
+static bool ring_placed_tight_ram(void) { return vk_tight_ram_8gb(); }
 static uint64_t ring_chunk_size(void) {
     static long env_mb = -1;
     if (env_mb < 0) {
@@ -1997,10 +2050,19 @@ static uint64_t ring_idle_frames(void) {
     }
     return heap_ring_idle_frames(vk_low_ram(), ring_placed_tight_ram(), env_idle);
 }
+static int ring_max_chunks(int mem_p) {
+    static long env_max_mb = -1;
+    if (env_max_mb < 0) {
+        const char *e = getenv("LARECOMP_RING_MAX_MB");
+        env_max_mb = e && *e ? atol(e) : 0L;
+    }
+    return heap_ring_max_chunks_p19(vk_low_ram() || ring_placed_tight_ram(), vk_in_world(), mem_p, env_max_mb, CHUNK_SIZE);
+}
 typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame, gen, frame_pin; } Chunk;  // frame: last picked
 static Chunk *chunks;
 static int nchunks, active = -1;
 static uint64_t ring_retire_last_frame;
+static uint64_t ring_pending_sub_bytes;  // p19: transient ring bytes allocated in current unsubmitted batch (safe flush trigger)
 static uint64_t ring_active_gen = 1;  // bumped whenever active chunk rotates/resets (guards cross-submission span reuse)
 static uint64_t ring_chunk_gen = 1;   // unique monotonic generation per chunk activation (guards same-frame gcopy spans)
 static uint32_t g_ring_inval_gen = 1; // bumped whenever a ring chunk is destroyed (guards cross-submit ds_set_cache)
@@ -2141,10 +2203,13 @@ static void ring_trim_idle(uint64_t done, uint64_t now) {
     bool tight = vk_low_ram() || ring_placed_tight_ram();
     uint64_t idle = ring_idle_frames();
     uint64_t cur_frame = ring_cur_frame_id();
+    bool in_w = vk_in_world();
+    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
     bool freed_any = false;
     for (int i = nchunks - 1; i >= 0; i--) {
         if (heap_ring_chunk_pinned_for_frame(chunks[i].frame_pin, cur_frame)) continue;
-        uint64_t eff_idle = heap_ring_effective_idle_frames(nchunks, keep, idle, tight);
+        uint64_t eff_idle = heap_ring_effective_idle_frames_p19(nchunks, keep, idle, tight, in_w, mem_p,
+                                                                chunks[i].size, csize);
         if (!heap_ring_should_retire_chunk(nchunks, keep, chunks[i].size, csize, i == active,
                                            chunks[i].seq, done, chunks[i].frame, now, eff_idle))
             continue;
@@ -2173,7 +2238,7 @@ static void ring_retire(void) {
         if (chunks[i].size > csize) need = true;
     if (!need) return;
     uint64_t now = renderer_present_count();
-    uint64_t check_interval = over_keep ? 15ull : 30ull;
+    uint64_t check_interval = over_keep ? (uint64_t)HEAP_RING_RETIRE_POLL_OVERFLOW_FRAMES : 30ull;
     if (now >= ring_retire_last_frame && now - ring_retire_last_frame < check_interval) return;
     ring_retire_last_frame = now;
     uint64_t done = vk_completed_seq();
@@ -2227,6 +2292,7 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
             c->used = off + size;
             c->seq = pending;
             stat_upload_bytes += size;
+            ring_pending_sub_bytes += size;
             return (VkSpan){c->buf, off, c->ptr + off};
         }
     }
@@ -2241,14 +2307,35 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     uint64_t csize = CHUNK_SIZE;
     int keep = RING_KEEP;
     ring_trim_idle(done, now);
+    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
+    int max_c = ring_max_chunks(mem_p);
     int pick = -1;
     if (nchunks <= 64) {
-        uint64_t csizes[64], cseqs[64];
+        uint64_t csizes[64], cseqs[64], cframes[64];
+        bool cpinned[64];
         for (int i = 0; i < nchunks; i++) {
+            cpinned[i] = heap_ring_chunk_pinned_for_frame(chunks[i].frame_pin, cur_frame);
             csizes[i] = chunks[i].size;
-            cseqs[i] = heap_ring_chunk_pinned_for_frame(chunks[i].frame_pin, cur_frame) ? UINT64_MAX : chunks[i].seq;
+            cseqs[i] = cpinned[i] ? UINT64_MAX : chunks[i].seq;
+            cframes[i] = chunks[i].frame;
         }
-        pick = heap_ring_pick_chunk(nchunks, active, keep, size, csize, done, csizes, cseqs);
+        // p19 MRU chunk pick: bounce steady gameplay on the 2 hottest chunks so overflow chunks stay cold and retire.
+        pick = heap_ring_pick_chunk_mru(nchunks, active, keep, max_c, size, csize, done, csizes, cseqs, cframes);
+        // p19 48 MB (3-chunk) loading-ring cap: wait on oldest already-submitted non-pinned chunk before allocating
+        // chunk 4+ (allowing chunk 4 ONLY when a single contiguous allocation exceeds csize or no submitted chunk exists).
+        if (pick < 0 && max_c > 0 && nchunks >= max_c && size <= csize) {
+            uint64_t raw_seqs[64];
+            for (int i = 0; i < nchunks; i++) raw_seqs[i] = chunks[i].seq;
+            int wait_i = heap_ring_pick_wait_chunk(nchunks, active, size, submit_seq, csizes, raw_seqs, cpinned);
+            if (wait_i >= 0) {
+                vk_wait_seq(chunks[wait_i].seq);
+                done = vk_completed_seq();
+#ifdef __ANDROID__
+                gcopy_retire(done);
+#endif
+                pick = wait_i;
+            }
+        }
     } else {
         for (int i = 0; i < nchunks; i++)
             if (i != active && !heap_ring_chunk_pinned_for_frame(chunks[i].frame_pin, cur_frame) &&
@@ -2266,6 +2353,7 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     chunks[pick].gen = ring_chunk_gen;
     chunks[pick].frame_pin = 0;
     stat_upload_bytes += size;
+    ring_pending_sub_bytes += size;
     return (VkSpan){chunks[pick].buf, 0, chunks[pick].ptr};
 }
 
@@ -2286,7 +2374,7 @@ VkSpan vk_readback(uint64_t size) {
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                                       .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
                                                VMA_ALLOCATION_CREATE_MAPPED_BIT |
-                                               ((vk_low_ram() || vk_placed_tight_ram())
+                                               ((vk_low_ram() || vk_tight_ram_8gb())
                                                     ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT
                                                     : 0)};
         VmaAllocationInfo info;
@@ -3825,17 +3913,17 @@ const char *renderer_stats(void) {
         extern int vk_texture_count(void);
         size_t n = strlen(stats_text);
         snprintf(stats_text + n, sizeof stats_text - n, ", gpu mem %.0fMB, %d textures", (double)used / 1048576.0, vk_texture_count());
-        if (vk_low_ram() || vk_placed_tight_ram()) {  // (their guest bytes: in RAM or swap next to the images, unless discarded - textures.c)
+        if (vk_low_ram() || vk_tight_ram_8gb()) {  // (their guest bytes: in RAM or swap next to the images, unless discarded - textures.c)
             extern uint64_t vk_texture_guest_bytes(uint64_t *discarded);
             uint64_t disc = 0, g = vk_texture_guest_bytes(&disc);
             n = strlen(stats_text);
             snprintf(stats_text + n, sizeof stats_text - n, " (guest %.0fMB, discarded %.0fMB)", g / 1048576.0, disc / 1048576.0);
             static int calls;
-            if ((vk_low_ram() || vk_placed_tight_ram()) && calls++ % 10 == 5) {  // (what the GPU memory holds, every ~20 s)
+            if ((vk_low_ram() || vk_tight_ram_8gb()) && calls++ % 10 == 5) {  // (what the GPU memory holds, every ~20 s)
                 extern int vk_live_counts(char *out, int cap);
                 char vk[768] = "";
                 vk_live_counts(vk, sizeof vk);
-                LOG("[vk] %s: %s\n", vk_low_ram() ? "low RAM" : "placed-heap tight RAM", vk);
+                LOG("[vk] %s: %s\n", vk_low_ram() ? "low RAM" : vk_placed_tight_ram() ? "placed-heap tight RAM" : "unified <=8GB tight RAM", vk);
             }
         }
     }
@@ -4261,15 +4349,15 @@ static void wb_queue(NvnTexture *t, uint32_t lv) {
     }
     if (!wb_buf) {
         const char *wb_env = getenv("LARECOMP_WB_MB");
-        wb_big_slots = heap_wb_big_slots(vk_placed_tight_ram(), wb_env);
+        wb_big_slots = heap_wb_big_slots(vk_tight_ram_8gb(), wb_env);
         wb_med_bytes = (WB_MAX < (uint64_t)HEAP_WB_MED_SLOT_BYTES && (uint64_t)HEAP_WB_MED_SLOT_BYTES < WB_SLOT)
                            ? (uint64_t)HEAP_WB_MED_SLOT_BYTES
                            : 0ull;
-        wb_med_slots = wb_med_bytes ? HEAP_WB_MED_SLOTS_DEFAULT : 0;
+        wb_med_slots = wb_med_bytes ? heap_wb_med_slots(vk_tight_ram_8gb()) : 0;
         wb_large_bytes = (wb_med_bytes < (uint64_t)HEAP_WB_LARGE_SLOT_BYTES && (uint64_t)HEAP_WB_LARGE_SLOT_BYTES < WB_SLOT)
                              ? (uint64_t)HEAP_WB_LARGE_SLOT_BYTES
                              : 0ull;
-        wb_large_slots = wb_large_bytes ? heap_wb_large_slots(vk_placed_tight_ram()) : 0;
+        wb_large_slots = wb_large_bytes ? heap_wb_large_slots(vk_tight_ram_8gb()) : 0;
         wb_med_base_off = (uint64_t)WB_MAX * (uint64_t)WB_SMALL;
         wb_large_base_off = wb_med_base_off + wb_med_bytes * (uint64_t)wb_med_slots;
         wb_big_base_off = wb_large_base_off + wb_large_bytes * (uint64_t)wb_large_slots;
@@ -4277,7 +4365,7 @@ static void wb_queue(NvnTexture *t, uint32_t lv) {
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                  .size = wb_bytes,
                                  .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-        bool wb_ded = vk_low_ram() || vk_placed_tight_ram();
+        bool wb_ded = vk_low_ram() || vk_tight_ram_8gb();
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                                       .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
                                                VMA_ALLOCATION_CREATE_MAPPED_BIT |
@@ -4285,11 +4373,11 @@ static void wb_queue(NvnTexture *t, uint32_t lv) {
         VmaAllocationInfo info;
         VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &wb_buf, &wb_mem, &info));
         wb_ptr = info.pMappedData;
-        LOG("[vk] write-back buffer: %d small + %d med (%llu KB) + %d large (%llu KB) + %d big slots (%llu MB%s)\n",
+        LOG("[vk] write-back buffer: %d small + %d med (%llu KB) + %d large (%llu KB) + %d big slots (%.1f MB%s)\n",
             WB_SMALL, wb_med_slots, (unsigned long long)(wb_med_bytes >> 10),
             wb_large_slots, (unsigned long long)(wb_large_bytes >> 10), wb_big_slots,
-            (unsigned long long)(wb_bytes >> 20),
-            wb_env && *wb_env ? ", LARECOMP_WB_MB" : vk_placed_tight_ram() ? ", placed-heap tight RAM" : "");
+            (double)wb_bytes / 1048576.0,
+            wb_env && *wb_env ? ", LARECOMP_WB_MB" : vk_tight_ram_8gb() ? ", <=8GB tight RAM" : "");
     }
     // p17 4-tier slot selection: small (<= 4 KB), med (<= 64 KB), large (<= 320 KB: 260x260 terrain tiles), big (<= 1 MB).
     uint32_t lvw = t->width >> lv ? t->width >> lv : 1, lvh = t->height >> lv ? t->height >> lv : 1;
@@ -4959,7 +5047,7 @@ static void begin_pass(void) {
         static long chunk = -1;
         if (chunk < 0) {
             extern bool vk_driver_is_qualcomm(void);
-            chunk = heap_vk_coalesce_chunk_us(vk_driver_is_qualcomm(), vk_low_ram(), vk_placed_tight_ram(),
+            chunk = heap_vk_coalesce_chunk_us(vk_driver_is_qualcomm(), vk_low_ram(), vk_tight_ram_8gb(),
                                               vk_coalesce_enabled(), getenv("LARECOMP_VK_CHUNK_US"));
         }
         extern int vk_ab(const char *what);
@@ -6776,7 +6864,7 @@ static int pipe_keep(void) {
         long total_mb = 0;
         vk_low_ram_auto(&total_mb);
         pipe_keep_val = heap_pipe_keep_limit(g_vk.props.vendorID == 0x13B5, g_vk.props.vendorID == 0x5143,
-                                             vk_low_ram(), vk_placed_tight_ram(), total_mb, e);
+                                             vk_low_ram(), vk_tight_ram_8gb(), total_mb, e);
         if (pipe_keep_val > 0) LOG("[vk] pipelines kept: at most %d (the least recently used ones destroyed)\n", pipe_keep_val);
     }
     return pipe_keep_val;
@@ -6793,7 +6881,7 @@ static uint64_t pipe_evict_slice_frame;
 
 static void pipe_evict(void) {
     int keep = pipe_keep();
-    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_placed_tight_ram(), vk_low_ram());
+    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     bool oom = atomic_exchange(&pipe_oom, 0) != 0;  // (out of memory: now, uncapped, down to 3/4 of live)
     int approx = atomic_load_explicit(&live_gpipes, memory_order_relaxed);
@@ -6996,11 +7084,11 @@ static int prog_keep_val = -1;
 static int prog_keep(void) {
     if (prog_keep_val < 0) {
 #ifdef __ANDROID__
-        bool placed = gmem_placed_();
+        bool placed_or_8gb = gmem_placed_() || vk_tight_ram_8gb();
 #else
-        bool placed = false;
+        bool placed_or_8gb = false;
 #endif
-        prog_keep_val = heap_prog_keep_limit(pipe_keep(), placed, getenv("LARECOMP_PROG_KEEP"));
+        prog_keep_val = heap_prog_keep_limit(pipe_keep(), placed_or_8gb, getenv("LARECOMP_PROG_KEEP"));
         if (prog_keep_val > 0) LOG("[vk] programs kept: at most %d (the ones unused for minutes freed)\n", prog_keep_val);
     }
     return prog_keep_val;
@@ -7009,7 +7097,7 @@ static int prog_keep(void) {
 static void prog_evict(void) {
     static uint32_t next;
     int keep = prog_keep(), live = atomic_load(&live_programs);
-    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_placed_tight_ram(), vk_low_ram());
+    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     if (keep <= 0 || g_exec_s < next || live <= keep) return;
     next = g_exec_s + (mem_p >= HEAP_MEM_PRESSURE_WARN ? 5u : 10u);  // (faster under MemAvailable pressure)
@@ -7566,7 +7654,7 @@ static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
                                 .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
         uint64_t est = (uint64_t)src->width * src->height * 4ull * nl * (src->samples ? src->samples : 1u);
         if (nm > 1) est += est / 3u;
-        bool ded = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est);
+        bool ded = heap_tex_dedicated_alloc(vk_low_ram(), vk_tight_ram_8gb(), est);
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                       .flags = ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
         VmaAllocationInfo sinfo = {0};
@@ -8368,7 +8456,7 @@ static void resolve_band(Prog *pr) {
                                     .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                     .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
             uint64_t est = (uint64_t)s->width * s->height * 4ull;
-            bool ded = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_placed_tight_ram(), true, est);
+            bool ded = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_tight_ram_8gb(), true, est);
             VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                           .flags = ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
             if (vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL) != VK_SUCCESS) { d->image = VK_NULL_HANDLE; return; }
@@ -12248,11 +12336,11 @@ static bool vcache_lookup_ex(uint64_t addr, uint64_t size, uint64_t probe_addr, 
         e = &vc_tab[free_slot];
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = hi - lo,
                                  .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-        bool vc_ded = heap_vc_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), hi - lo);
+        bool vc_ded = heap_vc_dedicated_alloc(vk_low_ram(), vk_tight_ram_8gb(), hi - lo);
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                       .flags = vc_ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
-        if (!vc_ded && (vk_low_ram() || vk_placed_tight_ram())) {
-            // Isolate small (< 256 KB) vcache buffers into their own 4 MB VMA pool so long-lived vertex/index
+        if (!vc_ded && (vk_low_ram() || vk_tight_ram_8gb())) {
+            // Isolate small (< 256 KB) vcache buffers into their own 2 MB VMA pool so long-lived vertex/index
             // buffers never share VkDeviceMemory slabs with evictable VkImage textures.
             if (!vc_vma_pool_tried) {
                 vc_vma_pool_tried = true;
@@ -12261,7 +12349,7 @@ static bool vcache_lookup_ex(uint64_t addr, uint64_t size, uint64_t probe_addr, 
                     const char *blk_env = getenv("LARECOMP_VMA_BLOCK_MB");
                     VmaPoolCreateInfo pci = {
                         .memoryTypeIndex = mem_type,
-                        .blockSize = heap_vma_block_size_bytes(vk_low_ram(), vk_placed_tight_ram(),
+                        .blockSize = heap_vma_block_size_bytes(vk_low_ram(), vk_tight_ram_8gb(),
                                                                blk_env ? atol(blk_env) : 0L),
                     };
                     if (vmaCreatePool(g_vk.vma, &pci, &vc_vma_pool) != VK_SUCCESS) vc_vma_pool = NULL;
@@ -12620,6 +12708,7 @@ void vk_exec_reset(void) {
     ring_chunk_gen++;
     if (!ring_chunk_gen) ring_chunk_gen = 1;
     g_ring_inval_gen++;
+    ring_pending_sub_bytes = 0;
     cbpatch_dedupe_reset(&g_cbpatch_dedupe);
     cbwin_cache_drop();
 #ifdef __ANDROID__
@@ -12680,6 +12769,8 @@ void vk_exec_reset(void) {
     gmem_placed = gmem_file = false;
     atomic_store_explicit(&g_heap_place_done, false, memory_order_relaxed);
     atomic_store_explicit(&g_reload_trim_pending, false, memory_order_relaxed);
+    atomic_store_explicit(&g_post_load_ring_trim_pending, false, memory_order_relaxed);
+    atomic_store_explicit(&g_mem_trim_pending, 0, memory_order_relaxed);
     atomic_store_explicit(&g_sync_lag_live, false, memory_order_relaxed);
     gmem_alias_vcache = false;
     ring_retire_last_frame = 0;
@@ -16583,7 +16674,7 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
         uint64_t est = (uint64_t)w * h * 4ull;
-        bool ded = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est);
+        bool ded = heap_tex_dedicated_alloc(vk_low_ram(), vk_tight_ram_8gb(), est);
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                       .flags = ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
@@ -16612,7 +16703,7 @@ static VkImageView smaa_lut(int i) {
                                 .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
         uint64_t est = (uint64_t)w * h * bpp;
-        bool ded = heap_tex_dedicated_alloc(vk_low_ram(), vk_placed_tight_ram(), est);
+        bool ded = heap_tex_dedicated_alloc(vk_low_ram(), vk_tight_ram_8gb(), est);
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                       .flags = ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
@@ -17036,7 +17127,7 @@ static void split_long_pass(void) {
     static long split = -1;
     if (split < 0) {
         extern bool vk_driver_is_qualcomm(void);
-        split = heap_vk_coalesce_split_us(vk_driver_is_qualcomm(), vk_low_ram(), vk_placed_tight_ram(),
+        split = heap_vk_coalesce_split_us(vk_driver_is_qualcomm(), vk_low_ram(), vk_tight_ram_8gb(),
                                           vk_coalesce_enabled(), getenv("LARECOMP_VK_SPLIT_US"));
     }
     extern bool vk_async_on(void);
@@ -17727,12 +17818,15 @@ void backend_execute(uint64_t handle) {
             static long coal_us = -1;
             if (coal_us < 0) {
                 extern bool vk_driver_is_qualcomm(void);
-                long ch = heap_vk_coalesce_chunk_us(vk_driver_is_qualcomm(), vk_low_ram(), vk_placed_tight_ram(),
+                long ch = heap_vk_coalesce_chunk_us(vk_driver_is_qualcomm(), vk_low_ram(), vk_tight_ram_8gb(),
                                                     true, getenv("LARECOMP_VK_CHUNK_US"));
                 coal_us = ch > 0 ? ch : 8000L;
             }
-            if (!subs[cur_sub].main_begun || !sub_main_start_ns ||
-                heap_vk_should_coalesce_list(true, sub_main_start_ns, SDL_GetTicksNS(), coal_us, sub_ops))
+            if ((vk_low_ram() || vk_tight_ram_8gb()) && ring_pending_sub_bytes >= CHUNK_SIZE) {
+                // p19 loading-ring cap: flush promptly once >= 16 MB uploaded in this batch so chunks stay submitted & reusable (< 48 MB).
+                flush_reason = VK_FLUSH_CHUNK;
+            } else if (!subs[cur_sub].main_begun || !sub_main_start_ns ||
+                       heap_vk_should_coalesce_list(true, sub_main_start_ns, SDL_GetTicksNS(), coal_us, sub_ops))
                 coalesce = true;
             else
                 flush_reason = VK_FLUSH_CHUNK;

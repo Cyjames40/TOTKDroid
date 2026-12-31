@@ -158,6 +158,11 @@ static unsigned beat_ctx, beat_buf_id;
 static uint64_t beat_va, beat_last, beat_count, beat_fail;
 static _Atomic int beat_wanted;  // (the game thread's policy: the render thread's submissions beat while it is set)
 static _Atomic long beat_period_ms = GPUFLOOR_BEAT_COOL_MS;  // p18: 8 ms cool, 10 ms warm/thermal-3 (unless env overrides)
+static _Atomic bool g_gpufloor_os_clamped;
+
+bool vk_gpu_floor_os_clamped(void) {
+    return atomic_load_explicit(&g_gpufloor_os_clamped, memory_order_relaxed);
+}
 
 static bool beat_enabled(void) {
     const char *e = getenv("LARECOMP_GPU_FLOOR_BEAT");
@@ -441,6 +446,7 @@ void vk_gpu_floor_frame(uint64_t frame) {
         clamp_st.clamp_start_beats = 0;
         clamp_st.clamp_samples = 0;
     }
+    atomic_store_explicit(&g_gpufloor_os_clamped, smart_on && mode == 2 && clamp_st.clock_clamped, memory_order_relaxed);
     bool auto_allow = !smart_on || gpufloor_smart_allow_auto(&smart);
     bool sust_gw_allow = smart_on && gpufloor_smart_allow_sustained_gw(&smart, temp_mc, tstat);
     bool severe_gw_allow = smart_on && gpufloor_smart_allow_severe_gw(&smart, temp_mc, tstat);

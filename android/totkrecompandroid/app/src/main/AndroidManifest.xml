@@ -39,6 +39,10 @@
         <!-- SDL hints (SDL_ENV.*): landscape only (SDL would allow any orientation for a resizable window) -->
         <meta-data android:name="SDL_ENV.SDL_ORIENTATIONS" android:value="LandscapeLeft LandscapeRight" />
 
+        <!-- Android 13-16 GameManager / Samsung Game Hub integration: declare native performance mode support
+             and opt out of opaque OEM resolution downscaling / FPS override interventions -->
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
+
         <!-- S2NSR / S2NFG on the NPU (S2nsrService): QNN's stub reaches the Hexagon DSP through the vendor's libcdsprpc.so,
              which an app targeting Android 12 or later may load only when it names it here; not required -->
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />

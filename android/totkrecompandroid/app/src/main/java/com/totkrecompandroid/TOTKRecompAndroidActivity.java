@@ -66,6 +66,10 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
     };
 
     private static native void nativeDeviceStats(float battTempC, float battPct, float watts, int thermal, float headroom);
+    private static native void nativeThermalStatus(int thermal);
+    private static native void nativeTrimMemory(int level);
+    private PowerManager.OnThermalStatusChangedListener thermalListener;
+    private static volatile int lastGameState = -1;
     // the start screen (runtime/ui/launcher.mm)
     private static native int nativeGameVersion(byte[] head);
     private static native void nativeImportLooking();  // (the picked folder is being searched: busy, and said so)
@@ -153,18 +157,114 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
         // SDL's own immersive full screen (no status / navigation bar, the camera cutout used): SDL's onCreate asks
         // for the windowed style, and keeps the bars hidden once its full screen mode is on
         setWindowStyle(true);
+        // Android 15/16 (API 35+): disable SurfaceFlinger 120 Hz touch refresh-rate boost so touch-control input
+        // does not trigger LTPO refresh switching / frame-pacing jitter during 30/60 fps play (LARECOMP_TOUCH_RATE_BOOST=1 keeps it).
+        if (android.os.Build.VERSION.SDK_INT >= 35) {
+            try {
+                String boost = Os.getenv("LARECOMP_TOUCH_RATE_BOOST");
+                if ((boost == null || boost.isEmpty() || "0".equals(boost)) && getWindow() != null) {
+                    getWindow().setFrameRateBoostOnTouchEnabled(false);
+                    Log.i(TAG, "Android 15/16: window touch frame-rate boost disabled for frame-pacing stability");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "setFrameRateBoostOnTouchEnabled: " + t);
+            }
+        }
+        // Android 13+ GameManager / Samsung Game Hub: log active Game Mode and announce initial loading state.
+        logGameMode();
+        setGameState(1);
+    }
+
+    private void logGameMode() {
+        if (android.os.Build.VERSION.SDK_INT < 31) return;
+        try {
+            android.app.GameManager gm = getSystemService(android.app.GameManager.class);
+            if (gm == null) return;
+            int mode = gm.getGameMode();
+            String name = mode == android.app.GameManager.GAME_MODE_PERFORMANCE ? "PERFORMANCE"
+                        : mode == android.app.GameManager.GAME_MODE_BATTERY ? "BATTERY"
+                        : mode == android.app.GameManager.GAME_MODE_STANDARD ? "STANDARD"
+                        : mode == 4 ? "CUSTOM" : "UNSUPPORTED(" + mode + ")";
+            Log.i(TAG, "GameManager active mode: " + name + " (API " + android.os.Build.VERSION.SDK_INT + ")");
+        } catch (Throwable t) {
+            Log.w(TAG, "GameManager mode query: " + t);
+        }
+    }
+
+    // Bridged from native (runtime/platform/android.c plat_set_game_state) on debounced state transitions only:
+    //   0 = MENU / INTERRUPTIBLE, 1 = LOADING (GAME_LOADING PowerHAL boost), 2 = GAMEPLAY_UNINTERRUPTIBLE.
+    public static void setGameState(int state) {
+        if (android.os.Build.VERSION.SDK_INT < 33 || state == lastGameState) return;
+        TOTKRecompAndroidActivity act = self;
+        if (act == null) return;
+        lastGameState = state;
+        try {
+            android.app.GameManager gm = act.getSystemService(android.app.GameManager.class);
+            if (gm == null) return;
+            android.app.GameState gs;
+            if (state == 1) {
+                gs = new android.app.GameState(true, android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE);
+            } else if (state == 2) {
+                gs = new android.app.GameState(false, android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE);
+            } else {
+                gs = new android.app.GameState(false, android.app.GameState.MODE_GAMEPLAY_INTERRUPTIBLE);
+            }
+            gm.setGameState(gs);
+        } catch (Throwable t) {
+            Log.w(TAG, "GameManager.setGameState(" + state + "): " + t);
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         stats.post(report);
+        try {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null && thermalListener == null) {
+                thermalListener = status -> {
+                    try {
+                        nativeThermalStatus(status);
+                    } catch (Throwable ignored) {
+                    }
+                };
+                pm.addThermalStatusListener(thermalListener);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "thermal listener register: " + t);
+        }
     }
 
     @Override
     protected void onPause() {
         stats.removeCallbacks(report);
+        if (thermalListener != null) {
+            try {
+                PowerManager pm = getSystemService(PowerManager.class);
+                if (pm != null) pm.removeThermalStatusListener(thermalListener);
+            } catch (Throwable ignored) {
+            }
+            thermalListener = null;
+        }
         super.onPause();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        try {
+            nativeTrimMemory(level);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        try {
+            nativeTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
+        } catch (Throwable ignored) {
+        }
     }
 
     // Battery temperature, charge and power draw, and Android's thermal state (runtime/platform/android.c).

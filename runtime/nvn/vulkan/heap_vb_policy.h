@@ -11,22 +11,23 @@
 #endif
 
 enum {
-    HEAP_VC_BUDGET_PLACED_8GB_MB = 64,    // p15: tight 64 MB vcache cap on <10 GB placed-heap (-32 MB GPU VMA; ref uploads ~0.0 MB on 89% of intervals)
+    HEAP_VC_BUDGET_PLACED_8GB_MB = 48,    // p19: unified 48 MB vcache cap on <=8 GB (down from 64 MB placed / 601 MB copy)
+    HEAP_VC_BUDGET_COPY_8GB_MB = 48,      // p19: unified 48 MB vcache cap on <=8 GB GPU-Mem-Off (prevents 114-601 MB climb)
     HEAP_VC_BUDGET_IMPORT_MB = 512,
     HEAP_VC_BUDGET_DEFAULT_MB = 768,
     HEAP_PLACED_LOW_RAM_THRESH_GB = 10,   // matches alias_memory.c (< 10 GB disables vk_vamm)
-    HEAP_PROG_KEEP_DEFAULT = 1000,        // legacy Mali / low-RAM copy-mode program cap
-    HEAP_PROG_KEEP_PLACED = 1200,         // p16: 1200 placed-heap program cap (90% gentle target -> 1080; stops p15's 7 program eviction waves)
+    HEAP_PROG_KEEP_DEFAULT = 1000,        // unified <=8 GB & low-RAM program cap (1000 in BOTH GPU-Mem-On & Off)
+    HEAP_PROG_KEEP_PLACED = 1000,         // p19: unified 1000 program cap on <=8 GB in BOTH GPU-Mem-On & Off
     HEAP_RING_CHUNK_DEFAULT_MB = 64,      // normal transient ring chunk size
-    HEAP_RING_CHUNK_TIGHT_MB = 16,        // transient ring chunk size on low-RAM or <10 GB GPU-placed heap (avoids +192 MB bursts)
+    HEAP_RING_CHUNK_TIGHT_MB = 16,        // transient ring chunk size on low-RAM or <=8 GB (avoids +192 MB bursts)
     HEAP_RING_KEEP_DEFAULT = 4,           // normal transient ring kept chunk count
-    HEAP_RING_KEEP_TIGHT = 2,             // kept chunk count on low-RAM or <10 GB GPU-placed heap (32 MB steady state vs 256 MB)
+    HEAP_RING_KEEP_TIGHT = 2,             // kept chunk count on low-RAM or <=8 GB (32 MB steady state vs 256 MB)
     HEAP_RING_IDLE_FRAMES_DEFAULT = 300,  // ~10 s at 30 fps
     HEAP_RING_IDLE_FRAMES_TIGHT = 150,    // ~5 s at 30 fps (~2.5 s at 60 fps menus) for oversized chunks
-    HEAP_RING_OVERFLOW_IDLE_FRAMES_TIGHT = 60, // p15: ~2 s at 30 fps fast-reclaim for chunk #3+ above keep=2
-    HEAP_VMA_BLOCK_TIGHT_MB = 2,          // p15/p16: 2 MB VMA blocks on low-RAM / <10 GB GPU-placed heap (without separate RT pool)
-    HEAP_TEX_BUDGET_PLACED_8GB_MB = 285,  // p16: 285 MB GPU texture/RT cap on <10 GB placed-heap (-45 MB vs p14; stops p15's emergency eviction storms)
-    HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~270 MB at 330 MB) to avoid cliff thrashing
+    HEAP_RING_OVERFLOW_IDLE_FRAMES_TIGHT = 45, // p19: 45f (~1.5 s at 30 fps) fast-reclaim for chunk #3+ above keep=2
+    HEAP_VMA_BLOCK_TIGHT_MB = 2,          // p15/p16: 2 MB VMA blocks on low-RAM / <=8 GB (without separate RT pool)
+    HEAP_TEX_BUDGET_PLACED_8GB_MB = 285,  // p16/p19: 285 MB GPU texture/RT cap on <=8 GB in BOTH GPU-Mem-On & Off
+    HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~233 MB at 285 MB)
     HEAP_TEX_EMERGENCY_OVER_MB = 16,      // live_bytes > budget + 16 MB uses emergency cooldown (or prealloc ceiling bypass when !low_yield)
     HEAP_TEX_PREALLOC_EVICT_MIN_BYTES = (4 << 20), // >= 4 MB texture/RT alloc while over budget triggers pre-alloc eviction
     HEAP_TEX_EVICT_COOLDOWN_FRAMES = 90,  // minimum frames between non-emergency general texture budget eviction passes
@@ -35,7 +36,7 @@ enum {
     HEAP_TEX_LOW_YIELD_MIN_BYTES = (4 << 20), // < 4 MB freed in an eviction pass triggers 90-frame low-yield backoff
     HEAP_TEX_EVICT_IDLE_FRAMES_DEFAULT = 150,  // ~5 s at 30 fps (~2.5 s at 60 fps menus) before normal general texture eviction
     HEAP_TEX_EMERGENCY_IDLE_FRAMES = 12,  // fallback emergency idle floor (still fence-completed & non-pinned) during Scope/Map spikes
-    HEAP_STALE_RT_IDLE_FRAMES_PLACED_8GB = 60, // ~2 s at 30 fps before trimming stale >4 MB menu/map/scope RTs on <10 GB placed-heap
+    HEAP_STALE_RT_IDLE_FRAMES_PLACED_8GB = 60, // ~2 s at 30 fps before trimming stale >4 MB menu/map/scope RTs on <=8 GB
     HEAP_STALE_UI_RT_MAX_BYTES = (4 << 20),    // <= 4 MB UI/blur RTs keep warm across D-pad weapon/shield quick-switches
     HEAP_STALE_UI_RT_IDLE_FRAMES = 300,        // ~10 s at 30 fps idle grace for <= 4 MB UI/blur RTs before stale RT trimming
     HEAP_RELOAD_RT_IDLE_FRAMES = 12,      // prompt stale-RT trim idle floor on [synclag] off save-reload transitions
@@ -46,16 +47,17 @@ enum {
     HEAP_TEX_HUGE_PARTIAL_MIN_BYTES = (8 << 20), // >= 8 MB CPU-backed textures (e.g. 5120x5120 fmt 0x49) use partial WriteTexels uploads
     HEAP_WB_SMALL_SLOTS = 256,                  // 256 x 4 KB = 1.0 MB small write-back slots
     HEAP_WB_MED_SLOT_BYTES = (64 << 10),        // 64 KB medium write-back slots (covers 8..64 KB terrain normal/height mips)
-    HEAP_WB_MED_SLOTS_DEFAULT = 96,             // 96 x 64 KB = 6.0 MB medium write-back tier
-    HEAP_WB_LARGE_SLOT_BYTES = (320 << 10),     // p17: 320 KB large write-back slots (covers 260x260 RG8=132 KB & 260x260 RGBA8/R32F=264 KB terrain tiles)
-    HEAP_WB_LARGE_SLOTS_TIGHT = 48,             // p17: 48 x 320 KB = 15.0 MB on <10 GB placed-heap (48+6=54 terrain tile slots vs p16's 21!)
-    HEAP_WB_LARGE_SLOTS_DEFAULT = 64,           // p17: 64 x 320 KB = 20.0 MB on 12 GB+ / non-placed
+    HEAP_WB_MED_SLOTS_TIGHT = 64,               // p19: 64 x 64 KB = 4.0 MB medium tier on <=8 GB (BOTH modes)
+    HEAP_WB_MED_SLOTS_DEFAULT = 96,             // 96 x 64 KB = 6.0 MB medium write-back tier on 12 GB+
+    HEAP_WB_LARGE_SLOT_BYTES = (320 << 10),     // p17/p19: 320 KB large write-back slots (covers 260x260 terrain tiles)
+    HEAP_WB_LARGE_SLOTS_TIGHT = 36,             // p19: 36 x 320 KB = 11.5 MB on <=8 GB (36+4=40 terrain tile slots; 20.5 MB total)
+    HEAP_WB_LARGE_SLOTS_DEFAULT = 64,           // p17: 64 x 320 KB = 20.0 MB on 12 GB+
     HEAP_WB_TIER_SMALL = 0,
     HEAP_WB_TIER_MED = 1,
     HEAP_WB_TIER_LARGE = 2,
     HEAP_WB_TIER_BIG = 3,
-    HEAP_WB_BIG_SLOTS_DEFAULT = 12,       // p17: 12 x 1 MB big slots (1 + 6 + 20 + 12 = 39.0 MB total, unchanged vs p16)
-    HEAP_WB_BIG_SLOTS_TIGHT = 6,          // p17: 6 x 1 MB big slots (1 + 6 + 15 + 6 = 28.0 MB total, exact same 28 MB as p16; +157% terrain tile headroom)
+    HEAP_WB_BIG_SLOTS_DEFAULT = 12,       // p17: 12 x 1 MB big slots (1 + 6 + 20 + 12 = 39.0 MB total on 12 GB+)
+    HEAP_WB_BIG_SLOTS_TIGHT = 4,          // p19: 4 x 1 MB big slots (1 + 4 + 11.5 + 4 = 20.5 MB total on <=8 GB in BOTH modes)
     HEAP_WB_BIG_SLOTS_MIN = 4,            // minimum tunable LARECOMP_WB_MB slots
     HEAP_WB_BIG_SLOTS_MAX = 64,           // maximum tunable LARECOMP_WB_MB slots
     HEAP_TEX_SMALL_ICON_MAX_DIM = 512,    // protect small offscreen 3D icon renders (e.g. fused weapon icons <= 512x512) from RT eviction
@@ -63,7 +65,7 @@ enum {
     HEAP_FONT_ATLAS_HEIGHT = 4096,        // TotK's primary dynamic CPU-written 2D R8 font glyph atlas height
     HEAP_FONT_ATLAS_SLICES = 16,          // 16 slices hashed in parallel on every bound frame
     HEAP_FONT_ATLAS_FULL_UPLOAD_MAX_BYTES = (8 << 20), // <= 8 MB guarded glyph atlases use full verified upload on change
-    HEAP_PIPE_KEEP_PLACED_8GB = 2000,     // p16: 2000 graphics pipeline cap on <10 GB placed-heap (cuts p15's 24+ 1600-cap eviction storms while staying leaner than 2400)
+    HEAP_PIPE_KEEP_PLACED_8GB = 1800,     // p19: unified 1800 graphics pipeline cap on <=8 GB in BOTH modes (stops GPU-Mem-Off 1500 thrash)
     HEAP_PIPE_KEEP_LOW_RAM = 1500,        // legacy non-placed low-RAM / non-Adreno graphics pipeline cap
     HEAP_PIPE_BURST_SLACK = 128,          // overshoot above pipe_keep that triggers immediate burst LRU pruning
     HEAP_PIPE_EVICT_SLICE_MAX = 32,       // max unused VkPipelines destroyed per frame during normal time-sliced pruning (0 = uncapped on OOM)
@@ -93,10 +95,22 @@ enum {
     HEAP_TEX_PAGEOUT_ZERO = 2,            // MADV_DONTNEED: zero pages (never permitted for ALIAS_BASE or placed HEAP_BASE)
 };
 
+// True on <= 8 GB class Android devices (< 10 GB total RAM, e.g. 6-8 GB phones reporting ~5.5-7.6 GB)
+// across BOTH GPU-Mem-On (placed-heap) and GPU-Mem-Off (copy) modes so Samsung Game Hub survives lmkd.
+static inline bool heap_tight_ram_8gb(uint64_t total_ram_bytes) {
+    return total_ram_bytes > 0 &&
+           total_ram_bytes < ((uint64_t)HEAP_PLACED_LOW_RAM_THRESH_GB << 30);
+}
+
+// Optional diagnostic override LARECOMP_TIGHT_8GB=0 (default 1 on < 10 GB devices).
+static inline bool heap_tight_ram_8gb_env(uint64_t total_ram_bytes, const char *env_val) {
+    if (env_val && *env_val) return atoi(env_val) != 0;
+    return heap_tight_ram_8gb(total_ram_bytes);
+}
+
 // True when a GPU-placed guest heap (~2.1 GB pinned up front) runs on < 10 GB RAM (e.g. 8 GB devices reporting ~7.4 GB).
 static inline bool heap_placed_tight_ram(bool gmem_placed, uint64_t total_ram_bytes) {
-    return gmem_placed && total_ram_bytes > 0 &&
-           total_ram_bytes < ((uint64_t)HEAP_PLACED_LOW_RAM_THRESH_GB << 30);
+    return gmem_placed && heap_tight_ram_8gb(total_ram_bytes);
 }
 
 // LARECOMP_HEAP_DIRECT_VB (default 1): enables the placed-heap alias vertex-cache & direct VB/IB fast-path on
@@ -115,17 +129,20 @@ static inline bool heap_alias_vcache_should_enable(bool direct_vb_on, bool gmem_
     return direct_vb_on && gmem_placed && !hch_active && !host_import && vc_alias && vamm_budget_bytes == 0;
 }
 
-// Device-local vertex-cache byte budget. On < 10 GB RAM devices with a GPU-placed guest heap (~2.1 GB committed up
-// front), cap the alias vertex cache to 256 MB (unless LARECOMP_VC_BUDGET_MB overrides it) so MemAvailable stays
-// well above Android LMKD / compiler gate thresholds.
+// Device-local vertex-cache byte budget:
+//   - Explicit LARECOMP_VC_BUDGET_MB > 0 always overrides.
+//   - < 10 GB RAM (<= 8 GB class, unified across BOTH modes in p19):
+//       * GPU-Mem-On (gmem_placed): 64 MB (caches ALIAS_BASE only; HEAP_BASE is zero-copy placed).
+//       * GPU-Mem-Off (!gmem_placed, !host_import): 128 MB (caches HEAP_BASE + ALIAS_BASE without thrashing, -640 MB vs 768 MB).
+//   - low_ram (<= 4 GB or Video > RAM saving On): further bounded by total_ram / 12.
+//   - 12 GB+ devices: 768 MB (512 MB host_import).
 static inline uint64_t heap_vc_budget_bytes(bool gmem_placed, bool host_import, bool low_ram,
                                             uint64_t total_ram_bytes, long env_budget_mb) {
     if (env_budget_mb > 0) return (uint64_t)env_budget_mb << 20;
     uint64_t b = host_import ? ((uint64_t)HEAP_VC_BUDGET_IMPORT_MB << 20)
                              : ((uint64_t)HEAP_VC_BUDGET_DEFAULT_MB << 20);
-    if (gmem_placed && !host_import && total_ram_bytes > 0 &&
-        total_ram_bytes < ((uint64_t)HEAP_PLACED_LOW_RAM_THRESH_GB << 30)) {
-        uint64_t cap = (uint64_t)HEAP_VC_BUDGET_PLACED_8GB_MB << 20;
+    if (!host_import && heap_tight_ram_8gb(total_ram_bytes)) {
+        uint64_t cap = (uint64_t)(gmem_placed ? HEAP_VC_BUDGET_PLACED_8GB_MB : HEAP_VC_BUDGET_COPY_8GB_MB) << 20;
         if (cap < b) b = cap;
     }
     if (low_ram && total_ram_bytes > 0 && total_ram_bytes / 12 < b) {
@@ -212,8 +229,8 @@ static inline bool heap_cbwin_placed_should_enable(int cbwin_env, bool direct_ub
 // Graphics pipeline keep limit (LARECOMP_PIPE_KEEP):
 //   - Explicit env var overrides (0 = never evict, >0 = exact cap).
 //   - Mali with >= 7 GB RAM (or RAM saving off): 3800.
-//   - < 10 GB placed-heap (placed_tight_ram): 1800 (avoids frequent menu/quick-switch re-eviction churn).
-//   - Non-Adreno or legacy non-placed low-RAM: 1500.
+//   - <= 8 GB unified tight RAM (placed_tight_ram, >= 6 GB even if RAM saving toggled): 1800 (stops 1500 thrash).
+//   - Non-Adreno or <= 4 GB low-RAM: 1500.
 //   - 12 GB+ Adreno: 0 (unlimited).
 static inline int heap_pipe_keep_limit(bool is_mali, bool is_adreno, bool low_ram, bool placed_tight_ram,
                                        long total_mb, const char *env_val) {
@@ -222,7 +239,7 @@ static inline int heap_pipe_keep_limit(bool is_mali, bool is_adreno, bool low_ra
         return v > 0 ? v : 0;
     }
     if (is_mali && (!low_ram || total_mb >= 7000)) return 3800;
-    if (placed_tight_ram) return HEAP_PIPE_KEEP_PLACED_8GB;
+    if (placed_tight_ram && (!low_ram || total_mb >= 6000)) return HEAP_PIPE_KEEP_PLACED_8GB;
     if (!is_adreno || low_ram) return HEAP_PIPE_KEEP_LOW_RAM;
     return 0;
 }
@@ -1086,7 +1103,12 @@ static inline int heap_wb_big_slots(bool placed_tight_ram, const char *env_val) 
     return placed_tight_ram ? HEAP_WB_BIG_SLOTS_TIGHT : HEAP_WB_BIG_SLOTS_DEFAULT;
 }
 
-// p17: Number of 320 KB large write-back slots (covers 260x260 RG8=132 KB & 260x260 RGBA8/R32F=264 KB terrain tiles).
+// p19: Number of 64 KB medium write-back slots (64 = 4.0 MB on <=8 GB tight RAM; 96 = 6.0 MB on 12 GB+).
+static inline int heap_wb_med_slots(bool placed_tight_ram) {
+    return placed_tight_ram ? HEAP_WB_MED_SLOTS_TIGHT : HEAP_WB_MED_SLOTS_DEFAULT;
+}
+
+// p17/p19: Number of 320 KB large write-back slots (36 = 11.5 MB on <=8 GB tight RAM -> 20.5 MB total w/ 40 tile slots).
 static inline int heap_wb_large_slots(bool placed_tight_ram) {
     return placed_tight_ram ? HEAP_WB_LARGE_SLOTS_TIGHT : HEAP_WB_LARGE_SLOTS_DEFAULT;
 }
@@ -4340,4 +4362,316 @@ static inline bool heap_fb_inpass_barrier_allow(bool env_on, bool dyn_render, bo
     if (!env_on || !dyn_render || !dyn_render_local_read || !sync2 || !is_turnip) return false;
     if (!bit || bit >= (1u << 8)) return false;
     return ((pass_written & bit) != 0u) && ((draw_written & bit) != 0u);
+}
+
+// ================================================================== p19: Hyrule-Field texture thrash fix,
+// 48 MB (3-chunk) loading-ring cap + MRU reuse + 45f retirement, SurfaceFlinger cadence lock,
+// event-driven Scudo RSS purge, and unified <= 8 GB RAM caps (GPU-Mem-On & Off)
+enum {
+    // Hyrule-Field texture thrash elimination (exact p19 tuned thresholds):
+    HEAP_TEX_THRASH_REUPLOAD_WINDOW_FRAMES = 300,      // re-uploading within 300f (~10 s) of eviction -> hot texture thrash
+    HEAP_TEX_THRASH_HOLD_FRAMES = 300,                 // hold thrash-detected textures 300f (~10 s) against non-OOM eviction
+    HEAP_TEX_HIGH_PRESSURE_OVER_MB_P19 = 80,           // high-pressure trigger: eff_live > budget + 80 MB (> 365 MB)
+    HEAP_TEX_HIGH_PRESSURE_TARGET_OVER_MB_P19 = 35,    // high-pressure stop target: budget + 35 MB (320 MB instead of 233 MB)
+    HEAP_TEX_HIGH_PRESSURE_GPU_MEM_MB_P19 = 580,       // total GPU VRAM > 580 MB also activates high-pressure trim
+    HEAP_TEX_HIGH_PRESSURE_IDLE_FRAMES_P19 = 90,       // 90 frames (~3 s) idle floor under high pressure (up from p18's 30f!)
+    HEAP_TEX_PREALLOC_HARD_MIN_BYTES_P19 = (2 << 20),  // >= 2 MB pre-alloc floor under high pressure (no 512 KB mid-draw stalls)
+    HEAP_TEX_EVICT_HARD_CAP_SLICE_COUNT_P19 = 16,      // smooth <= 16 textures/frame under non-OOM high pressure (was 64)
+    HEAP_TEX_EVICT_HARD_CAP_SLICE_BYTES_P19 = (16 << 20), // smooth <= 16 MB/frame under non-OOM high pressure (was 48 MB)
+    HEAP_TEX_EMERGENCY_WARM_IDLE_FRAMES_P19 = 90,      // 90f (~3 s) warm floor for soft emergency (never 12f outside hard OOM)
+    HEAP_TEX_HARD_CAP_WARM_IDLE_FRAMES_P19 = 90,       // 90f (~3 s) idle floor for high-pressure (never 12f/30f thrash)
+    HEAP_TEX_HARD_CAP_BACKOFF_FRAMES_P19 = 30,         // bounded 30-frame low-yield backoff under high pressure
+
+    // 48 MB (3-chunk) loading-ring cap + 45f overflow retirement:
+    HEAP_RING_MAX_CHUNKS_WORLD_TIGHT = 3,              // 3 x 16 MB = 48 MB soft cap during bursts on <= 8 GB / low-RAM
+    HEAP_RING_MAX_CHUNKS_LOAD_TIGHT = 3,               // 3 x 16 MB = 48 MB cap during loading / WARN pressure (kills 96 MB ring)
+    HEAP_RING_OVERFLOW_IDLE_WORLD_TIGHT = 45,          // 45 idle frames past keep=2 (preserving vk_completed_seq + guest_copy_flush)
+    HEAP_RING_OVERFLOW_IDLE_LOAD_TIGHT = 45,           // 45 idle frames past keep=2 (immediate on CRIT / post-load trim)
+    HEAP_RING_OVERSIZED_IDLE_WORLD_TIGHT = 60,         // ~2 s retirement for oversized chunks in world
+    HEAP_RING_OVERSIZED_IDLE_LOAD_TIGHT = 45,          // 45f retirement for oversized chunks during loading / WARN
+    HEAP_RING_RETIRE_POLL_OVERFLOW_FRAMES = 8,         // poll every 8 frames when nchunks > keep
+
+    // Event-driven Scudo RSS purge (no fordblks >= 48 MB re-trigger spam!):
+    HEAP_SCUDO_PURGE_LOW_MEM_THRESH_MB_P19 = 900u,     // periodic purge ONLY when MemAvailable < 900 MB
+    HEAP_SCUDO_PURGE_LOW_MEM_PERIOD_MS_P19 = 45000u,   // every 45 s while MemAvailable < 900 MB
+    HEAP_SCUDO_PURGE_PRESSURE_PERIOD_MS_P19 = 15000u,  // every 15 s while MemAvailable < 550 MB
+};
+
+// p19 SurfaceFlinger frame-rate cadence lock target (ANativeWindow_setFrameRateWithChangeStrategy):
+//   - Returns > 0 whenever a target FPS is configured (LARECOMP_S2NFG_TARGET_FPS, Video 30/60/20/40/45/unlocked, or FG).
+//   - Returns 0.0f only in unconstrained Auto mode (fps_mode == 0 without S2NFG/FG target).
+static inline float heap_window_target_fps_p19(int fps_mode, int between_target, int unlocked_fps,
+                                               int s2nfg_target_fps, bool fg_active, int fg_base_mult_fps) {
+    if (s2nfg_target_fps > 0) return (float)s2nfg_target_fps;
+    if (fg_active && fg_base_mult_fps > 0) return (float)fg_base_mult_fps;
+    if (fps_mode == 1) return 30.0f;
+    if (fps_mode == 2) return 60.0f;
+    if (fps_mode == 3) return 20.0f;
+    if (fps_mode == 4 && between_target > 0) return (float)between_target;
+    if (fps_mode == 5 && unlocked_fps > 60) return (float)unlocked_fps;
+    return 0.0f;
+}
+
+// p19 event-driven Scudo periodic fallback (NO fordblks >= 48 MB re-trigger!):
+//   - Returns false when MemAvailable >= 900 MB (or unreadable) -> zero idle spam.
+//   - Returns true every 45 s when MemAvailable < 900 MB, or every 15 s when MemAvailable < 550 MB.
+static inline bool heap_scudo_periodic_purge_due_p19(uint64_t now_ms, uint64_t last_purge_ms, uint64_t avail_mb) {
+    if (!avail_mb || avail_mb >= (uint64_t)HEAP_SCUDO_PURGE_LOW_MEM_THRESH_MB_P19) return false;
+    uint64_t period = (avail_mb < (uint64_t)HEAP_MEM_PRESSURE_WARN_MB)
+                          ? (uint64_t)HEAP_SCUDO_PURGE_PRESSURE_PERIOD_MS_P19
+                          : (uint64_t)HEAP_SCUDO_PURGE_LOW_MEM_PERIOD_MS_P19;
+    if (!last_purge_ms || now_ms < last_purge_ms) return now_ms >= period;
+    return (now_ms - last_purge_ms) >= period;
+}
+
+// p19 gentler MemAvailable pressure budget scaling (prevents WARN from shrinking budget inside Hyrule Field working set):
+//   - NONE: 100% (285 MB)
+//   - WARN (< 550 MB): 90% (~256 MB)
+//   - CRIT (< 380 MB): 80% (~228 MB)
+static inline uint64_t heap_tex_effective_budget_bytes_p19(uint64_t base_budget, int mem_pressure) {
+    if (!base_budget) return 0ull;
+    uint64_t eff = base_budget;
+    if (mem_pressure >= HEAP_MEM_PRESSURE_CRIT) eff = (base_budget * 80ull) / 100ull;
+    else if (mem_pressure >= HEAP_MEM_PRESSURE_WARN) eff = (base_budget * 90ull) / 100ull;
+    uint64_t floor_b = base_budget < (160ull << 20) ? base_budget : (160ull << 20);
+    return eff < floor_b ? floor_b : eff;
+}
+
+// p19 high-pressure ceiling (budget + 80 MB = 365 MB on 285 MB budget) & stop target (budget + 35 MB = 320 MB).
+static inline uint64_t heap_tex_hard_ceiling_bytes_p19(uint64_t budget_bytes) {
+    return budget_bytes ? budget_bytes + ((uint64_t)HEAP_TEX_HIGH_PRESSURE_OVER_MB_P19 << 20) : 0ull;
+}
+
+static inline uint64_t heap_tex_high_pressure_target_bytes_p19(uint64_t budget_bytes) {
+    return budget_bytes ? budget_bytes + ((uint64_t)HEAP_TEX_HIGH_PRESSURE_TARGET_OVER_MB_P19 << 20) : 0ull;
+}
+
+// p19 bounded 30-frame low-yield backoff under high pressure.
+static inline uint64_t heap_tex_hard_cap_backoff_frames_p19(uint32_t hard_cap_low_yield_streak) {
+    return hard_cap_low_yield_streak > 0u ? (uint64_t)HEAP_TEX_HARD_CAP_BACKOFF_FRAMES_P19 : 0ull;
+}
+
+// p19 per-texture Hyrule-Field thrash guard: re-uploading within 300f (~10 s) of eviction activates a 300f non-OOM hold.
+static inline bool heap_tex_thrash_should_hold(uint64_t now_frame, uint64_t evicted_frame) {
+    if (!evicted_frame || now_frame < evicted_frame) return false;
+    return (now_frame - evicted_frame) <= (uint64_t)HEAP_TEX_THRASH_REUPLOAD_WINDOW_FRAMES;
+}
+
+static inline bool heap_tex_in_thrash_hold(uint64_t now_frame, uint64_t thrash_hold_until, bool hard_oom) {
+    if (hard_oom || !thrash_hold_until) return false;
+    return now_frame < thrash_hold_until;
+}
+
+// p19 minimum idle floor for eviction candidate collection:
+//   - hard_oom: oom_min_idle (12f / 1f) for crash safety.
+//   - hard_cap / soft emergency: 90f (~3.0 s) idle floor (eliminates p18's 30f/12f Hyrule Field thrash!).
+//   - normal: full normal_idle (150f / ~5 s).
+static inline uint64_t heap_tex_min_idle_p19(uint64_t normal_idle, bool hard_cap, bool emergency,
+                                             bool hard_oom, uint64_t oom_min_idle) {
+    if (hard_oom) return oom_min_idle;
+    if (hard_cap || emergency) {
+        return normal_idle > (uint64_t)HEAP_TEX_HIGH_PRESSURE_IDLE_FRAMES_P19
+                   ? (uint64_t)HEAP_TEX_HIGH_PRESSURE_IDLE_FRAMES_P19
+                   : normal_idle;
+    }
+    return normal_idle;
+}
+
+// p19 high-pressure trigger: eff_live > budget + 80 MB (> 365 MB) OR gpu_mem > 580 MB OR MemAvailable < 550 MB (WARN+).
+static inline bool heap_tex_high_pressure_active_p19(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                     uint64_t gpu_mem_bytes, int mem_pressure) {
+    if (!budget_bytes) return false;
+    if (eff_live_bytes > heap_tex_hard_ceiling_bytes_p19(budget_bytes)) return true;
+    if (gpu_mem_bytes > ((uint64_t)HEAP_TEX_HIGH_PRESSURE_GPU_MEM_MB_P19 << 20) && eff_live_bytes > budget_bytes)
+        return true;
+    return mem_pressure >= HEAP_MEM_PRESSURE_WARN &&
+           eff_live_bytes > heap_tex_high_pressure_target_bytes_p19(budget_bytes);
+}
+
+static inline void heap_tex_evict_slice_limits_p19(bool hard_cap, bool emergency, bool hard_oom,
+                                                   int *out_max_count, uint64_t *out_max_bytes) {
+    if (hard_oom) {
+        if (out_max_count) *out_max_count = HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT;
+        if (out_max_bytes) *out_max_bytes = UINT64_MAX;
+        return;
+    }
+    if (hard_cap) {
+        if (out_max_count) *out_max_count = HEAP_TEX_EVICT_HARD_CAP_SLICE_COUNT_P19;
+        if (out_max_bytes) *out_max_bytes = (uint64_t)HEAP_TEX_EVICT_HARD_CAP_SLICE_BYTES_P19;
+        return;
+    }
+    heap_tex_evict_slice_limits_ex(emergency, false, out_max_count, out_max_bytes);
+}
+
+static inline bool heap_tex_evict_slice_should_stop_p19(bool hard_cap, bool emergency, bool hard_oom,
+                                                        int evicted, uint64_t freed_bytes) {
+    int max_cnt = 0;
+    uint64_t max_bytes = 0ull;
+    heap_tex_evict_slice_limits_p19(hard_cap, emergency, hard_oom, &max_cnt, &max_bytes);
+    return evicted >= max_cnt || (max_bytes != UINT64_MAX && freed_bytes >= max_bytes);
+}
+
+// p19 frame slice gate: enforces bounded 30f hard-cap low-yield backoff, 365 MB / 580 MB / <550 MB high-pressure tier.
+static inline bool heap_tex_budget_should_evict_slice_p19(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                          uint64_t gpu_mem_bytes, int mem_pressure,
+                                                          uint64_t target_bytes,
+                                                          uint64_t now_frame, uint64_t last_evict_frame,
+                                                          uint64_t last_slice_frame, uint64_t menu_exit_frame,
+                                                          uint32_t low_yield_streak, uint64_t last_hard_cap_frame,
+                                                          uint32_t hard_cap_low_yield_streak, bool draining,
+                                                          bool *out_hard_cap, bool *out_emergency,
+                                                          bool *out_continue_drain) {
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (out_continue_drain) *out_continue_drain = false;
+    if (!budget_bytes) return false;
+    if (last_slice_frame && now_frame == last_slice_frame) return false;
+    if (heap_tex_high_pressure_active_p19(eff_live_bytes, budget_bytes, gpu_mem_bytes, mem_pressure)) {
+        uint64_t hc_cd = heap_tex_hard_cap_backoff_frames_p19(hard_cap_low_yield_streak);
+        if (hc_cd > 0ull && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+            now_frame - last_hard_cap_frame < hc_cd)
+            return false;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        if (out_continue_drain) *out_continue_drain = draining;
+        return true;
+    }
+    return heap_tex_budget_should_evict_slice_v2(eff_live_bytes, budget_bytes, target_bytes, now_frame,
+                                                 last_evict_frame, last_slice_frame, menu_exit_frame,
+                                                 low_yield_streak, draining, out_emergency, out_continue_drain);
+}
+
+// p19 pre-allocation guard: 2 MB floor under high pressure (>365 MB / >580 MB / <550 MB) & bounded 30f backoff.
+static inline bool heap_tex_prealloc_should_evict_p19(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                      uint64_t gpu_mem_bytes, int mem_pressure,
+                                                      uint64_t req_bytes,
+                                                      uint64_t now_frame, uint64_t last_evict_frame,
+                                                      uint64_t last_slice_frame, uint32_t low_yield_streak,
+                                                      uint64_t last_hard_cap_frame, uint32_t hard_cap_low_yield_streak,
+                                                      bool *out_hard_cap, bool *out_emergency) {
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (!budget_bytes || !req_bytes) return false;
+    uint64_t projected = (UINT64_MAX - eff_live_bytes < req_bytes) ? UINT64_MAX : (eff_live_bytes + req_bytes);
+    if (req_bytes >= (uint64_t)HEAP_TEX_PREALLOC_HARD_MIN_BYTES_P19 &&
+        heap_tex_high_pressure_active_p19(projected, budget_bytes, gpu_mem_bytes, mem_pressure)) {
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        uint64_t hc_cd = heap_tex_hard_cap_backoff_frames_p19(hard_cap_low_yield_streak);
+        if (hc_cd > 0ull && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+            now_frame - last_hard_cap_frame < hc_cd)
+            return false;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        return true;
+    }
+    return heap_tex_prealloc_should_evict_v3(eff_live_bytes, budget_bytes, req_bytes, now_frame,
+                                             last_evict_frame, last_slice_frame, low_yield_streak, out_emergency);
+}
+
+// p19 unified <= 8 GB guest texture MADV_PAGEOUT selector (GPU-Mem-On & GPU-Mem-Off):
+//   - GPU-Mem-On (heap_placed == true): ALIAS_BASE -> MADV_PAGEOUT (keep in zram); HEAP_BASE -> NONE (device memory).
+//   - GPU-Mem-Off (heap_placed == false) on <= 8 GB (tight_8gb == true): BOTH ALIAS_BASE and HEAP_BASE static
+//     write-tracked textures -> MADV_PAGEOUT (contents preserved in zram, NEVER MADV_DONTNEED) unless explicitly disabled.
+static inline int heap_tex_pageout_kind_p19(uint64_t addr, uint64_t size, uint64_t alias_base, uint64_t alias_size,
+                                            uint64_t heap_base, uint64_t heap_max, bool heap_placed, bool vamm_placed,
+                                            bool tight_8gb, bool alias_pageout_on, int tex_discard_mode_val,
+                                            bool tex_discard_explicit_off) {
+    if (!size || tex_discard_explicit_off) return HEAP_TEX_PAGEOUT_NONE;
+    if (heap_tex_addr_in_region(addr, size, alias_base, alias_size)) {
+        if (vamm_placed || !alias_pageout_on) return HEAP_TEX_PAGEOUT_NONE;
+        if (heap_placed || tight_8gb || tex_discard_mode_val > 0) return HEAP_TEX_PAGEOUT_KEEP;
+        return HEAP_TEX_PAGEOUT_NONE;
+    }
+    if (heap_tex_addr_in_region(addr, size, heap_base, heap_max)) {
+        if (heap_placed) return HEAP_TEX_PAGEOUT_NONE;
+        if (tex_discard_mode_val == 2) return HEAP_TEX_PAGEOUT_ZERO;
+        if (tex_discard_mode_val == 1 || tight_8gb) return HEAP_TEX_PAGEOUT_KEEP;
+        return HEAP_TEX_PAGEOUT_NONE;
+    }
+    return HEAP_TEX_PAGEOUT_NONE;
+}
+
+// p19 48 MB (3-chunk) loading-ring cap on <= 8 GB / low-RAM devices (0 = uncapped on 12 GB+):
+//   - Caps burst growth to 3 chunks (48 MB) during loading & gameplay bursts (chunk 4 allowed ONLY for a single
+//     contiguous allocation > chunk_bytes or deadlock-free fallback when no chunk is submitted yet).
+//   - Explicit LARECOMP_RING_MAX_MB > 0 overrides.
+static inline int heap_ring_max_chunks_p19(bool tight_ram, bool in_world, int mem_pressure,
+                                           long env_max_mb, uint64_t chunk_bytes) {
+    (void)in_world;
+    (void)mem_pressure;
+    if (env_max_mb > 0 && chunk_bytes > 0ull) {
+        uint64_t c = ((uint64_t)env_max_mb << 20) / chunk_bytes;
+        if (c < 2ull) c = 2ull;
+        if (c > 32ull) c = 32ull;
+        return (int)c;
+    }
+    if (!tight_ram) return 0;
+    return (int)HEAP_RING_MAX_CHUNKS_LOAD_TIGHT;
+}
+
+// p19 MRU ring chunk picker: among completed non-active normal-sized chunks that fit `size`, prefers the MOST
+// RECENTLY USED chunk (highest chunk_frames[i]) so steady-state gameplay bounces on chunks 0 & 1 (32 MB) while
+// overflow burst chunks (#3+) sit completely cold and retire promptly instead of staying warm via round-robin.
+static inline int heap_ring_pick_chunk_mru(int nchunks, int active, int keep, int max_chunks, uint64_t size,
+                                           uint64_t target_chunk_bytes, uint64_t done_seq,
+                                           const uint64_t *chunk_sizes, const uint64_t *chunk_seqs,
+                                           const uint64_t *chunk_frames) {
+    (void)keep;
+    int best_normal = -1;
+    uint64_t best_normal_frame = 0ull;
+    int fallback_oversized = -1;
+    for (int i = 0; i < nchunks; i++) {
+        if (i == active || chunk_seqs[i] > done_seq || chunk_sizes[i] < size) continue;
+        if (size <= target_chunk_bytes && chunk_sizes[i] > target_chunk_bytes) {
+            if (fallback_oversized < 0) fallback_oversized = i;
+            continue;
+        }
+        uint64_t f = chunk_frames ? chunk_frames[i] : 0ull;
+        if (best_normal < 0 || f > best_normal_frame) {
+            best_normal = i;
+            best_normal_frame = f;
+        }
+    }
+    if (best_normal >= 0) return best_normal;
+    if (fallback_oversized >= 0 && max_chunks > 0 && nchunks >= max_chunks) return fallback_oversized;
+    return -1;
+}
+
+// p19 deadlock-free cap-reuse selector: when nchunks >= max_chunks and no free chunk exists, picks the oldest
+// already-submitted (chunk_seqs[i] <= submit_seq), non-active, non-frame-pinned chunk that fits `size` to wait on.
+static inline int heap_ring_pick_wait_chunk(int nchunks, int active, uint64_t size, uint64_t submit_seq,
+                                            const uint64_t *chunk_sizes, const uint64_t *chunk_seqs,
+                                            const bool *chunk_pinned) {
+    int best = -1;
+    for (int i = 0; i < nchunks; i++) {
+        if (i == active || chunk_sizes[i] < size || chunk_seqs[i] > submit_seq) continue;
+        if (chunk_pinned && chunk_pinned[i]) continue;
+        if (best < 0 || chunk_seqs[i] < chunk_seqs[best]) best = i;
+    }
+    return best;
+}
+
+// p19 overflow & oversized ring chunk retirement window on tight RAM:
+//   - CRIT pressure: 0 frames (immediate reclaim of completed non-active overflow/oversized chunks).
+//   - Overflow (nchunks > keep=2): 45 idle frames (preserving vk_completed_seq() + guest_copy_flush() safety).
+//   - Oversized (> target_chunk_bytes): 45f loading/WARN, 60f in-world.
+static inline uint64_t heap_ring_effective_idle_frames_p19(int nchunks, int keep, uint64_t base_idle, bool tight,
+                                                           bool in_world, int mem_pressure,
+                                                           uint64_t chunk_bytes, uint64_t target_chunk_bytes) {
+    if (!tight) return base_idle;
+    bool over_keep = nchunks > keep;
+    bool oversized = chunk_bytes > target_chunk_bytes;
+    if (!over_keep && !oversized) return base_idle;
+    if (mem_pressure >= HEAP_MEM_PRESSURE_CRIT) return 0ull;
+    uint64_t cap = base_idle;
+    if (over_keep) {
+        uint64_t ov = (uint64_t)HEAP_RING_OVERFLOW_IDLE_WORLD_TIGHT;  // 45 frames
+        if (ov < cap) cap = ov;
+    } else if (oversized) {
+        uint64_t os = (!in_world || mem_pressure >= HEAP_MEM_PRESSURE_WARN)
+                          ? (uint64_t)HEAP_RING_OVERSIZED_IDLE_LOAD_TIGHT
+                          : (uint64_t)HEAP_RING_OVERSIZED_IDLE_WORLD_TIGHT;
+        if (os < cap) cap = os;
+    }
+    return cap;
 }

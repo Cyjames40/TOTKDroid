@@ -181,6 +181,8 @@ typedef struct TexBackend {
     uint64_t alloc_bytes;    // VMA allocation size in bytes (0 when evicted; read atomically by vk_texture_bytes)
     uint64_t last_frame;     // last presented frame this texture was bound/sampled/rendered (textures.c LRU eviction)
     uint64_t last_seq;       // last pending submission sequence that referenced this texture (fence-safe eviction)
+    uint64_t evicted_frame;  // p19: frame when this texture was last budget-evicted (detects Hyrule Field thrash)
+    uint64_t thrash_hold_until; // p19: non-OOM re-eviction hold deadline if re-uploaded shortly after eviction
     uint64_t validated_frame; // per-frame validation epoch (vk_tex_validation_epoch(); 0 = invalidated by write/RT/copy/resize)
     uint64_t font_slice_hash[16]; // 16-slice hashes for non-linear dynamic CPU-written font glyph atlases
     uint64_t font_band_hash[64];  // legacy 64-band even-row hashes (retained for compatibility)
@@ -278,6 +280,9 @@ void vk_purge_scudo(const char *reason, bool immediate);  // p18: async off-rend
 void vk_malloc_purge_request(bool immediate);         // Android: async low-priority Scudo M_PURGE off the render thread
 void vk_textures_reload_trim(void);   // prompt stale-RT + dead-resource trim on [synclag] off save-reload transitions
 void vk_note_reload_trim(void);       // game/render signal for [synclag] off save-reload resource cleanup
+void vk_note_post_load_ring_trim(void); // p19: signal immediate loading-ring trim on loading -> world transition
+void vk_note_mem_trim(int severity);  // p19: Android onTrimMemory/onLowMemory non-blocking native relief trigger
+void vk_textures_mem_trim(int severity); // p19: render-thread texture relief pass on Android onTrimMemory
 void vk_note_menu_exit(uint64_t frame); // starts 45-frame post-menu settle window deferring normal texture eviction
 void vk_note_drs_scale_change(uint64_t frame); // p13: accelerates fence-safe cleanup of orphaned previous-scale RS_SCENE RTs
 void vk_gcopy_frame_end(void);        // clears frame-scoped gcopy table cleanly at frame boundary
@@ -286,6 +291,7 @@ bool vk_sync_lag_active(void);
 bool vk_heap_is_placed(void);         // true when guest HEAP_BASE is currently GPU-placed (exec.c)
 bool vk_low_ram(void);                // true on low-RAM devices or Video > RAM saving On (exec.c)
 bool vk_placed_tight_ram(void);       // true on <10 GB RAM with GPU-placed guest heap (exec.c)
+bool vk_tight_ram_8gb(void);          // p19: true on <=8 GB (<10 GB) Android devices in BOTH GPU-Mem-On and GPU-Mem-Off modes
 bool vk_tex_pinned(const NvnTexture *t);  // true if t is bound/aliased/feedback/writeback-active in exec.c
 bool vk_in_world(void);                   // true while 3D scene passes are active (false on loading/title screens)
 uint64_t vk_frame_counter(void);

@@ -9,6 +9,7 @@
 #include "../framepace.h"
 #include "../platform.h"
 #ifdef __ANDROID__
+#include "../platform/android_game_hooks.h"
 #include "../platform/eco_cpu.h"
 #endif
 #include "vulkan/heap_vb_policy.h"
@@ -376,24 +377,34 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
                     HEAP_SYNCLAG_MENU_HOLD_FRAMES);
         }
         extern uint64_t vk_scene_frame(void), renderer_present_count(void);
-        static uint64_t world_since, away_since_ns;
+        static uint64_t world_since, world_on_ns, away_since_ns;
         static bool prev_in_menu, post_load_purged;
         extern void rt_world_back_set(bool back);
         uint64_t now = renderer_present_count(), seen = vk_scene_frame(), now_ns = plat_now_ns();
         bool on_title = framepace_on_title();
         bool in_menu = framepace_in_menu();
-        if (prev_in_menu && !in_menu) vk_note_menu_exit(now);
+        if (prev_in_menu && !in_menu) {
+            vk_note_menu_exit(now);
+#ifdef __ANDROID__
+            plat_adpf_notify_workload(true, true, true, "menu-exit");
+#endif
+        }
         prev_in_menu = in_menu;
         bool world = !on_title && seen && ((now >= seen ? now - seen < 20 : seen - now <= 4) || in_menu);
+#ifdef __ANDROID__
+        plat_set_game_state(android_game_state_desired(on_title, in_menu, world && !in_menu));
+#endif
         if (!world) {
             if (!away_since_ns) away_since_ns = now_ns;
             if (world_since && now_ns - away_since_ns >= (uint64_t)away_s * 1000000000ull) {
                 LOG("[synclag] off until the world has been back for %d frames (away %d s: title %d, scene %llu frames "
                     "ago)\n", (int)LAG_SETTLE, away_s, on_title, (unsigned long long)(seen && now >= seen ? now - seen : 0));
                 world_since = 0;
+                world_on_ns = 0;
                 post_load_purged = false;
                 rt_world_back_set(false);
 #ifdef __ANDROID__
+                plat_set_game_state(ANDROID_GAME_STATE_LOADING);
                 texreg_retire_out();
                 vk_note_reload_trim();
 #endif
@@ -409,18 +420,23 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         if ((lag > 0) != was_on && (was_on = lag > 0)) {
             LOG("[synclag] on at frame %llu (the world back since frame %llu)\n", (unsigned long long)now,
                 (unsigned long long)world_since);
+            world_on_ns = now_ns ? now_ns : 1ull;
+            post_load_purged = false;
             rt_world_back_set(true);
 #ifdef __ANDROID__
-            extern void vk_malloc_purge_request(bool immediate);
-            vk_malloc_purge_request(true);  // p15: immediate off-render-thread M_PURGE_ALL right after loading screen
+            extern void vk_note_post_load_ring_trim(void);
+            vk_note_post_load_ring_trim();  // p19: reclaim loading-burst transient ring chunks immediately on world entry
+            plat_set_game_state(ANDROID_GAME_STATE_GAMEPLAY);
+            plat_adpf_notify_workload(true, true, true, "world-enter");
 #endif
         }
-        if (lag > 0 && world_since && !post_load_purged && now >= world_since &&
-            now - world_since >= (uint64_t)ECO_CPU_LOAD_SETTLE_FRAMES) {
+        // p19: single post-load Scudo M_PURGE_ALL ~3 s after [synclag] on to reclaim loading-screen slabs for Game Hub.
+        if (lag > 0 && world_on_ns && !post_load_purged && now_ns >= world_on_ns &&
+            now_ns - world_on_ns >= (uint64_t)ECO_CPU_LOAD_SETTLE_MS * 1000000ull) {
             post_load_purged = true;
 #ifdef __ANDROID__
-            extern void vk_malloc_purge_request(bool immediate);
-            vk_malloc_purge_request(true);  // p15: follow-up M_PURGE_ALL after first 60 settled world frames
+            extern void vk_purge_scudo(const char *reason, bool immediate);
+            vk_purge_scudo("post-load", true);
 #endif
         }
     } else {
@@ -430,11 +446,20 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         extern void rt_world_back_set(bool back);
         extern bool rt_world_back(void);
         uint64_t seen = vk_scene_frame(), now = renderer_present_count();
-        if (seen && !framepace_on_title() && now >= seen && now - seen < 20) {
+        bool on_title_fb = framepace_on_title();
+        bool in_menu_fb = framepace_in_menu();
+        bool in_world_fb = seen && !on_title_fb && now >= seen && now - seen < 20;
+#ifdef __ANDROID__
+        plat_set_game_state(android_game_state_desired(on_title_fb, in_menu_fb, in_world_fb && !in_menu_fb));
+#endif
+        if (in_world_fb) {
             if (!rt_world_back() && now >= seen + 30) {
                 rt_world_back_set(true);
 #ifdef __ANDROID__
                 extern void vk_malloc_purge_request(bool immediate);
+                extern void vk_note_post_load_ring_trim(void);
+                vk_note_post_load_ring_trim();
+                plat_adpf_notify_workload(true, true, true, "world-enter");
                 vk_malloc_purge_request(true);
 #endif
             }

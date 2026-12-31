@@ -340,8 +340,8 @@ static bool sized(uint32_t iw, uint32_t ih) {
     static uint32_t max_work_w = UINT32_MAX;
     uint32_t ww = S.ww, wh = S.wh;
     if (max_work_w == UINT32_MAX) {
-        extern bool vk_low_ram(void);
-        max_work_w = heap_s2nfg_max_work_w(vk_placed_tight_ram(), vk_low_ram(), getenv("LARECOMP_S2NFG_MAX_WORK_W"));
+        extern bool vk_low_ram(void), vk_tight_ram_8gb(void);
+        max_work_w = heap_s2nfg_max_work_w(vk_tight_ram_8gb(), vk_low_ram(), getenv("LARECOMP_S2NFG_MAX_WORK_W"));
     }
     if (!S.a) {
         const char *e = getenv("LARECOMP_S2NFG_SIZE"), *w8 = getenv("LARECOMP_S2NFG_WEIGHTS"), *npu = getenv("LARECOMP_S2NFG_NPU");

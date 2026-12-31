@@ -5,6 +5,7 @@
 // - no execinfo: backtraces through the unwinder; no re-exec.
 #define _GNU_SOURCE
 #include <SDL3/SDL.h>
+#include <android/api-level.h>
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -32,6 +33,7 @@
 #include "../platform.h"
 #include "../rt.h"
 #include "../nvn/vulkan/vc_coalesce.h"
+#include "android_game_hooks.h"
 #include "eco_cpu.h"
 #include "../../android/common/guest_window.h"
 
@@ -1116,6 +1118,78 @@ JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nati
                           memory_order_relaxed);
 }
 
+// p19: Instant Android PowerManager.OnThermalStatusChangedListener callback (0 ms latency vs 1 s poll).
+JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nativeThermalStatus(JNIEnv *env, jclass cls,
+                                                                                                 jint thermal) {
+    (void)env, (void)cls;
+    pthread_mutex_lock(&g_ds_lock);
+    g_ds.thermal = thermal;
+    pthread_mutex_unlock(&g_ds_lock);
+    atomic_store_explicit(&g_thermal_status, thermal, memory_order_relaxed);
+}
+
+// p19: Android ComponentCallbacks2.onTrimMemory / onLowMemory relief bridge (helps TOTKDroid & Samsung Game Hub survive lmkd).
+JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nativeTrimMemory(JNIEnv *env, jclass cls,
+                                                                                              jint level) {
+    (void)env, (void)cls;
+    int sev = android_trim_memory_severity((int)level);
+    if (sev <= ANDROID_TRIM_NONE) return;
+    extern void vk_note_mem_trim(int severity);
+    extern void vk_purge_scudo(const char *reason, bool immediate);
+    vk_note_mem_trim(sev);
+    vk_purge_scudo(sev >= ANDROID_TRIM_HEAVY ? "trim-heavy" : "trim-light", sev >= ANDROID_TRIM_HEAVY);
+    static int nlog;
+    if (nlog++ < 24 || !(nlog % 8))
+        LOG("[android] onTrimMemory(level=%d) -> native relief severity=%d\n", (int)level, sev);
+}
+
+int plat_api_level(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        v = android_get_device_api_level();
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+// p19: Debounced Android 13-16 GameManager.setGameState(GameState) bridge (0=menu, 1=loading, 2=gameplay).
+void plat_set_game_state(int state) {
+    static _Atomic int env_on = -1;
+    int on = atomic_load_explicit(&env_on, memory_order_relaxed);
+    if (on < 0) {
+        on = android_game_state_env_on(getenv("LARECOMP_GAME_STATE")) ? 1 : 0;
+        atomic_store_explicit(&env_on, on, memory_order_relaxed);
+    }
+    if (!on || plat_api_level() < 33) return;
+    static pthread_mutex_t gs_lock = PTHREAD_MUTEX_INITIALIZER;
+    static AndroidGameStateTracker gs_tracker;
+    static bool gs_inited;
+    int emit = ANDROID_GAME_STATE_UNKNOWN;
+    pthread_mutex_lock(&gs_lock);
+    if (!gs_inited) {
+        android_game_state_tracker_init(&gs_tracker);
+        gs_inited = true;
+    }
+    bool send = android_game_state_step(&gs_tracker, state, plat_now_ns(), &emit);
+    pthread_mutex_unlock(&gs_lock);
+    if (!send) return;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = (*env)->GetObjectClass(env, act);
+    jmethodID m = (*env)->GetStaticMethodID(env, c, "setGameState", "(I)V");
+    if (m) (*env)->CallStaticVoidMethod(env, c, m, (jint)emit);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+    static int nlog;
+    if (nlog++ < 24)
+        LOG("[android] GameManager.setGameState -> %s\n",
+            emit == ANDROID_GAME_STATE_GAMEPLAY ? "GAMEPLAY_UNINTERRUPTIBLE"
+            : emit == ANDROID_GAME_STATE_LOADING ? "LOADING" : "MENU_INTERRUPTIBLE");
+}
+
 static uint64_t read_u64(const char *path) {
     char buf[64] = {0};
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1582,6 +1656,7 @@ static void pin_to_fastest_cores(void) {
 // One session for both threads by default (the presenting thread and the render thread; LARECOMP_ADPF_SPLIT=1 for
 // two separate sessions). The presenting thread reports the frame's critical path (max of both threads' busy times).
 typedef struct AWorkDuration AWorkDuration;
+typedef struct ASessionCreationConfig ASessionCreationConfig;
 static int loaded;  // 0 untried, 1 on, -1 off, -2 disabled
 static int s_split = -1;
 static int s_errors, s_last_error, s_recreated;
@@ -1589,6 +1664,16 @@ static int32_t s_presenting_tid, s_render_tid;
 static int s_session_threads;
 static float s_target_ms, s_work_ms, s_game_ms, s_render_ms;
 static int s_game_cpu = -1, s_render_cpu = -1;
+static APerformanceHintSession *s_primary_session;
+static int (*s_adpf_notify_reset)(APerformanceHintSession *, bool, bool, const char *);
+static int (*s_adpf_notify_inc)(APerformanceHintSession *, bool, bool, const char *);
+static uint64_t s_adpf_last_reset_ns, s_adpf_last_inc_ns;
+
+// Validates a Linux TID belongs to this live process before passing it to ADPF PowerHAL (avoids stale TIDs after reboot).
+static bool adpf_tid_alive(int32_t tid) {
+    if (tid <= 0) return false;
+    return syscall(__NR_tgkill, (long)getpid(), (long)tid, 0) == 0;
+}
 
 static pthread_mutex_t adpf_lock = PTHREAD_MUTEX_INITIALIZER;
 // The game's busiest threads (kernel_hot_tids), in the single session beside the presenting and render threads:
@@ -1624,6 +1709,18 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         (*wd_gpu)(AWorkDuration *, int64_t);
     static int (*report2)(APerformanceHintSession *, AWorkDuration *);
     static AWorkDuration *wd;
+    // p19 Android 15/16 (API 35/36) Game-Hub-equivalent ADPF graphics-pipeline config & power-efficiency hooks
+    static ASessionCreationConfig *(*cfg_create)(void);
+    static int (*cfg_set_tids)(ASessionCreationConfig *, const pid_t *, size_t);
+    static int (*cfg_set_target)(ASessionCreationConfig *, int64_t);
+    static int (*cfg_set_gfx)(ASessionCreationConfig *, bool);
+    static int (*cfg_set_power_eff)(ASessionCreationConfig *, bool);
+    static void (*cfg_release)(ASessionCreationConfig *);
+    static int (*create_using_cfg)(APerformanceHintManager *, ASessionCreationConfig *, APerformanceHintSession **);
+    static int (*set_power_eff)(APerformanceHintSession *, bool);
+    static int64_t (*get_pref_rate)(APerformanceHintManager *);
+    static int s_gfx_pipe_on = -1;
+    static int64_t s_pref_rate_ns = -2;
     if (loaded < 0 || state[slot] < 0) return;
     if (!loaded) {
         if (getenv("LARECOMP_NO_ADPF")) { loaded = -2; return; }
@@ -1637,6 +1734,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         retarget = (int (*)(APerformanceHintSession *, int64_t))dlsym(lib, "APerformanceHint_updateTargetWorkDuration");
         set_threads = (int (*)(APerformanceHintSession *, const int32_t *, size_t))dlsym(lib, "APerformanceHint_setThreads");
         close_session = (void (*)(APerformanceHintSession *))dlsym(lib, "APerformanceHint_closeSession");
+        get_pref_rate = (int64_t (*)(APerformanceHintManager *))dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos");
         if (!get_manager || !create || !report || !retarget) return;
         wd_create = (AWorkDuration * (*)(void)) dlsym(lib, "AWorkDuration_create");
         wd_start = (void (*)(AWorkDuration *, int64_t))dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos");
@@ -1645,7 +1743,28 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         wd_gpu = (void (*)(AWorkDuration *, int64_t))dlsym(lib, "AWorkDuration_setActualGpuDurationNanos");
         report2 = (int (*)(APerformanceHintSession *, AWorkDuration *))dlsym(lib, "APerformanceHint_reportActualWorkDuration2");
         if (wd_create && wd_start && wd_total && wd_cpu && wd_gpu && report2) wd = wd_create();
-        LOG("[android] performance hints with the GPU's time: %s\n", wd ? "yes" : "no (API < 35)");
+        cfg_create = (ASessionCreationConfig *(*)(void))dlsym(lib, "ASessionCreationConfig_create");
+        cfg_set_tids = (int (*)(ASessionCreationConfig *, const pid_t *, size_t))dlsym(lib, "ASessionCreationConfig_setTids");
+        cfg_set_target = (int (*)(ASessionCreationConfig *, int64_t))dlsym(lib, "ASessionCreationConfig_setTargetWorkDurationNanos");
+        cfg_set_gfx = (int (*)(ASessionCreationConfig *, bool))dlsym(lib, "ASessionCreationConfig_setGraphicsPipeline");
+        cfg_set_power_eff = (int (*)(ASessionCreationConfig *, bool))dlsym(lib, "ASessionCreationConfig_setPreferPowerEfficiency");
+        cfg_release = (void (*)(ASessionCreationConfig *))dlsym(lib, "ASessionCreationConfig_release");
+        create_using_cfg = (int (*)(APerformanceHintManager *, ASessionCreationConfig *, APerformanceHintSession **))
+            dlsym(lib, "APerformanceHint_createSessionUsingConfig");
+        set_power_eff = (int (*)(APerformanceHintSession *, bool))dlsym(lib, "APerformanceHint_setPreferPowerEfficiency");
+        s_adpf_notify_reset = (int (*)(APerformanceHintSession *, bool, bool, const char *))
+            dlsym(lib, "APerformanceHint_notifyWorkloadReset");
+        s_adpf_notify_inc = (int (*)(APerformanceHintSession *, bool, bool, const char *))
+            dlsym(lib, "APerformanceHint_notifyWorkloadIncrease");
+        s_gfx_pipe_on = android_adpf_graphics_pipeline_env_on(getenv("LARECOMP_ADPF_GRAPHICS_PIPELINE")) ? 1 : 0;
+        APerformanceHintManager *m0 = get_manager();
+        s_pref_rate_ns = (m0 && get_pref_rate) ? get_pref_rate(m0) : -1;
+        LOG("[android] performance hints: gpu_time=%s, gfx_pipeline_cfg=%s, workload_hints=%s, pref_rate_ns=%lld (API %d)\n",
+            wd ? "yes" : "no",
+            (s_gfx_pipe_on && cfg_create && cfg_set_tids && cfg_set_target && cfg_set_gfx && cfg_release && create_using_cfg)
+                ? "yes" : "no",
+            (s_adpf_notify_reset && s_adpf_notify_inc) ? "yes" : "no",
+            (long long)s_pref_rate_ns, plat_api_level());
         {   // (whether the GPU's clock can be read, logged once: below)
             void plat_gpu_clock_mhz(int *now_mhz, int *cap_mhz);
             int g, cap;
@@ -1699,21 +1818,80 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             if (slot == 0) pin_to_fastest_cores();
             int32_t tids[2];
             int ntids = 0;
-            if (s_presenting_tid > 0) tids[ntids++] = s_presenting_tid;
-            if (s_render_tid > 0) tids[ntids++] = s_render_tid;
+            if (adpf_tid_alive(s_presenting_tid)) tids[ntids++] = s_presenting_tid;
+            if (adpf_tid_alive(s_render_tid) && s_render_tid != s_presenting_tid) tids[ntids++] = s_render_tid;
             if (ntids > 0) {
-                session[0] = create(m, tids, (size_t)ntids, (int64_t)target_ns);
+                const char *mode_tag = "api33-cpu";
+                int rc_gfx = -1, rc_cpu_cfg = -1, err_legacy = 0;
+                // Tier 1: API 36 graphics-pipeline config (verified live TIDs).
+                if (s_gfx_pipe_on > 0 && cfg_create && cfg_set_tids && cfg_set_target && cfg_set_gfx &&
+                    cfg_release && create_using_cfg) {
+                    ASessionCreationConfig *cfg = cfg_create();
+                    if (cfg) {
+                        pid_t ptids[2];
+                        for (int i = 0; i < ntids; i++) ptids[i] = (pid_t)tids[i];
+                        cfg_set_tids(cfg, ptids, (size_t)ntids);
+                        cfg_set_target(cfg, (int64_t)target_ns);
+                        cfg_set_gfx(cfg, true);
+                        if (cfg_set_power_eff) cfg_set_power_eff(cfg, false);
+                        APerformanceHintSession *sess = NULL;
+                        rc_gfx = create_using_cfg(m, cfg, &sess);
+                        if (rc_gfx == 0 && sess) {
+                            session[0] = sess;
+                            mode_tag = "api36-gfx-pipeline";
+                        }
+                        cfg_release(cfg);
+                    }
+                }
+                // Tier 2: API 36 CPU-only config fallback (if vendor PowerHAL rejects graphics-pipeline flag).
+                if (!session[0] && cfg_create && cfg_set_tids && cfg_set_target && cfg_release && create_using_cfg) {
+                    ASessionCreationConfig *cfg = cfg_create();
+                    if (cfg) {
+                        pid_t ptids[2];
+                        for (int i = 0; i < ntids; i++) ptids[i] = (pid_t)tids[i];
+                        cfg_set_tids(cfg, ptids, (size_t)ntids);
+                        cfg_set_target(cfg, (int64_t)target_ns);
+                        APerformanceHintSession *sess = NULL;
+                        rc_cpu_cfg = create_using_cfg(m, cfg, &sess);
+                        if (rc_cpu_cfg == 0 && sess) {
+                            session[0] = sess;
+                            mode_tag = "api36-cpu-only";
+                        }
+                        cfg_release(cfg);
+                    }
+                }
+                // Tier 3: API 33 legacy createSession (clear stale errno first; retry 1-TID if 2-TID rejected).
+                if (!session[0]) {
+                    errno = 0;
+                    session[0] = create(m, tids, (size_t)ntids, (int64_t)target_ns);
+                    err_legacy = errno;
+                    if (!session[0] && ntids > 1) {
+                        errno = 0;
+                        session[0] = create(m, tids, 1, (int64_t)target_ns);
+                        if (session[0]) {
+                            ntids = 1;
+                            mode_tag = "api33-cpu-1tid";
+                        } else if (!err_legacy) {
+                            err_legacy = errno;
+                        }
+                    }
+                    if (session[0] && set_power_eff) set_power_eff(session[0], false);
+                }
                 if (session[0]) {
+                    s_primary_session = session[0];
                     s_session_threads = ntids;
                     target[0] = target_ns;
                     state[0] = 1;
                     create_fails = 0;
-                    LOG("[android] performance hint single session (%d thread%s): on\n", ntids, ntids > 1 ? "s" : "");
+                    LOG("[android] performance hint single session (%d thread%s, %s; gfx_rc=%d cpu_cfg_rc=%d): on\n",
+                        ntids, ntids > 1 ? "s" : "", mode_tag, rc_gfx, rc_cpu_cfg);
                 } else {
                     s_errors++;
-                    s_last_error = errno;
+                    s_last_error = rc_cpu_cfg > 0 ? rc_cpu_cfg : (rc_gfx > 0 ? rc_gfx : err_legacy);
                     create_retry_ns = plat_now_ns() + 10000000000ull;
-                    LOG("[android] performance hint session not created (error %d)%s\n", errno,
+                    LOG("[android] performance hint session not created (gfx_rc=%d, cpu_cfg_rc=%d, legacy_errno=%d, pref_rate_ns=%lld, ntids=%d, tids=%d,%d)%s\n",
+                        rc_gfx, rc_cpu_cfg, err_legacy, (long long)s_pref_rate_ns, ntids,
+                        tids[0], ntids > 1 ? tids[1] : 0,
                         ++create_fails >= 3 ? ": not asked for again" : ": again in 10 s");
                 }
             }
@@ -1741,8 +1919,28 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             }
             if (!ok) {
                 if (close_session) close_session(session[0]);
-                session[0] = create(m, tids, 2, (int64_t)target_ns);
+                s_primary_session = NULL;
+                session[0] = NULL;
+                if (s_gfx_pipe_on > 0 && cfg_create && cfg_set_tids && cfg_set_target && cfg_set_gfx &&
+                    cfg_release && create_using_cfg) {
+                    ASessionCreationConfig *cfg = cfg_create();
+                    if (cfg) {
+                        pid_t ptids[2] = {(pid_t)tids[0], (pid_t)tids[1]};
+                        cfg_set_tids(cfg, ptids, 2);
+                        cfg_set_target(cfg, (int64_t)target_ns);
+                        cfg_set_gfx(cfg, true);
+                        if (cfg_set_power_eff) cfg_set_power_eff(cfg, false);
+                        APerformanceHintSession *sess = NULL;
+                        if (create_using_cfg(m, cfg, &sess) == 0 && sess) session[0] = sess;
+                        cfg_release(cfg);
+                    }
+                }
+                if (!session[0]) {
+                    session[0] = create(m, tids, 2, (int64_t)target_ns);
+                    if (session[0] && set_power_eff) set_power_eff(session[0], false);
+                }
                 if (session[0]) {
+                    s_primary_session = session[0];
                     s_session_threads = 2;
                     s_recreated++;
                     LOG("[android] performance hint session recreated with 2 threads: on\n");
@@ -1793,6 +1991,8 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             if (slot == 0) pin_to_fastest_cores();
             int32_t tid = (int32_t)gettid();
             session[slot] = create(m, &tid, 1, (int64_t)target_ns);
+            if (session[slot] && set_power_eff) set_power_eff(session[slot], false);
+            if (slot == 0 && session[slot]) s_primary_session = session[slot];
             LOG("[android] performance hint session (%s thread): %s\n", slot ? "render" : "presenting",
                 session[slot] ? "on" : "not available");
             if (!session[slot]) { s_errors++; s_last_error = errno; return; }
@@ -1834,6 +2034,32 @@ void plat_frame_work_gpu(uint64_t cpu_ns, uint64_t gpu_ns, uint64_t target_ns, u
     adpf_work(0, cpu_ns, target_ns, gpu_ns, game_ns);
 }
 void plat_render_work(uint64_t work_ns, uint64_t target_ns) { adpf_work(1, work_ns, target_ns, 0, 0); }
+
+// p19 Android 16 (API 36) ADPF workload discontinuity / boost hints (rate-limited & thermally safe).
+void plat_adpf_notify_workload(bool reset, bool cpu, bool gpu, const char *tag) {
+    if (!cpu && !gpu) return;
+    pthread_mutex_lock(&adpf_lock);
+    APerformanceHintSession *sess = s_primary_session;
+    if (!sess) {
+        pthread_mutex_unlock(&adpf_lock);
+        return;
+    }
+    uint64_t now = plat_now_ns();
+    if (reset) {
+        if (s_adpf_notify_reset && android_adpf_workload_reset_allow(now, s_adpf_last_reset_ns)) {
+            s_adpf_last_reset_ns = now ? now : 1ull;
+            s_adpf_notify_reset(sess, cpu, gpu, tag ? tag : "reset");
+        }
+    } else if (s_adpf_notify_inc) {
+        extern bool vk_gpu_floor_os_clamped(void);
+        if (android_adpf_workload_increase_allow(now, s_adpf_last_inc_ns, plat_batt_temp_mc(),
+                                                 plat_thermal_status(), vk_gpu_floor_os_clamped())) {
+            s_adpf_last_inc_ns = now ? now : 1ull;
+            s_adpf_notify_inc(sess, cpu, gpu, tag ? tag : "increase");
+        }
+    }
+    pthread_mutex_unlock(&adpf_lock);
+}
 
 // The GPU's clock now and the system's cap on it, MHz, from the kernel (Adreno: kgsl-3d0 gpuclk and max_gpuclk, in Hz),
 // for the log - whether the clock sat low where the frame rate drops (BOTWRecomp 2960190a, #557, #367; Swap2-Native saw

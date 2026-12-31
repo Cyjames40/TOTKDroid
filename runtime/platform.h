@@ -143,6 +143,10 @@ bool plat_eco_cpu_on(void);
 void plat_eco_bg_thread(void);
 // LARECOMP_ECO_GUEST_WORKERS (default 1 on <10 GB Android): pin low-prio (prio >= 48) guest workers off Prime core.
 void plat_eco_guest_worker_thread(int guest_prio);
+// p19 Android 13-16 Game-Hub-equivalent hooks (GameManager GameState, ADPF API 36 workload hints, API level).
+int plat_api_level(void);
+void plat_set_game_state(int state);
+void plat_adpf_notify_workload(bool reset, bool cpu, bool gpu, const char *tag);
 #endif
 #endif
 

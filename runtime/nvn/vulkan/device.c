@@ -74,21 +74,34 @@ static uint64_t pcache_mem_avail_mb(void) {
     return p ? (uint64_t)(atoll(p + 13) / 1024) : 0;
 }
 
+static uint64_t pcache_process_rss_mb(void) {
+    FILE *f = fopen("/proc/self/statm", "re");
+    if (!f) return 0;
+    unsigned long size_pg = 0, rss_pg = 0;
+    int ok = fscanf(f, "%lu %lu", &size_pg, &rss_pg) == 2;
+    fclose(f);
+    if (!ok) return 0;
+    long psz = sysconf(_SC_PAGESIZE);
+    if (psz <= 0) psz = 4096;
+    return ((uint64_t)rss_pg * (uint64_t)psz) >> 20;
+}
+
 static uint64_t pcache_malloc_slack_mb(void) {
     struct mallinfo mi = mallinfo();
+    long long fo = (long long)mi.fordblks;
+    if (fo > 0) return (uint64_t)fo >> 20;
     long long hb = (long long)mi.hblkhd;
     long long uo = (long long)mi.uordblks;
-    if (hb > uo && hb > 0 && uo >= 0) return (uint64_t)(hb - uo) >> 20;
-    long long fo = (long long)mi.fordblks;
-    return fo > 0 ? ((uint64_t)fo >> 20) : 0ull;
+    return (hb > uo && hb > 0 && uo >= 0) ? ((uint64_t)(hb - uo) >> 20) : 0ull;
 }
 
 // Safely purges Android Scudo primary + secondary large-block caches (M_PURGE_ALL (-104) on API >= 34, else M_PURGE).
+// Measures actual process RSS from /proc/self/statm (M_PURGE_ALL releases pages via MADV_DONTNEED without reducing fordblks).
 static void scudo_purge_now(const char *reason) {
     if (getenv("LARECOMP_NO_MALLOC_TRIM")) return;
     static int api = -1;
     if (api < 0) api = android_get_device_api_level();
-    uint64_t slack_before = pcache_malloc_slack_mb();
+    uint64_t rss_before = pcache_process_rss_mb();
     bool try_all = heap_scudo_should_use_purge_all(api);
     bool all_ok = false;
     if (try_all) {
@@ -97,24 +110,26 @@ static void scudo_purge_now(const char *reason) {
     } else {
         (void)mallopt(M_PURGE, 0);
     }
-    uint64_t slack_after = pcache_malloc_slack_mb();
+    uint64_t rss_after = pcache_process_rss_mb();
+    uint64_t slack_mb = pcache_malloc_slack_mb();
     static bool logged;
     static uint32_t purge_count;
     purge_count++;
     if (!logged) {
         logged = true;
         if (try_all)
-            LOG("[vk] Scudo purge: M_PURGE_ALL (-104) %s (API %d, reason=%s, slack %llu->%llu MB)%s\n",
+            LOG("[vk] Scudo purge: M_PURGE_ALL (-104) %s (API %d, reason=%s, rss %llu -> %llu MB, slack %llu MB)%s\n",
                 all_ok ? "succeeded" : "failed", api, reason ? reason : "init",
-                (unsigned long long)slack_before, (unsigned long long)slack_after,
+                (unsigned long long)rss_before, (unsigned long long)rss_after, (unsigned long long)slack_mb,
                 all_ok ? "" : " -> fell back to M_PURGE (-101)");
         else
-            LOG("[vk] Scudo purge: M_PURGE (-101) (API %d < 34, reason=%s, slack %llu->%llu MB)\n",
-                api, reason ? reason : "init", (unsigned long long)slack_before, (unsigned long long)slack_after);
-    } else if (slack_before >= 16ull && (purge_count <= 24u || (purge_count % 8u) == 0u)) {
-        LOG("[vk] Scudo purge #%u (%s): slack %llu -> %llu MB\n",
-            purge_count, reason ? reason : "periodic",
-            (unsigned long long)slack_before, (unsigned long long)slack_after);
+            LOG("[vk] Scudo purge: M_PURGE (-101) (API %d < 34, reason=%s, rss %llu -> %llu MB, slack %llu MB)\n",
+                api, reason ? reason : "init",
+                (unsigned long long)rss_before, (unsigned long long)rss_after, (unsigned long long)slack_mb);
+    } else if (purge_count <= 24u || (purge_count % 8u) == 0u || rss_before > rss_after + 8ull) {
+        LOG("[vk] Scudo purge #%u (%s): rss %llu -> %llu MB (slack %llu MB)\n",
+            purge_count, reason ? reason : "event",
+            (unsigned long long)rss_before, (unsigned long long)rss_after, (unsigned long long)slack_mb);
     }
 }
 #endif
@@ -1184,26 +1199,19 @@ static void create_device(void) {
     ai.vulkanApiVersion = g_vk.api;
     VmaVulkanFunctions vf = {.vkGetInstanceProcAddr = vkGetInstanceProcAddr, .vkGetDeviceProcAddr = vkGetDeviceProcAddr};
     ai.pVulkanFunctions = &vf;  // (VMA_DYNAMIC_VULKAN_FUNCTIONS: from the driver volk loaded)
-    {   // Low RAM (exec.c vk_low_ram) or < 10 GB RAM with GPU-placed guest heap (~2.1 GB pinned up front):
-        // 16 MB VMA blocks instead of VMA's 256 MB default so temporary Purah Pad map, inventory, and pause menu
-        // textures/buffers cannot grab and permanently pin large VMA blocks and eviction frees empty blocks twice as fast.
-        extern bool vk_low_ram(void), vk_low_ram_auto(long *total_mb), vk_heap_file_asked(void);
-        bool vk_turnip_path_on(int setting);
-        long total_mb = 0;
-        vk_low_ram_auto(&total_mb);
-        bool ram_ok = !total_mb || total_mb >= 7 * 1024 || getenv("LARECOMP_HEAP_ANY_RAM") != NULL;
-        bool heap_will_place = ram_ok &&
-                               ((g_vk.map_placed && !getenv("LARECOMP_VK_NO_PLACED") && vk_turnip_path_on(g_settings.gpu_heap)) ||
-                                (vk_heap_file_asked() && g_settings.gpu_heap != 0));
-        bool placed_tight = heap_placed_tight_ram(heap_will_place, total_mb > 0 ? ((uint64_t)total_mb << 20) : 0ull);
+    {   // Low RAM (exec.c vk_low_ram) or <= 8 GB (< 10 GB) unified tight-RAM (BOTH GPU-Mem-On and GPU-Mem-Off):
+        // 2 MB VMA blocks instead of VMA's 256 MB default so temporary Purah Pad map, inventory, and pause menu
+        // textures/buffers cannot grab and permanently pin large VMA blocks and eviction frees empty blocks immediately.
+        extern bool vk_low_ram(void), vk_tight_ram_8gb(void);
+        bool tight_8gb = vk_tight_ram_8gb();
         const char *blk_env = getenv("LARECOMP_VMA_BLOCK_MB");
-        uint64_t blk = heap_vma_block_size_bytes(vk_low_ram(), placed_tight, blk_env ? atol(blk_env) : 0L);
+        uint64_t blk = heap_vma_block_size_bytes(vk_low_ram(), tight_8gb, blk_env ? atol(blk_env) : 0L);
         if (blk) {
             ai.preferredLargeHeapBlockSize = blk;
             LOG("[vk] VMA large heap block size: %llu MB (%s)\n", (unsigned long long)(blk >> 20),
-                blk_env && *blk_env ? "LARECOMP_VMA_BLOCK_MB" : vk_low_ram() ? "low RAM" : "placed heap < 10 GB RAM");
+                blk_env && *blk_env ? "LARECOMP_VMA_BLOCK_MB" : vk_low_ram() ? "low RAM" : "unified <=8 GB RAM");
         }
-        if ((vk_low_ram() || placed_tight) && !getenv("LARECOMP_NO_MALLOC_TRIM")) {
+        if ((vk_low_ram() || tight_8gb) && !getenv("LARECOMP_NO_MALLOC_TRIM")) {
             // Limit Bionic Scudo's secondary mmap cache (default caches up to 32 multi-MB blocks) so freed
             // >256 KB compiler/shader/scratch buffers munmap back to the kernel immediately on tight RAM.
             mallopt(M_CACHE_COUNT_MAX, 4);
@@ -1575,9 +1583,9 @@ static void create_swapchain(void) {
                                      .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
-            extern bool vk_low_ram(void), vk_placed_tight_ram(void);
+            extern bool vk_low_ram(void), vk_tight_ram_8gb(void);
             VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-                                          .flags = (vk_low_ram() || vk_placed_tight_ram())
+                                          .flags = (vk_low_ram() || vk_tight_ram_8gb())
                                                        ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT
                                                        : 0};
             VK_CHECK(vmaCreateImage(g_vk.vma, &ci2, &ai, &g_vk.sc_images[i], &prerot_mem[i], NULL));
@@ -1646,21 +1654,23 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
     int mode = g_settings.fps_mode;
-    float want = mode == 4 && vk_between_target() != 30 ? (float)vk_between_target()
-               : mode == 5 && vk_unlocked_fps() > 60 ? (float)vk_unlocked_fps() : 0.0f;
-    bool fg = false;
-    if (vk_framegen_status(NULL) > 0) {  // (1 generating, 2 waiting, 3 no refresh left)
+    int env_nfg_cap = heap_s2nfg_target_fps(getenv("LARECOMP_S2NFG_TARGET_FPS"));
+    int nfg_cap = vk_nfg_on() ? vk_nfg_target_fps() : env_nfg_cap;
+    bool fg_active = vk_framegen_status(NULL) > 0;
+    int fg_mult_fps = 0;
+    if (fg_active) {
         int base = mode == 1 ? 30 : mode == 3 ? 20 : mode == 4 ? vk_between_fps() : mode == 5 ? vk_unlocked_fps() : 60;
         int mult = vk_nfg_on() ? 2 : g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
-        int nfg_cap = vk_nfg_on() ? vk_nfg_target_fps() : 0;
-        if (nfg_cap > 0) {
-            want = heap_s2nfg_window_want_fps(nfg_cap, base * mult);
-            fg = want > 0.0f;
-        } else {
-            want = (float)(base * mult), fg = true;
-        }
+        fg_mult_fps = base * mult;
     }
+    float want = heap_window_target_fps_p19(mode, vk_between_target(), vk_unlocked_fps(),
+                                            nfg_cap, fg_active, fg_mult_fps);
     if (aw == asked_aw && want == asked) return;
+    if (want <= 0.0f && asked <= 0.0f) {
+        asked_aw = aw;
+        asked = 0.0f;
+        return;
+    }
     static int (*set_rate)(struct ANativeWindow *, float, int8_t);
     static int (*set_rate2)(struct ANativeWindow *, float, int8_t, int8_t);
     static bool looked;
@@ -1670,11 +1680,13 @@ static void android_frame_rate(struct ANativeWindow *aw) {
         set_rate = lib ? (int (*)(struct ANativeWindow *, float, int8_t))dlsym(lib, "ANativeWindow_setFrameRate") : NULL;
         set_rate2 = lib ? (int (*)(struct ANativeWindow *, float, int8_t, int8_t))dlsym(lib, "ANativeWindow_setFrameRateWithChangeStrategy") : NULL;
     }
-    int8_t compat = want > 0 && !fg ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE  // (generated: at least that rate)
-                                    : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
-    int r = set_rate2 ? set_rate2(aw, want, compat, 1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */)
+    int8_t compat = want > 0.0f ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                                : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
+    // p19 SurfaceFlinger cadence lock: FIXED_SOURCE + ONLY_IF_SEAMLESS (0) paces 30 fps cleanly on 60/120 Hz panels.
+    int r = set_rate2 ? set_rate2(aw, want, compat, 0 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS */)
           : set_rate ? set_rate(aw, want, compat) : -1;
-    if (want != asked) LOG("[vk] the window asks for %.0f fps content (%d)\n", want, r);
+    if (want != asked)
+        LOG("[vk] the window asks for %.0f fps content (fixed_source, seamless, r=%d)\n", want, r);
     asked_aw = aw, asked = want;
 }
 
@@ -3241,8 +3253,8 @@ static uint32_t pcs_pipes_destroyed_since_purge;
 static size_t pcs_saved;      // (the cache's size at the last read or save)
 static uint64_t pcs_saved_ms, pcs_last_purge_ms, pcs_last_cold_purged;
 static unsigned pcs_big_mb(void) {
-    extern bool vk_low_ram(void), vk_placed_tight_ram(void);
-    return heap_pcache_big_mb(vk_low_ram(), vk_placed_tight_ram(), getenv("LARECOMP_PCACHE_BIG_MB"));
+    extern bool vk_low_ram(void), vk_tight_ram_8gb(void);
+    return heap_pcache_big_mb(vk_low_ram(), vk_tight_ram_8gb(), getenv("LARECOMP_PCACHE_BIG_MB"));
 }
 static uint64_t pcs_big_wait_ms(void) {
     const char *e = getenv("LARECOMP_PCACHE_SAVE_BIG_S");
@@ -3437,10 +3449,10 @@ static void pcache_autosave_poll(void) {
             pcs_save_if_grown(false);
         }
     }
-    // Periodic & event-driven Scudo M_PURGE_ALL (-104) sweep off the hot draw path:
+    // p19 Event-driven Scudo M_PURGE_ALL (-104) sweep off the hot draw path (NO fordblks >= 48 MB re-trigger spam!):
     //   1) >= 12 new cold shader translations since last purge (reclaims shaderc/glslang scudo:secondary slabs),
-    //   2) every 30 s while MemAvailable < 1100 MB (or every 8 s < 550 MB),
-    //   3) >= 20 s rate-limited whenever malloc mapped slack >= 48 MB, or 60 s normal cadence.
+    //   2) every 45 s while MemAvailable < 900 MB (or every 15 s while < 550 MB),
+    //   3) event purges from vk-cache save, pipe_evict/prog_evict, and ~3 s post-load settle run via vk_purge_scudo().
     if (!getenv("LARECOMP_NO_MALLOC_TRIM") && now - last_mem_poll >= 5000) {
         last_mem_poll = now;
         uint64_t last_ms = __atomic_load_n(&pcs_last_purge_ms, __ATOMIC_RELAXED);
@@ -3450,10 +3462,9 @@ static void pcache_autosave_poll(void) {
             vk_purge_scudo("cold-shaders", false);
         } else {
             uint64_t av = pcache_mem_avail_mb();
-            uint64_t slack_mb = pcache_malloc_slack_mb();
-            if (heap_scudo_periodic_or_slack_purge_due(now, last_ms, av, slack_mb)) {
-                vk_purge_scudo(slack_mb >= (uint64_t)HEAP_SCUDO_PURGE_SLACK_MB ? "malloc-slack" : "periodic",
-                               av > 0 && av < (uint64_t)HEAP_MEM_PRESSURE_CRIT_MB);
+            if (heap_scudo_periodic_purge_due_p19(now, last_ms, av)) {
+                vk_purge_scudo(av < (uint64_t)HEAP_MEM_PRESSURE_WARN_MB ? "mem-pressure" : "low-mem-45s",
+                               av < (uint64_t)HEAP_MEM_PRESSURE_CRIT_MB);
             }
         }
     }
