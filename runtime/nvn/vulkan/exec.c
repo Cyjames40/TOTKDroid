@@ -133,6 +133,7 @@ static void vk_snaps_trim_idle(uint64_t done, bool force_idle);
 static void vc_trim_idle(uint64_t done, uint64_t now, uint64_t idle_frames, uint64_t target_bytes);
 static uint64_t vc_budget(void);
 static void ring_trim_idle(uint64_t done, uint64_t now);
+static uint64_t ring_pending_sub_bytes;  // p19: transient ring bytes allocated in current unsubmitted batch (safe flush trigger)
 static uint64_t stat_cb_bytes[2], stat_cb_n[2], stat_cb_copied, stat_cbwin;  // (LARECOMP_LOG_CBUF_BYTES: game constant buffers bound,
                                                                  // fixed [0] / dynamically indexed [1], and bytes copied)
 static uint64_t stat_pipe_binds, stat_set_binds;  // (graphics draws: pipelines / descriptor sets bound)
@@ -2062,7 +2063,6 @@ typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, u
 static Chunk *chunks;
 static int nchunks, active = -1;
 static uint64_t ring_retire_last_frame;
-static uint64_t ring_pending_sub_bytes;  // p19: transient ring bytes allocated in current unsubmitted batch (safe flush trigger)
 static uint64_t ring_active_gen = 1;  // bumped whenever active chunk rotates/resets (guards cross-submission span reuse)
 static uint64_t ring_chunk_gen = 1;   // unique monotonic generation per chunk activation (guards same-frame gcopy spans)
 static uint32_t g_ring_inval_gen = 1; // bumped whenever a ring chunk is destroyed (guards cross-submit ds_set_cache)

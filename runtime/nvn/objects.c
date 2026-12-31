@@ -430,15 +430,15 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
             plat_adpf_notify_workload(true, true, true, "world-enter");
 #endif
         }
+#ifdef __ANDROID__
         // p19: single post-load Scudo M_PURGE_ALL ~3 s after [synclag] on to reclaim loading-screen slabs for Game Hub.
         if (lag > 0 && world_on_ns && !post_load_purged && now_ns >= world_on_ns &&
             now_ns - world_on_ns >= (uint64_t)ECO_CPU_LOAD_SETTLE_MS * 1000000ull) {
             post_load_purged = true;
-#ifdef __ANDROID__
             extern void vk_purge_scudo(const char *reason, bool immediate);
             vk_purge_scudo("post-load", true);
-#endif
         }
+#endif
     } else {
         // Fallback when sync_lag is disabled or forced via env: still unlock 2 gameplay compiler workers once
         // 3D world frames are live (30 frames after first scene frame), and trigger post-load Scudo purge.
