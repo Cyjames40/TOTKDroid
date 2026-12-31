@@ -1137,7 +1137,7 @@ JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nati
     extern void vk_note_mem_trim(int severity);
     extern void vk_purge_scudo(const char *reason, bool immediate);
     vk_note_mem_trim(sev);
-    vk_purge_scudo(sev >= ANDROID_TRIM_HEAVY ? "trim-heavy" : "trim-light", sev >= ANDROID_TRIM_HEAVY);
+    vk_purge_scudo("trim-memory", sev >= ANDROID_TRIM_HEAVY);
     static int nlog;
     if (nlog++ < 24 || !(nlog % 8))
         LOG("[android] onTrimMemory(level=%d) -> native relief severity=%d\n", (int)level, sev);
@@ -1888,11 +1888,18 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                 } else {
                     s_errors++;
                     s_last_error = rc_cpu_cfg > 0 ? rc_cpu_cfg : (rc_gfx > 0 ? rc_gfx : err_legacy);
-                    create_retry_ns = plat_now_ns() + 10000000000ull;
-                    LOG("[android] performance hint session not created (gfx_rc=%d, cpu_cfg_rc=%d, legacy_errno=%d, pref_rate_ns=%lld, ntids=%d, tids=%d,%d)%s\n",
-                        rc_gfx, rc_cpu_cfg, err_legacy, (long long)s_pref_rate_ns, ntids,
-                        tids[0], ntids > 1 ? tids[1] : 0,
-                        ++create_fails >= 3 ? ": not asked for again" : ": again in 10 s");
+                    if (android_adpf_is_permanently_unsupported(s_pref_rate_ns, rc_gfx, rc_cpu_cfg)) {
+                        create_fails = 3;
+                        LOG("[android] performance hint session not created (gfx_rc=%d, cpu_cfg_rc=%d, legacy_errno=%d, pref_rate_ns=%lld, ntids=%d, tids=%d,%d): ADPF unsupported by device PowerHAL, disabling retries\n",
+                            rc_gfx, rc_cpu_cfg, err_legacy, (long long)s_pref_rate_ns, ntids,
+                            tids[0], ntids > 1 ? tids[1] : 0);
+                    } else {
+                        create_retry_ns = plat_now_ns() + 10000000000ull;
+                        LOG("[android] performance hint session not created (gfx_rc=%d, cpu_cfg_rc=%d, legacy_errno=%d, pref_rate_ns=%lld, ntids=%d, tids=%d,%d)%s\n",
+                            rc_gfx, rc_cpu_cfg, err_legacy, (long long)s_pref_rate_ns, ntids,
+                            tids[0], ntids > 1 ? tids[1] : 0,
+                            ++create_fails >= 3 ? ": not asked for again" : ": again in 10 s");
+                    }
                 }
             }
         } else if (s_extra_dirty && set_threads && s_presenting_tid > 0 && s_render_tid > 0) {

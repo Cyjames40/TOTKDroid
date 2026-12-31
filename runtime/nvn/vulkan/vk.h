@@ -279,10 +279,13 @@ uint64_t vk_cold_translate_count(void); // p18: total cold shader translations s
 void vk_purge_scudo(const char *reason, bool immediate);  // p18: async off-render-thread Scudo M_PURGE_ALL (-104)
 void vk_malloc_purge_request(bool immediate);         // Android: async low-priority Scudo M_PURGE off the render thread
 void vk_textures_reload_trim(void);   // prompt stale-RT + dead-resource trim on [synclag] off save-reload transitions
+bool vk_textures_area_load_trim_slice(void); // p20: sliced 2.5s area/shrine loading-screen trim (<=160 MB live)
 void vk_note_reload_trim(void);       // game/render signal for [synclag] off save-reload resource cleanup
+void vk_note_area_load_trim(void);    // p20: early 2.5s/75f loading-screen trim trigger for shrine/teleport transitions
 void vk_note_post_load_ring_trim(void); // p19: signal immediate loading-ring trim on loading -> world transition
 void vk_note_mem_trim(int severity);  // p19: Android onTrimMemory/onLowMemory non-blocking native relief trigger
-void vk_textures_mem_trim(int severity); // p19: render-thread texture relief pass on Android onTrimMemory
+bool vk_textures_mem_trim(int severity); // p20: non-blocking render-thread texture relief slice on Android onTrimMemory
+bool vk_textures_mem_trim_slice(void); // p20: continuation slice for onTrimMemory texture relief (<=32 tex/frame -> 260 MB)
 void vk_note_menu_exit(uint64_t frame); // starts 45-frame post-menu settle window deferring normal texture eviction
 void vk_note_drs_scale_change(uint64_t frame); // p13: accelerates fence-safe cleanup of orphaned previous-scale RS_SCENE RTs
 void vk_gcopy_frame_end(void);        // clears frame-scoped gcopy table cleanly at frame boundary

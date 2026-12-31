@@ -126,7 +126,8 @@ static void scudo_purge_now(const char *reason) {
             LOG("[vk] Scudo purge: M_PURGE (-101) (API %d < 34, reason=%s, rss %llu -> %llu MB, slack %llu MB)\n",
                 api, reason ? reason : "init",
                 (unsigned long long)rss_before, (unsigned long long)rss_after, (unsigned long long)slack_mb);
-    } else if (purge_count <= 24u || (purge_count % 8u) == 0u || rss_before > rss_after + 8ull) {
+    } else if (purge_count <= 24u || (purge_count % 8u) == 0u || rss_before > rss_after + 8ull ||
+               (reason && (!strcmp(reason, "trim-memory") || !strcmp(reason, "area-load")))) {
         LOG("[vk] Scudo purge #%u (%s): rss %llu -> %llu MB (slack %llu MB)\n",
             purge_count, reason ? reason : "event",
             (unsigned long long)rss_before, (unsigned long long)rss_after, (unsigned long long)slack_mb);

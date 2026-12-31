@@ -47,17 +47,17 @@ enum {
     HEAP_TEX_HUGE_PARTIAL_MIN_BYTES = (8 << 20), // >= 8 MB CPU-backed textures (e.g. 5120x5120 fmt 0x49) use partial WriteTexels uploads
     HEAP_WB_SMALL_SLOTS = 256,                  // 256 x 4 KB = 1.0 MB small write-back slots
     HEAP_WB_MED_SLOT_BYTES = (64 << 10),        // 64 KB medium write-back slots (covers 8..64 KB terrain normal/height mips)
-    HEAP_WB_MED_SLOTS_TIGHT = 64,               // p19: 64 x 64 KB = 4.0 MB medium tier on <=8 GB (BOTH modes)
+    HEAP_WB_MED_SLOTS_TIGHT = 48,               // p20: 48 x 64 KB = 3.0 MB medium tier on <=8 GB (BOTH modes)
     HEAP_WB_MED_SLOTS_DEFAULT = 96,             // 96 x 64 KB = 6.0 MB medium write-back tier on 12 GB+
-    HEAP_WB_LARGE_SLOT_BYTES = (320 << 10),     // p17/p19: 320 KB large write-back slots (covers 260x260 terrain tiles)
-    HEAP_WB_LARGE_SLOTS_TIGHT = 36,             // p19: 36 x 320 KB = 11.5 MB on <=8 GB (36+4=40 terrain tile slots; 20.5 MB total)
+    HEAP_WB_LARGE_SLOT_BYTES = (320 << 10),     // p17/p20: 320 KB large write-back slots (covers 260x260 terrain tiles)
+    HEAP_WB_LARGE_SLOTS_TIGHT = 24,             // p20: 24 x 320 KB = 7.5 MB on <=8 GB (24+8=32 terrain tile slots; 19.5 MB total)
     HEAP_WB_LARGE_SLOTS_DEFAULT = 64,           // p17: 64 x 320 KB = 20.0 MB on 12 GB+
     HEAP_WB_TIER_SMALL = 0,
     HEAP_WB_TIER_MED = 1,
     HEAP_WB_TIER_LARGE = 2,
     HEAP_WB_TIER_BIG = 3,
     HEAP_WB_BIG_SLOTS_DEFAULT = 12,       // p17: 12 x 1 MB big slots (1 + 6 + 20 + 12 = 39.0 MB total on 12 GB+)
-    HEAP_WB_BIG_SLOTS_TIGHT = 4,          // p19: 4 x 1 MB big slots (1 + 4 + 11.5 + 4 = 20.5 MB total on <=8 GB in BOTH modes)
+    HEAP_WB_BIG_SLOTS_TIGHT = 8,          // p20: 8 x 1 MB big slots (1 + 3 + 7.5 + 8 = 19.5 MB total on <=8 GB; 2x big slots vs p19!)
     HEAP_WB_BIG_SLOTS_MIN = 4,            // minimum tunable LARECOMP_WB_MB slots
     HEAP_WB_BIG_SLOTS_MAX = 64,           // maximum tunable LARECOMP_WB_MB slots
     HEAP_TEX_SMALL_ICON_MAX_DIM = 512,    // protect small offscreen 3D icon renders (e.g. fused weapon icons <= 512x512) from RT eviction
@@ -4674,4 +4674,205 @@ static inline uint64_t heap_ring_effective_idle_frames_p19(int nchunks, int keep
         if (os < cap) cap = os;
     }
     return cap;
+}
+
+// ================================================================== p20: Early Shrine/Area Loading-Screen Trim
+// (2.5 s / 75f -> <=160 MB live + vcache/ring/Scudo), Overflow Guard (>385 MB live / >570 MB VRAM: 60f idle,
+// 32 tex / 24 MB slice, 15f backoff, no mid-drain or 90f lockout), upgraded onTrimMemory(level>=15) relief
+// (45f idle -> 260 MB tex + 1400 pipes + immediate Scudo RSS log), and 19.5 MiB 256/48/24/8 write-back pool.
+enum {
+    // 1. Early area/shrine loading-screen transition trim (triggers before 15 s [synclag] off, skips 0.5-1.5 s menus):
+    HEAP_AREA_LOAD_TRIM_AWAY_NS = 2500000000ull,          // >= 2.5 s away from 3D world
+    HEAP_AREA_LOAD_TRIM_FRAMES = 75,                      // >= 75 present frames without 3D scene
+    HEAP_AREA_LOAD_TRIM_IDLE_FRAMES = 30,                 // evict stale RTs & non-UI/non-font textures unused >= 30f
+    HEAP_AREA_LOAD_TRIM_TARGET_MB = 160,                  // drain cleanly to <= 160 MB live during loading screen
+    HEAP_AREA_LOAD_TRIM_SLICE_COUNT = 128,                // sliced cleanly on idle loading frames to keep 30 fps
+
+    // 2. Overflow cap tier (> 385 MB live OR > 570 MB VRAM) above p19's smooth 365-385 MB high-pressure tier:
+    HEAP_TEX_OVERFLOW_OVER_MB_P20 = 100,                  // overflow trigger: eff_live > budget + 100 MB (> 385 MB on 285 MB)
+    HEAP_TEX_OVERFLOW_GPU_MEM_MB_P20 = 570,               // overflow trigger: total GPU VRAM > 570 MB (while eff_live > 320 MB)
+    HEAP_TEX_OVERFLOW_IDLE_FRAMES_P20 = 60,               // 60f (~2 s) idle floor (safe from p18's 30f thrash loop!)
+    HEAP_TEX_EVICT_OVERFLOW_SLICE_COUNT_P20 = 32,         // 32 tex/frame under overflow (> 385 MB / > 570 MB)
+    HEAP_TEX_EVICT_OVERFLOW_SLICE_BYTES_P20 = (24 << 20), // 24 MB/frame under overflow
+    HEAP_TEX_OVERFLOW_BACKOFF_FRAMES_P20 = 15,            // bounded 15-frame low-yield backoff under overflow
+
+    // 3. Upgraded Android onTrimMemory(level >= 15) relief thresholds:
+    HEAP_TEX_TRIM_MEM_IDLE_FRAMES_P20 = 45,               // evict non-font textures unused >= 45f
+    HEAP_TEX_TRIM_MEM_TARGET_MB_P20 = 260,                // drain down to <= 260 MB live
+    HEAP_TEX_TRIM_MEM_SLICE_COUNT_P20 = 32,               // <= 32 tex/frame non-blocking relief
+    HEAP_PIPE_TRIM_TARGET_P20 = 1400,                     // trim unused graphics pipelines toward 1400 on severity >= 2
+};
+
+// p20 early area-load trim gate:
+//   - Fires ONCE per loading-screen episode when away from 3D world (not on title, not in menu) for
+//     >= 2.5 s (2,500,000,000 ns) AND >= 75 present frames since the last 3D scene frame (skipping quick 0.5-1.5 s menus!).
+static inline bool heap_area_load_trim_due(bool in_world, bool on_title, bool in_menu, uint64_t world_since,
+                                           uint64_t now_frame, uint64_t scene_frame, uint64_t away_ns,
+                                           bool already_trimmed) {
+    if (in_world || on_title || in_menu || !world_since || already_trimmed) return false;
+    if (away_ns < (uint64_t)HEAP_AREA_LOAD_TRIM_AWAY_NS) return false;
+    if (scene_frame && now_frame >= scene_frame && (now_frame - scene_frame) < (uint64_t)HEAP_AREA_LOAD_TRIM_FRAMES)
+        return false;
+    return true;
+}
+
+// Target bytes for area-load transition trim (<= 160 MB live, capped to budget if budget < 160 MB).
+static inline uint64_t heap_area_load_trim_target_bytes(uint64_t budget_bytes) {
+    uint64_t cap = (uint64_t)HEAP_AREA_LOAD_TRIM_TARGET_MB << 20;
+    return (budget_bytes && budget_bytes < cap) ? budget_bytes : cap;
+}
+
+// Target bytes for upgraded Android onTrimMemory(level >= 15) texture relief (<= 260 MB live, or low-water if smaller).
+static inline uint64_t heap_tex_mem_trim_target_bytes_p20(uint64_t budget_bytes) {
+    uint64_t cap = (uint64_t)HEAP_TEX_TRIM_MEM_TARGET_MB_P20 << 20;
+    if (!budget_bytes) return cap;
+    return budget_bytes < cap ? budget_bytes : cap;
+}
+
+// p20 overflow cap ceiling (budget + 100 MB = 385 MB on 285 MB budget).
+static inline uint64_t heap_tex_overflow_ceiling_bytes_p20(uint64_t budget_bytes) {
+    return budget_bytes ? budget_bytes + ((uint64_t)HEAP_TEX_OVERFLOW_OVER_MB_P20 << 20) : 0ull;
+}
+
+// p20 overflow cap detector: eff_live > 385 MB (budget + 100 MB) OR (gpu_mem > 570 MB && eff_live > 320 MB stop target)
+// OR (MemAvailable CRIT && eff_live > 320 MB).
+static inline bool heap_tex_overflow_active_p20(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                uint64_t gpu_mem_bytes, int mem_pressure) {
+    if (!budget_bytes) return false;
+    if (eff_live_bytes > heap_tex_overflow_ceiling_bytes_p20(budget_bytes)) return true;
+    uint64_t stop_tgt = heap_tex_high_pressure_target_bytes_p19(budget_bytes);  // 320 MB
+    if (gpu_mem_bytes > ((uint64_t)HEAP_TEX_OVERFLOW_GPU_MEM_MB_P20 << 20) && eff_live_bytes > stop_tgt)
+        return true;
+    return mem_pressure >= HEAP_MEM_PRESSURE_CRIT && eff_live_bytes > stop_tgt;
+}
+
+// p20 bounded low-yield backoff for overflow (15f) vs high-pressure (30f).
+static inline uint64_t heap_tex_hard_cap_backoff_frames_p20(bool overflow_cap, uint32_t hard_cap_low_yield_streak) {
+    if (hard_cap_low_yield_streak == 0u) return 0ull;
+    return overflow_cap ? (uint64_t)HEAP_TEX_OVERFLOW_BACKOFF_FRAMES_P20
+                        : (uint64_t)HEAP_TEX_HARD_CAP_BACKOFF_FRAMES_P19;
+}
+
+// p20 progressive minimum idle floor:
+//   - hard_oom: oom_min_idle (12f / 1f)
+//   - overflow_cap (> 385 MB live / > 570 MB VRAM / CRIT): 60f (~2 s, safe from p18's 30f thrash loop!)
+//   - hard_cap (365..385 MB) / soft emergency (301..365 MB): 90f (preserves p19's smooth zero-thrash Hyrule Field!)
+//   - normal cooldown: normal_idle (150f)
+static inline uint64_t heap_tex_min_idle_p20(uint64_t normal_idle, bool overflow_cap, bool hard_cap,
+                                             bool emergency, bool hard_oom, uint64_t oom_min_idle) {
+    if (hard_oom) return oom_min_idle;
+    uint64_t cap = normal_idle;
+    if (overflow_cap) cap = (uint64_t)HEAP_TEX_OVERFLOW_IDLE_FRAMES_P20;
+    else if (hard_cap || emergency) cap = (uint64_t)HEAP_TEX_HIGH_PRESSURE_IDLE_FRAMES_P19;
+    return cap < normal_idle ? cap : normal_idle;
+}
+
+static inline void heap_tex_evict_slice_limits_p20(bool overflow_cap, bool hard_cap, bool emergency, bool hard_oom,
+                                                   int *out_max_count, uint64_t *out_max_bytes) {
+    if (hard_oom) {
+        if (out_max_count) *out_max_count = HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT;
+        if (out_max_bytes) *out_max_bytes = UINT64_MAX;
+        return;
+    }
+    if (overflow_cap) {
+        if (out_max_count) *out_max_count = HEAP_TEX_EVICT_OVERFLOW_SLICE_COUNT_P20;
+        if (out_max_bytes) *out_max_bytes = (uint64_t)HEAP_TEX_EVICT_OVERFLOW_SLICE_BYTES_P20;
+        return;
+    }
+    if (hard_cap) {
+        if (out_max_count) *out_max_count = HEAP_TEX_EVICT_HARD_CAP_SLICE_COUNT_P19;
+        if (out_max_bytes) *out_max_bytes = (uint64_t)HEAP_TEX_EVICT_HARD_CAP_SLICE_BYTES_P19;
+        return;
+    }
+    heap_tex_evict_slice_limits_ex(emergency, false, out_max_count, out_max_bytes);
+}
+
+static inline bool heap_tex_evict_slice_should_stop_p20(bool overflow_cap, bool hard_cap, bool emergency, bool hard_oom,
+                                                        int evicted, uint64_t freed_bytes) {
+    int max_cnt = 0;
+    uint64_t max_bytes = 0ull;
+    heap_tex_evict_slice_limits_p20(overflow_cap, hard_cap, emergency, hard_oom, &max_cnt, &max_bytes);
+    return evicted >= max_cnt || (max_bytes != UINT64_MAX && freed_bytes >= max_bytes);
+}
+
+// p20 frame slice gate:
+//   - Overflow cap (> 385 MB live OR > 570 MB VRAM): bypasses normal-emergency `low_yield_streak` (90f/180f/300f)
+//     completely, enforces bounded 15f backoff ONLY when `!draining`, and continues active drains consecutively.
+//   - High-pressure cap (365..385 MB live / > 580 MB VRAM / WARN): keeps p19's 16-tex/90f smoothness, enforces
+//     bounded 30f backoff ONLY when `!draining` (fixes p19's mid-drain 30f crawl on small textures!).
+static inline bool heap_tex_budget_should_evict_slice_p20(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                          uint64_t gpu_mem_bytes, int mem_pressure,
+                                                          uint64_t target_bytes,
+                                                          uint64_t now_frame, uint64_t last_evict_frame,
+                                                          uint64_t last_slice_frame, uint64_t menu_exit_frame,
+                                                          uint32_t low_yield_streak, uint64_t last_hard_cap_frame,
+                                                          uint32_t hard_cap_low_yield_streak, bool draining,
+                                                          bool *out_overflow_cap, bool *out_hard_cap,
+                                                          bool *out_emergency, bool *out_continue_drain) {
+    if (out_overflow_cap) *out_overflow_cap = false;
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (out_continue_drain) *out_continue_drain = false;
+    if (!budget_bytes) return false;
+    if (last_slice_frame && now_frame == last_slice_frame) return false;
+    bool overflow = heap_tex_overflow_active_p20(eff_live_bytes, budget_bytes, gpu_mem_bytes, mem_pressure);
+    uint64_t hp_tgt = heap_tex_high_pressure_target_bytes_p19(budget_bytes);
+    bool high_p = overflow ||
+                  (heap_tex_high_pressure_active_p19(eff_live_bytes, budget_bytes, gpu_mem_bytes, mem_pressure) &&
+                   eff_live_bytes > hp_tgt);
+    if (high_p) {
+        if (!draining) {
+            uint64_t hc_cd = heap_tex_hard_cap_backoff_frames_p20(overflow, hard_cap_low_yield_streak);
+            if (hc_cd > 0ull && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+                now_frame - last_hard_cap_frame < hc_cd)
+                return false;
+        }
+        if (out_overflow_cap) *out_overflow_cap = overflow;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        if (out_continue_drain) *out_continue_drain = draining;
+        return true;
+    }
+    return heap_tex_budget_should_evict_slice_v2(eff_live_bytes, budget_bytes, target_bytes, now_frame,
+                                                 last_evict_frame, last_slice_frame, menu_exit_frame,
+                                                 low_yield_streak, draining, out_emergency, out_continue_drain);
+}
+
+// p20 pre-allocation guard: exposes overflow_cap (> 385 MB / > 570 MB / CRIT) with 15f backoff alongside hard_cap.
+static inline bool heap_tex_prealloc_should_evict_p20(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                      uint64_t gpu_mem_bytes, int mem_pressure,
+                                                      uint64_t req_bytes,
+                                                      uint64_t now_frame, uint64_t last_evict_frame,
+                                                      uint64_t last_slice_frame, uint32_t low_yield_streak,
+                                                      uint64_t last_hard_cap_frame, uint32_t hard_cap_low_yield_streak,
+                                                      bool *out_overflow_cap, bool *out_hard_cap, bool *out_emergency) {
+    if (out_overflow_cap) *out_overflow_cap = false;
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (!budget_bytes || !req_bytes) return false;
+    uint64_t projected = (UINT64_MAX - eff_live_bytes < req_bytes) ? UINT64_MAX : (eff_live_bytes + req_bytes);
+    bool overflow = heap_tex_overflow_active_p20(projected, budget_bytes, gpu_mem_bytes, mem_pressure);
+    uint64_t hp_tgt = heap_tex_high_pressure_target_bytes_p19(budget_bytes);
+    bool high_p = overflow ||
+                  (heap_tex_high_pressure_active_p19(projected, budget_bytes, gpu_mem_bytes, mem_pressure) &&
+                   projected > hp_tgt);
+    if (req_bytes >= (uint64_t)HEAP_TEX_PREALLOC_HARD_MIN_BYTES_P19 && high_p) {
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        uint64_t hc_cd = heap_tex_hard_cap_backoff_frames_p20(overflow, hard_cap_low_yield_streak);
+        if (hc_cd > 0ull && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+            now_frame - last_hard_cap_frame < hc_cd)
+            return false;
+        if (out_overflow_cap) *out_overflow_cap = overflow;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        return true;
+    }
+    return heap_tex_prealloc_should_evict_v3(eff_live_bytes, budget_bytes, req_bytes, now_frame,
+                                             last_evict_frame, last_slice_frame, low_yield_streak, out_emergency);
+}
+
+// p20 upgraded onTrimMemory(level >= 15) pipeline target (trim toward 1400 on severity >= 2).
+static inline int heap_pipe_mem_trim_target_p20(int keep, int severity) {
+    if (keep <= 0 || severity < 2) return keep;
+    return keep > (int)HEAP_PIPE_TRIM_TARGET_P20 ? (int)HEAP_PIPE_TRIM_TARGET_P20 : keep;
 }

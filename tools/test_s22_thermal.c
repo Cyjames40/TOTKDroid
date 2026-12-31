@@ -617,12 +617,13 @@ int main(void) {
     assert(heap_vc_dedicated_alloc(false, true, 128 * 1024) == false);
     assert(heap_vc_dedicated_alloc(false, false, 16 * MB) == false);
     assert(HEAP_WB_SMALL_SLOTS == 256);
-    assert(heap_wb_med_slots(true) == 64);              // p19: 64 x 64 KB = 4.0 MB on <=8 GB (BOTH modes)
+    assert(heap_wb_med_slots(true) == 48);              // p20: 48 x 64 KB = 3.0 MB on <=8 GB (BOTH modes)
     assert(heap_wb_med_slots(false) == 96);             // 96 x 64 KB = 6.0 MB on 12 GB+
-    assert(heap_wb_large_slots(true) == 36);            // p19: 36 x 320 KB = 11.5 MB on <=8 GB (36+4=40 terrain tile slots)
+    assert(HEAP_WB_LARGE_SLOT_BYTES == (320 << 10));    // 320 KB large slots (covers 260x260 terrain tiles)
+    assert(heap_wb_large_slots(true) == 24);            // p20: 24 x 320 KB = 7.5 MB on <=8 GB (24+8=32 terrain tile slots)
     assert(heap_wb_large_slots(false) == 64);           // 64 x 320 KB = 20.0 MB on 12 GB+
-    assert(heap_wb_big_slots(true, NULL) == 4);         // p19: 1 + 4 + 11.5 + 4 = 20.5 MB exact on <=8 GB (BOTH modes)
-    assert(heap_wb_big_slots(true, "") == 4);
+    assert(heap_wb_big_slots(true, NULL) == 8);         // p20: 1 + 3 + 7.5 + 8 = 19.5 MiB exact on <=8 GB (2x big slots vs p19!)
+    assert(heap_wb_big_slots(true, "") == 8);
     assert(heap_wb_big_slots(false, NULL) == 12);       // 1 + 6 + 20 + 12 = 39.0 MB exact on 12 GB+
     assert(heap_wb_big_slots(true, "24") == 24);        // LARECOMP_WB_MB override
     assert(heap_wb_big_slots(true, "1") == 4);          // clamped >= 4
@@ -2919,7 +2920,7 @@ int main(void) {
             assert(heap_wb_range_in_pool(PBASE, 0ull, PBASE, PSIZE) == false);
             assert(heap_wb_range_in_pool(PBASE, 512ull, PBASE, 0ull) == false);
 
-            // 3. 4-tier 20.5 MB tight / 39.0 MB default write-back pool & 260x260 terrain tile routing:
+            // 3. p20 4-tier 19.5 MiB tight / 39.0 MiB default write-back pool (256/48/24/8: 2x big slots, -0.75 MiB vs p19):
             uint64_t tight_wb_bytes = (uint64_t)HEAP_WB_SMALL_SLOTS * 4096ull +
                                       (uint64_t)heap_wb_med_slots(true) * (uint64_t)HEAP_WB_MED_SLOT_BYTES +
                                       (uint64_t)heap_wb_large_slots(true) * (uint64_t)HEAP_WB_LARGE_SLOT_BYTES +
@@ -2928,13 +2929,15 @@ int main(void) {
                                     (uint64_t)heap_wb_med_slots(false) * (uint64_t)HEAP_WB_MED_SLOT_BYTES +
                                     (uint64_t)heap_wb_large_slots(false) * (uint64_t)HEAP_WB_LARGE_SLOT_BYTES +
                                     (uint64_t)heap_wb_big_slots(false, NULL) * (1024ull * 1024ull);
-            assert(tight_wb_bytes == (20ull * MB + 256ull * 1024ull));  // exact 20.25 MiB (1 + 4 + 11.25 + 4; 40 tile slots)
+            assert(tight_wb_bytes == (19ull * MB + 512ull * 1024ull));  // exact 19.5 MiB (1 + 3 + 7.5 + 8; 32 terrain tile slots)
             assert(def_wb_bytes == 39ull * MB);
             assert(heap_wb_select_tier4(4096ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_SMALL);
             assert(heap_wb_select_tier4(65536ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_MED);
             assert(heap_wb_select_tier4(260ull * 260ull * 2ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_LARGE); // 132 KB terrain normal
             assert(heap_wb_select_tier4(260ull * 260ull * 4ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_LARGE); // 264 KB terrain height
             assert(heap_wb_select_tier4(327681ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_BIG);
+            assert(heap_wb_select_tier4(512ull * 1024ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_BIG);
+            assert(heap_wb_select_tier4(1024ull * 1024ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_BIG);
 
             // 4. Cross-submit StageSnap reuse within same frame:
             assert(heap_stage_snap_seq_valid(false, false, 10ull, 10ull, 5ull, 5ull, 2ull, 2ull, 7u, 7u) == true);   // same seq always OK
@@ -3354,8 +3357,108 @@ int main(void) {
             assert(heap_tex_pageout_kind_p19(HB + 0x10000, 1 << 20, AB, AS, HB, HS, false, false, false, true, 0, false) == HEAP_TEX_PAGEOUT_NONE);
             assert(heap_tex_pageout_kind_p19(AB + 0x10000, 1 << 20, AB, AS, HB, HS, false, false, false, true, 0, false) == HEAP_TEX_PAGEOUT_NONE);
         }
+
+        // ---- p20 pass: (1) 2.5 s / 75f early area-load trim (<=160 MB live), (2) >385 MB / >570 MB overflow guard
+        //                (60f idle / 32-tex / 24 MB / 15f backoff bypassing 90f lockout) + upgraded onTrimMemory relief
+        //                (45f -> 260 MB / 1400 pipes), (3) 19.5 MiB 256/48/24/8 wb pool, (4) ADPF EOPNOTSUPP stop ----
+        {
+            const uint64_t MB20 = 1ull << 20;
+            const uint64_t MS20 = 1000000ull;
+            const uint64_t b285 = 285ull * MB20;
+
+            // (1) Early area-load trim trigger (>= 2.5 s AND >= 75 frames away from 3D world; skips quick 0.5-1.5 s menus):
+            assert(!heap_area_load_trim_due(true, false, false, 100ull, 500ull, 499ull, 5000 * MS20, false));  // in world -> false
+            assert(!heap_area_load_trim_due(false, true, false, 100ull, 500ull, 400ull, 5000 * MS20, false));  // on title -> false
+            assert(!heap_area_load_trim_due(false, false, true, 100ull, 500ull, 400ull, 5000 * MS20, false));  // in menu -> false
+            assert(!heap_area_load_trim_due(false, false, false, 0ull, 500ull, 400ull, 5000 * MS20, false));   // pre-boot -> false
+            assert(!heap_area_load_trim_due(false, false, false, 100ull, 445ull, 400ull, 1500 * MS20, false)); // 1.5 s quick menu -> false
+            assert(!heap_area_load_trim_due(false, false, false, 100ull, 474ull, 400ull, 2499 * MS20, false)); // < 2.5 s & < 75f -> false
+            assert(!heap_area_load_trim_due(false, false, false, 100ull, 474ull, 400ull, 2600 * MS20, false)); // < 75f -> false
+            assert(!heap_area_load_trim_due(false, false, false, 100ull, 475ull, 400ull, 2000 * MS20, false)); // < 2.5 s (60fps menu) -> false
+            assert(heap_area_load_trim_due(false, false, false, 100ull, 475ull, 400ull, 2500 * MS20, false) == true); // >= 2.5 s & >= 75f -> FIRE!
+            assert(!heap_area_load_trim_due(false, false, false, 100ull, 500ull, 400ull, 3000 * MS20, true));  // one-shot -> false once trimmed
+            assert(heap_area_load_trim_target_bytes(b285) == 160ull * MB20);
+            assert(heap_area_load_trim_target_bytes(128ull * MB20) == 128ull * MB20);
+            assert(HEAP_AREA_LOAD_TRIM_IDLE_FRAMES == 30);
+
+            // (2) Overflow guard (> 385 MB live OR > 570 MB VRAM): 60f idle, 32 tex / 24 MB slice, 15f backoff:
+            assert(heap_tex_overflow_ceiling_bytes_p20(b285) == 385ull * MB20);
+            assert(heap_tex_overflow_active_p20(380ull * MB20, b285, 560ull * MB20, HEAP_MEM_PRESSURE_NONE) == false);
+            assert(heap_tex_overflow_active_p20(386ull * MB20, b285, 540ull * MB20, HEAP_MEM_PRESSURE_NONE) == true);
+            assert(heap_tex_overflow_active_p20(330ull * MB20, b285, 575ull * MB20, HEAP_MEM_PRESSURE_NONE) == true);
+            assert(heap_tex_overflow_active_p20(315ull * MB20, b285, 575ull * MB20, HEAP_MEM_PRESSURE_NONE) == false); // <= 320 MB stop target
+            assert(heap_tex_overflow_active_p20(330ull * MB20, b285, 500ull * MB20, HEAP_MEM_PRESSURE_CRIT) == true);
+
+            // Progressive idle floors: normal 150f / soft-emerg 90f / 365-385 MB high-press 90f / >385 MB overflow 60f / OOM 1f:
+            assert(heap_tex_min_idle_p20(150ull, false, false, false, false, 12ull) == 150ull);
+            assert(heap_tex_min_idle_p20(150ull, false, false, true, false, 12ull) == 90ull);
+            assert(heap_tex_min_idle_p20(150ull, false, true, true, false, 12ull) == 90ull);  // 365-385 MB keeps p19 90f smoothness!
+            assert(heap_tex_min_idle_p20(150ull, true, true, true, false, 12ull) == 60ull);   // >385 MB / >570 MB uses 60f (safe from 30f thrash!)
+            assert(heap_tex_min_idle_p20(150ull, true, true, true, true, 1ull) == 1ull);
+
+            // Progressive slice limits: 16/16 MB high-pressure (365-385 MB), 32/24 MB overflow (>385 MB / >570 MB), 512/uncapped OOM:
+            int p20_cnt = 0; uint64_t p20_b = 0;
+            heap_tex_evict_slice_limits_p20(false, true, true, false, &p20_cnt, &p20_b);
+            assert(p20_cnt == 16 && p20_b == 16ull * MB20);
+            heap_tex_evict_slice_limits_p20(true, true, true, false, &p20_cnt, &p20_b);
+            assert(p20_cnt == 32 && p20_b == 24ull * MB20);
+            heap_tex_evict_slice_limits_p20(true, true, true, true, &p20_cnt, &p20_b);
+            assert(p20_cnt == HEAP_TEX_EVICT_EMERGENCY_MAX_COUNT && p20_b == UINT64_MAX);
+
+            // Bounded backoff: 15f under overflow vs 30f under 365-385 MB high-pressure:
+            assert(heap_tex_hard_cap_backoff_frames_p20(true, 0u) == 0ull);
+            assert(heap_tex_hard_cap_backoff_frames_p20(true, 1u) == 15ull);
+            assert(heap_tex_hard_cap_backoff_frames_p20(false, 1u) == 30ull);
+
+            // Overflow bypasses normal-emergency 90f/180f/300f `low_yield_streak` completely AND continues active drains
+            // without mid-drain backoff; idle (`!draining`) respects bounded 15f overflow backoff:
+            bool p20_ov = false, p20_hc = false, p20_em = false, p20_cont = false;
+            assert(heap_tex_budget_should_evict_slice_p20(420ull * MB20, b285, 650ull * MB20, HEAP_MEM_PRESSURE_NONE,
+                                                          320ull * MB20, 505ull, 500ull, 504ull, 500ull, 4u, 480ull, 0u, false,
+                                                          &p20_ov, &p20_hc, &p20_em, &p20_cont) &&
+                   p20_ov && p20_hc && p20_em && !p20_cont);
+            // Active drain (`draining == true`) continues every frame even with hard_cap_low_yield_streak > 0:
+            assert(heap_tex_budget_should_evict_slice_p20(400ull * MB20, b285, 590ull * MB20, HEAP_MEM_PRESSURE_NONE,
+                                                          320ull * MB20, 506ull, 500ull, 505ull, 0ull, 4u, 505ull, 2u, true,
+                                                          &p20_ov, &p20_hc, &p20_em, &p20_cont) &&
+                   p20_ov && p20_hc && p20_em && p20_cont);
+            // Idle (`!draining`) under overflow respects bounded 15f backoff (blocks at +14f, fires at +15f):
+            assert(!heap_tex_budget_should_evict_slice_p20(400ull * MB20, b285, 590ull * MB20, HEAP_MEM_PRESSURE_NONE,
+                                                           320ull * MB20, 514ull, 500ull, 513ull, 0ull, 4u, 500ull, 1u, false,
+                                                           &p20_ov, &p20_hc, &p20_em, &p20_cont));
+            assert(heap_tex_budget_should_evict_slice_p20(400ull * MB20, b285, 590ull * MB20, HEAP_MEM_PRESSURE_NONE,
+                                                          320ull * MB20, 515ull, 500ull, 514ull, 0ull, 4u, 500ull, 1u, false,
+                                                          &p20_ov, &p20_hc, &p20_em, &p20_cont) && p20_ov && p20_hc);
+            // 365-385 MB high-pressure (with gpu_mem <= 570 MB) stays non-overflow with 30f backoff:
+            assert(!heap_tex_budget_should_evict_slice_p20(375ull * MB20, b285, 550ull * MB20, HEAP_MEM_PRESSURE_NONE,
+                                                           320ull * MB20, 529ull, 500ull, 528ull, 0ull, 0u, 500ull, 1u, false,
+                                                           &p20_ov, &p20_hc, &p20_em, &p20_cont));
+            assert(heap_tex_budget_should_evict_slice_p20(375ull * MB20, b285, 550ull * MB20, HEAP_MEM_PRESSURE_NONE,
+                                                          320ull * MB20, 530ull, 500ull, 529ull, 0ull, 0u, 500ull, 1u, false,
+                                                          &p20_ov, &p20_hc, &p20_em, &p20_cont) && !p20_ov && p20_hc);
+            // Prealloc exposes overflow_cap on >385 MB / >570 MB bursts:
+            assert(heap_tex_prealloc_should_evict_p20(386ull * MB20, b285, 575ull * MB20, HEAP_MEM_PRESSURE_NONE,
+                                                      2ull * MB20, 600ull, 590ull, 599ull, 4u, 550ull, 0u,
+                                                      &p20_ov, &p20_hc, &p20_em) &&
+                   p20_ov && p20_hc && p20_em);
+
+            // (2b) Upgraded Android onTrimMemory(level >= 15) relief targets:
+            assert(HEAP_TEX_TRIM_MEM_IDLE_FRAMES_P20 == 45);
+            assert(HEAP_TEX_TRIM_MEM_SLICE_COUNT_P20 == 32);
+            assert(heap_tex_mem_trim_target_bytes_p20(b285) == 260ull * MB20);
+            assert(heap_pipe_mem_trim_target_p20(1800, 1) == 1800);
+            assert(heap_pipe_mem_trim_target_p20(1800, 2) == 1400);
+            assert(heap_pipe_mem_trim_target_p20(1200, 2) == 1200);
+
+            // (4) ADPF permanent unsupported detection (S22 pref_rate_ns=-1 / EOPNOTSUPP=95):
+            assert(android_adpf_is_permanently_unsupported(-1LL, 95, 95) == true);
+            assert(android_adpf_is_permanently_unsupported(-1LL, 0, 0) == true);
+            assert(android_adpf_is_permanently_unsupported(16666667LL, 95, 95) == true);
+            assert(android_adpf_is_permanently_unsupported(16666667LL, 95, 22) == false);
+            assert(android_adpf_is_permanently_unsupported(16666667LL, 0, 0) == false);
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_41.5c_t3 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma2mb + wb256_64_36_4_20.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier20.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_20.5_1800_1000_scudo_rss, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_41.5c_t3 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma2mb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp, snap_large)\n");
     return 0;
 }

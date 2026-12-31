@@ -22,6 +22,7 @@ static void texture_retire_drain(void);
 #ifdef __ANDROID__
 static void texreg_retire_out(void);
 void vk_note_reload_trim(void);
+void vk_note_area_load_trim(void);
 void vk_note_menu_exit(uint64_t frame);
 void vk_set_sync_lag_active(bool active);
 bool vk_sync_lag_active(void);
@@ -378,7 +379,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         }
         extern uint64_t vk_scene_frame(void), renderer_present_count(void);
         static uint64_t world_since, world_on_ns, away_since_ns;
-        static bool prev_in_menu, post_load_purged;
+        static bool prev_in_menu, post_load_purged, area_load_trimmed;
         extern void rt_world_back_set(bool back);
         uint64_t now = renderer_present_count(), seen = vk_scene_frame(), now_ns = plat_now_ns();
         bool on_title = framepace_on_title();
@@ -396,7 +397,19 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
 #endif
         if (!world) {
             if (!away_since_ns) away_since_ns = now_ns;
-            if (world_since && now_ns - away_since_ns >= (uint64_t)away_s * 1000000000ull) {
+            uint64_t away_ns = now_ns >= away_since_ns ? now_ns - away_since_ns : 0ull;
+            // p20: Early area/shrine loading-screen transition trim (>= 2.5 s and >= 75 frames away from 3D world,
+            // skipping quick 0.5-1.5 s menus) so shrine textures drain to <=160 MB BEFORE Hyrule Field streams in!
+            if (heap_area_load_trim_due(false, on_title, in_menu, world_since, now, seen, away_ns, area_load_trimmed)) {
+                area_load_trimmed = true;
+#ifdef __ANDROID__
+                plat_set_game_state(ANDROID_GAME_STATE_LOADING);
+                texreg_retire_out();
+                vk_note_area_load_trim();
+#endif
+                texture_retire_drain();
+            }
+            if (world_since && away_ns >= (uint64_t)away_s * 1000000000ull) {
                 LOG("[synclag] off until the world has been back for %d frames (away %d s: title %d, scene %llu frames "
                     "ago)\n", (int)LAG_SETTLE, away_s, on_title, (unsigned long long)(seen && now >= seen ? now - seen : 0));
                 world_since = 0;
@@ -412,6 +425,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
             }
         } else {
             away_since_ns = 0;
+            area_load_trimmed = false;
             if (!world_since) { world_since = now; post_load_purged = false; }
         }
         if (!heap_synclag_hold_allow(menu_hold != 0, on_title, world_since, now, seen, (uint64_t)LAG_SETTLE, world))

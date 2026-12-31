@@ -130,3 +130,10 @@ static inline bool android_adpf_workload_increase_allow(uint64_t now_ns, uint64_
     if (!last_inc_ns || now_ns < last_inc_ns) return true;
     return (now_ns - last_inc_ns) >= (uint64_t)ANDROID_ADPF_WORKLOAD_INC_GAP_NS;
 }
+
+// p20: Detect permanently unsupported device PowerHAL ADPF (e.g. Samsung S22 returns pref_rate_ns < 0 and
+// gfx_rc=95, cpu_cfg_rc=95 = EOPNOTSUPP) so we log once and never retry every 10 s.
+static inline bool android_adpf_is_permanently_unsupported(int64_t pref_rate_ns, int rc_gfx, int rc_cpu_cfg) {
+    if (pref_rate_ns < 0) return true;
+    return rc_gfx == 95 && rc_cpu_cfg == 95;
+}

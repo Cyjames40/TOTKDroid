@@ -118,9 +118,17 @@ static uint64_t stat_vb_direct_bytes, stat_vb_vcache_bytes, stat_vc_refresh_byte
 static uint64_t stat_async_skip_blended;
 static _Atomic bool g_reload_trim_pending;
 static _Atomic bool g_post_load_ring_trim_pending;
+static _Atomic bool g_area_load_trim_active;
+static _Atomic bool g_area_load_trim_init;
+static _Atomic bool g_mem_trim_tex_active;
 static _Atomic int g_mem_trim_pending;
 static _Atomic bool g_sync_lag_live;
+static int pipe_trim_target_override;
 void vk_note_reload_trim(void) { atomic_store_explicit(&g_reload_trim_pending, true, memory_order_release); }
+void vk_note_area_load_trim(void) {
+    atomic_store_explicit(&g_area_load_trim_init, true, memory_order_release);
+    atomic_store_explicit(&g_area_load_trim_active, true, memory_order_release);
+}
 void vk_note_post_load_ring_trim(void) { atomic_store_explicit(&g_post_load_ring_trim_pending, true, memory_order_release); }
 void vk_note_mem_trim(int severity) {
     int cur = atomic_load_explicit(&g_mem_trim_pending, memory_order_relaxed);
@@ -1744,7 +1752,11 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         vc_trim_idle(done_m, now_m,
                      mem_trim_sev >= 2 ? (uint64_t)HEAP_VC_TRIM_IDLE_CRIT_FRAMES : (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
                      mem_trim_sev >= 2 ? (uint64_t)HEAP_VC_TRIM_CRIT_TARGET_BYTES : (vc_budget() / 2ull));
-        vk_textures_mem_trim(mem_trim_sev);
+        if (mem_trim_sev >= 2)
+            pipe_trim_target_override = (int)HEAP_PIPE_TRIM_TARGET_P20;
+        bool more_mt = vk_textures_mem_trim(mem_trim_sev);
+        atomic_store_explicit(&g_mem_trim_tex_active, more_mt, memory_order_release);
+        vk_purge_scudo("trim-memory", true);
     }
     vk_collect_dead();
     uint64_t hk_frame = vk_frame_counter() + 1ull;
@@ -1754,6 +1766,27 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     if (hk_due) {
         hk_last_frame = hk_frame;
         int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
+        if (atomic_load_explicit(&g_area_load_trim_active, memory_order_acquire)) {
+            plat_crash_phase_set("area_load_trim");
+            if (atomic_exchange_explicit(&g_area_load_trim_init, false, memory_order_acq_rel)) {
+                uint64_t done_l = vk_completed_seq();
+                vk_collect_dead();
+                ring_trim_idle(done_l, renderer_present_count() + 1000000ull);
+                vk_snaps_trim_idle(done_l, true);
+                vc_trim_idle(done_l, renderer_present_count(), 30ull, 0ull);
+            }
+            if (!vk_textures_area_load_trim_slice()) {
+                atomic_store_explicit(&g_area_load_trim_active, false, memory_order_release);
+                vk_collect_dead();
+                vk_purge_scudo("area-load", true);
+            }
+        } else if (!mem_trim_sev && atomic_load_explicit(&g_mem_trim_tex_active, memory_order_acquire)) {
+            plat_crash_phase_set("mem_trim_tex");
+            if (!vk_textures_mem_trim_slice()) {
+                atomic_store_explicit(&g_mem_trim_tex_active, false, memory_order_release);
+                vk_purge_scudo("trim-memory", false);
+            }
+        }
         plat_crash_phase_set("ring_retire");
         ring_retire();
         plat_crash_phase_set("tex_evict");
@@ -3772,6 +3805,10 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     g_frame_draws = 0;
     if (heap_draw_rebound_frame_end(&g_draw_rebound, fdraws))
         vk_note_menu_exit(frame ? frame : vk_frame_counter());
+    uint64_t vk_scene_frame(void);
+    uint64_t sf = vk_scene_frame();
+    if (sf > 0 && sf == frame)
+        atomic_store_explicit(&g_area_load_trim_active, false, memory_order_release);
     if (__builtin_expect(vk_profile_on(), 0)) {
         p2_present_ns += present_ns;
         uint64_t p2_now = plat_now_ns();
@@ -6883,15 +6920,25 @@ static void pipe_evict(void) {
     int keep = pipe_keep();
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
+    bool mem_trim_pipe = false;
+    if (pipe_trim_target_override > 0 && keep > 0) {
+        int t = heap_pipe_mem_trim_target_p20(keep, 2);
+        if (t < keep) { keep = t; mem_trim_pipe = true; }
+    }
     bool oom = atomic_exchange(&pipe_oom, 0) != 0;  // (out of memory: now, uncapped, down to 3/4 of live)
     int approx = atomic_load_explicit(&live_gpipes, memory_order_relaxed);
     uint64_t now_frame = vk_frame_counter() + 1ull;
+    if (mem_trim_pipe && approx <= keep) {
+        pipe_trim_target_override = 0;
+        mem_trim_pipe = false;
+    }
     bool burst = false, cont = false;
-    if (!heap_pipe_should_evict_slice(approx, keep, oom, g_exec_s, pipe_evict_next_s, now_frame,
+    if (!heap_pipe_should_evict_slice(approx, keep, oom, g_exec_s, mem_trim_pipe ? 0u : pipe_evict_next_s, now_frame,
                                       pipe_evict_slice_frame, pipe_evict_draining, pipe_evict_target,
                                       &burst, &cont)) {
         if (pipe_evict_draining && !oom && approx <= pipe_evict_target) {
             pipe_evict_draining = false;
+            pipe_trim_target_override = 0;
             pipe_evict_next_s = g_exec_s + 10;
         }
         return;
@@ -6903,11 +6950,13 @@ static void pipe_evict(void) {
     }
     if (!oom && !cont && live <= keep) {
         pipe_evict_draining = false;
+        pipe_trim_target_override = 0;
         pipe_evict_next_s = g_exec_s + 10;
         return;
     }
     if (oom) {
         pipe_evict_draining = false;
+        pipe_trim_target_override = 0;
         pipe_evict_drain_gone = 0;
         pipe_evict_drain_slices = 0;
         pipe_evict_drain_max_slice = 0;
@@ -6919,13 +6968,14 @@ static void pipe_evict(void) {
         pipe_evict_drain_slices = 0;
         pipe_evict_drain_max_slice = 0;
         pipe_evict_drain_burst = burst;
-        pipe_evict_target = heap_pipe_evict_target_count(keep, burst);
+        pipe_evict_target = mem_trim_pipe ? keep : heap_pipe_evict_target_count(keep, burst);
     } else if (burst && !pipe_evict_drain_burst) {
         pipe_evict_drain_burst = true;
     }
     int target = pipe_evict_target;
     if (!oom && live <= target) {
         pipe_evict_draining = false;
+        pipe_trim_target_override = 0;
         pipe_evict_next_s = g_exec_s + 10;
         return;
     }
@@ -6969,6 +7019,7 @@ static void pipe_evict(void) {
         }
         if (slice_cap && gone >= slice_cap && live > target) return;  // continue next frame
         pipe_evict_draining = false;
+        pipe_trim_target_override = 0;
         pipe_evict_next_s = g_exec_s + 10;
         if (pipe_evict_drain_gone > 0) vk_purge_scudo("pipe-evict", false);
         static int nlog;
@@ -12770,7 +12821,11 @@ void vk_exec_reset(void) {
     atomic_store_explicit(&g_heap_place_done, false, memory_order_relaxed);
     atomic_store_explicit(&g_reload_trim_pending, false, memory_order_relaxed);
     atomic_store_explicit(&g_post_load_ring_trim_pending, false, memory_order_relaxed);
+    atomic_store_explicit(&g_area_load_trim_active, false, memory_order_relaxed);
+    atomic_store_explicit(&g_area_load_trim_init, false, memory_order_relaxed);
+    atomic_store_explicit(&g_mem_trim_tex_active, false, memory_order_relaxed);
     atomic_store_explicit(&g_mem_trim_pending, 0, memory_order_relaxed);
+    pipe_trim_target_override = 0;
     atomic_store_explicit(&g_sync_lag_live, false, memory_order_relaxed);
     gmem_alias_vcache = false;
     ring_retire_last_frame = 0;
