@@ -12393,7 +12393,7 @@ void vk_exec_reset(void) {
     atomic_store_explicit(&gcopy_wb_inv_n, 0, memory_order_release);
     pthread_mutex_unlock(&gcopy_wb_lock);
     for (int i = 0; i < nchunks; i++) chunks[i].frame_pin = 0;
-    for (int i = 0; i < NSUB; i++) subs[i].overflow_idle_reuses = 0;
+    for (int i = 0; i < SUBS; i++) subs[i].overflow_idle_reuses = 0;
     ring_chunk_gen++;
     if (!ring_chunk_gen) ring_chunk_gen = 1;
     g_ring_inval_gen++;
@@ -13451,7 +13451,7 @@ static VkDescriptorSet stage_set_ex(Prog *p, VkDescriptorSetLayout layout, uint3
         uint32_t set_idx = (uint32_t)(h1 ^ (h1 >> 32)) & (DS_CACHE_SETS - 1u);
         if (prof > 0) prof_set_hash += plat_now_ns() - th_;
         if (!off) {
-            VkDescriptorSet hit_ds = ds_cache_lookup(layout, cur_frame_id, cur_inval, seq, h1, h2, set_idx);
+            VkDescriptorSet hit_ds = ds_cache_lookup(layout, cur_frame_id, cur_inval, seq, h1, h2, set_idx, NULL, NULL);
             if (hit_ds) {
                 prof_set_hits++;
                 return hit_ds;
