@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __ANDROID__
+#include <android/api-level.h>
 #include <malloc.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -73,17 +74,28 @@ static uint64_t pcache_mem_avail_mb(void) {
     return p ? (uint64_t)(atoll(p + 13) / 1024) : 0;
 }
 
-// Safely purges Android Scudo primary + secondary large-block caches (M_PURGE_ALL on API 34+, falling back to M_PURGE).
+// Safely purges Android Scudo primary + secondary large-block caches (M_PURGE_ALL (-104) on API >= 34, else M_PURGE).
 static void scudo_purge_now(void) {
     if (getenv("LARECOMP_NO_MALLOC_TRIM")) return;
-    bool ok = false;
-#ifdef M_PURGE_ALL
-    ok = mallopt(M_PURGE_ALL, 0) != 0;
-#endif
-#ifdef M_PURGE
-    if (!ok) (void)mallopt(M_PURGE, 0);
-#endif
-    (void)ok;
+    static int api = -1;
+    if (api < 0) api = android_get_device_api_level();
+    bool try_all = heap_scudo_should_use_purge_all(api);
+    bool all_ok = false;
+    if (try_all) {
+        all_ok = mallopt(M_PURGE_ALL, 0) != 0;
+        if (!all_ok) (void)mallopt(M_PURGE, 0);
+    } else {
+        (void)mallopt(M_PURGE, 0);
+    }
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        if (try_all)
+            LOG("[vk] Scudo purge: M_PURGE_ALL (-104) %s (API %d)%s\n",
+                all_ok ? "succeeded" : "failed", api, all_ok ? "" : " -> fell back to M_PURGE (-101)");
+        else
+            LOG("[vk] Scudo purge: M_PURGE (-101) (API %d < 34)\n", api);
+    }
 }
 #endif
 

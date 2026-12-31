@@ -16,7 +16,7 @@ enum {
     HEAP_VC_BUDGET_DEFAULT_MB = 768,
     HEAP_PLACED_LOW_RAM_THRESH_GB = 10,   // matches alias_memory.c (< 10 GB disables vk_vamm)
     HEAP_PROG_KEEP_DEFAULT = 1000,        // legacy Mali / low-RAM copy-mode program cap
-    HEAP_PROG_KEEP_PLACED = 1000,         // p15: 1000 placed-heap program cap (90% gentle eviction target -> 900; -15-20 MB host RAM)
+    HEAP_PROG_KEEP_PLACED = 1200,         // p16: 1200 placed-heap program cap (90% gentle target -> 1080; stops p15's 7 program eviction waves)
     HEAP_RING_CHUNK_DEFAULT_MB = 64,      // normal transient ring chunk size
     HEAP_RING_CHUNK_TIGHT_MB = 16,        // transient ring chunk size on low-RAM or <10 GB GPU-placed heap (avoids +192 MB bursts)
     HEAP_RING_KEEP_DEFAULT = 4,           // normal transient ring kept chunk count
@@ -24,8 +24,8 @@ enum {
     HEAP_RING_IDLE_FRAMES_DEFAULT = 300,  // ~10 s at 30 fps
     HEAP_RING_IDLE_FRAMES_TIGHT = 150,    // ~5 s at 30 fps (~2.5 s at 60 fps menus) for oversized chunks
     HEAP_RING_OVERFLOW_IDLE_FRAMES_TIGHT = 60, // p15: ~2 s at 30 fps fast-reclaim for chunk #3+ above keep=2
-    HEAP_VMA_BLOCK_TIGHT_MB = 2,          // p15: 2 MB VMA blocks on low-RAM / <10 GB GPU-placed heap (halves 68-109 MB VMA slack)
-    HEAP_TEX_BUDGET_PLACED_8GB_MB = 250,  // p15: 250 MB GPU texture/RT cap on <10 GB placed-heap (-80 MB GPU RAM; proactive 225->210 MB)
+    HEAP_VMA_BLOCK_TIGHT_MB = 2,          // p15/p16: 2 MB VMA blocks on low-RAM / <10 GB GPU-placed heap (without separate RT pool)
+    HEAP_TEX_BUDGET_PLACED_8GB_MB = 285,  // p16: 285 MB GPU texture/RT cap on <10 GB placed-heap (-45 MB vs p14; stops p15's emergency eviction storms)
     HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~270 MB at 330 MB) to avoid cliff thrashing
     HEAP_TEX_EMERGENCY_OVER_MB = 16,      // live_bytes > budget + 16 MB uses emergency cooldown (or prealloc ceiling bypass when !low_yield)
     HEAP_TEX_PREALLOC_EVICT_MIN_BYTES = (4 << 20), // >= 4 MB texture/RT alloc while over budget triggers pre-alloc eviction
@@ -44,13 +44,14 @@ enum {
     HEAP_RT_DEDICATED_MIN_BYTES = (2 << 20),    // > 2 MB RTs get dedicated VkDeviceMemory; <= 2 MB UI/blur RTs stay in VMA blocks
     HEAP_VC_DEDICATED_MIN_BYTES = (256 << 10),  // >= 256 KB vcache buffers get dedicated VkDeviceMemory on tight RAM
     HEAP_TEX_HUGE_PARTIAL_MIN_BYTES = (8 << 20), // >= 8 MB CPU-backed textures (e.g. 5120x5120 fmt 0x49) use partial WriteTexels uploads
+    HEAP_WB_SMALL_SLOTS = 256,                  // p16: 256 x 4 KB = 1.0 MB small write-back slots (+0.5 MB vs 128; stops burst stalls)
     HEAP_WB_MED_SLOT_BYTES = (64 << 10),        // 64 KB medium write-back slots (covers 8..64 KB terrain normal/height mips)
-    HEAP_WB_MED_SLOTS_DEFAULT = 64,             // 64 x 64 KB = 4 MB medium write-back tier (4x slot count vs 16 big slots)
+    HEAP_WB_MED_SLOTS_DEFAULT = 96,             // p16: 96 x 64 KB = 6.0 MB medium write-back tier (+2.0 MB vs 64; 1.5x burst headroom)
     HEAP_WB_TIER_SMALL = 0,
     HEAP_WB_TIER_MED = 1,
     HEAP_WB_TIER_BIG = 2,
-    HEAP_WB_BIG_SLOTS_DEFAULT = 32,       // default 32 x 1 MB write-back slots (~32.5 MB)
-    HEAP_WB_BIG_SLOTS_TIGHT = 16,         // 16 x 1 MB write-back slots (~16.5 MB) on <10 GB placed-heap (-16 MB GPU RAM)
+    HEAP_WB_BIG_SLOTS_DEFAULT = 32,       // default 32 x 1 MB write-back slots (~39 MB total)
+    HEAP_WB_BIG_SLOTS_TIGHT = 21,         // p16: 21 x 1 MB big slots (28.0 MB total = +7.5 MB vs p15's 20.5 MB; stops world-transition fence waits)
     HEAP_WB_BIG_SLOTS_MIN = 4,            // minimum tunable LARECOMP_WB_MB slots
     HEAP_WB_BIG_SLOTS_MAX = 64,           // maximum tunable LARECOMP_WB_MB slots
     HEAP_TEX_SMALL_ICON_MAX_DIM = 512,    // protect small offscreen 3D icon renders (e.g. fused weapon icons <= 512x512) from RT eviction
@@ -58,7 +59,7 @@ enum {
     HEAP_FONT_ATLAS_HEIGHT = 4096,        // TotK's primary dynamic CPU-written 2D R8 font glyph atlas height
     HEAP_FONT_ATLAS_SLICES = 16,          // 16 slices hashed in parallel on every bound frame
     HEAP_FONT_ATLAS_FULL_UPLOAD_MAX_BYTES = (8 << 20), // <= 8 MB guarded glyph atlases use full verified upload on change
-    HEAP_PIPE_KEEP_PLACED_8GB = 1600,     // p15: 1600 graphics pipeline cap on <10 GB placed-heap (-60-80 MB Turnip host RAM; 160 MiB pcache rebuilds in ~1-2 ms)
+    HEAP_PIPE_KEEP_PLACED_8GB = 2000,     // p16: 2000 graphics pipeline cap on <10 GB placed-heap (cuts p15's 24+ 1600-cap eviction storms while staying leaner than 2400)
     HEAP_PIPE_KEEP_LOW_RAM = 1500,        // legacy non-placed low-RAM / non-Adreno graphics pipeline cap
     HEAP_PIPE_BURST_SLACK = 128,          // overshoot above pipe_keep that triggers immediate burst LRU pruning
     HEAP_PIPE_EVICT_SLICE_MAX = 32,       // max unused VkPipelines destroyed per frame during normal time-sliced pruning (0 = uncapped on OOM)
@@ -78,8 +79,7 @@ enum {
     HEAP_DRS_RT_IDLE_FRAMES = 6,                 // p13: minimum idle frames for fence-retired previous-resolution RS_SCENE RTs
     HEAP_DRS_RT_PRE_GRACE_FRAMES = 3,            // p15: covers async 1-frame-ahead + transition-frame old-scale RTs
     HEAP_DRS_RT_SLICE_MAX_COUNT = 8,             // p13: max orphaned DRS RS_SCENE RTs destroyed per frame
-    HEAP_SHMOD_TRIM_IDLE_S = 60,                 // p15: destroy idle Prog::vs/fs VkShaderModules after 60 s when .spv is cached on disk
-    HEAP_SHMOD_TRIM_SLICE_MAX = 64,              // p15: max Prog shader module pairs released per 10 s render-thread sweep
+    HEAP_SCUDO_PURGE_ALL_MIN_API = 34,           // p16: Android 14+ (API 34+) supports Bionic Scudo M_PURGE_ALL (-104)
     HEAP_SUB_DESC_OVERFLOW_IDLE_REUSES = 64,     // p15: destroy idle Sub::pools[1..npools-1] after 64 consecutive slot reuses without overflow
     HEAP_STALE_RT_SLICE_MAX_COUNT = 16,          // p13: max stale RTs trimmed per frame in Pass 1 (prevents Map/Scope exit burst hitch)
     HEAP_TEX_EVICT_STALE_BUCKET_FRAMES = 60,     // p13: ~2 s age cohort for >=idle stale textures (evicts large textures first -> fewer KGSL frees)
@@ -1322,18 +1322,14 @@ static inline bool heap_drs_stale_rt_evict_eligible(const HeapTexEvictInfo *t, u
     return true;
 }
 
-// p15 Idle Prog::vs/fs VkShaderModule trimmer (keeps Prog + all VkPipelines resident; reloads .spv on demand if
-// a brand-new permutation is built later, reclaiming ~100-180 MB of Turnip retained SPIR-V host malloc on 8 GB RAM):
-static inline bool heap_shmod_trim_env_on(bool low_ram, bool placed_tight_ram, const char *env_val) {
-    if (env_val && *env_val) return atoi(env_val) != 0;
-    return low_ram || placed_tight_ram;
+// p16 Scudo M_PURGE_ALL (-104) API >= 34 gate & fallback selector (Android 14+/16).
+static inline bool heap_scudo_should_use_purge_all(int api_level) {
+    return api_level >= (int)HEAP_SCUDO_PURGE_ALL_MIN_API;
 }
 
-static inline bool heap_shmod_trim_eligible(bool enabled, bool ready, bool has_module, bool spv_cached,
-                                            bool pipe_building, uint32_t now_s, uint32_t last_pipe_build_s) {
-    if (!enabled || !ready || !has_module || !spv_cached || pipe_building) return false;
-    if (now_s < last_pipe_build_s) return false;
-    return (now_s - last_pipe_build_s) >= (uint32_t)HEAP_SHMOD_TRIM_IDLE_S;
+static inline int heap_scudo_purge_select_op(int api_level, bool purge_all_ok) {
+    if (heap_scudo_should_use_purge_all(api_level) && purge_all_ok) return -104;  // M_PURGE_ALL
+    return -101;  // M_PURGE fallback
 }
 
 // p15 Idle Sub overflow VkDescriptorPool reclamation: keeps pools[0] warm and frees burst overflow pools[1..npools-1]
@@ -1344,10 +1340,54 @@ static inline bool heap_sub_overflow_pool_should_trim(bool low_ram, bool placed_
     return idle_reuses >= (uint32_t)HEAP_SUB_DESC_OVERFLOW_IDLE_REUSES;
 }
 
-// p15 Separate 2 MB VMA pool eligibility for non-dedicated render targets (<= 2 MB UI/blur/half-res RTs):
-// isolates transient RTs from permanent < 256 KB sampled textures so RT eviction empties whole 2 MB VMA blocks.
-static inline bool heap_rt_vma_pool_should_use(bool low_ram, bool placed_tight_ram, bool is_rt, bool dedicated) {
-    return (low_ram || placed_tight_ram) && is_rt && !dedicated;
+// p16 Crash-fix helpers:
+// 1. Validate a GPU write-back landing range stays strictly within [heap_base, heap_base + heap_max) without overflow.
+static inline bool heap_wb_range_in_guest_heap(uint64_t addr, uint64_t len, uint64_t heap_base, uint64_t heap_max) {
+    if (!len || addr < heap_base) return false;
+    uint64_t off = addr - heap_base;
+    return off <= heap_max && len <= heap_max - off;
+}
+
+// 2. When nvnMemoryPoolFinalize frees [pool_lo, pool_hi) under synclag=1, find the highest incomplete GPU buffer copy
+//    sequence overlapping that pool so the caller can wait for it before guest heap memory is reused.
+static inline uint64_t heap_wb_pool_finalize_wait_seq(uint64_t pool_lo, uint64_t pool_hi,
+                                                      const uint64_t *copy_lo, const uint64_t *copy_hi,
+                                                      const uint64_t *copy_seq, int ncopies, uint64_t done_seq) {
+    if (pool_hi <= pool_lo || !copy_lo || !copy_hi || !copy_seq || ncopies <= 0) return 0ull;
+    uint64_t wait_seq = 0ull;
+    for (int i = 0; i < ncopies; i++) {
+        if (copy_seq[i] <= done_seq) continue;
+        if (copy_lo[i] < pool_hi && copy_hi[i] > pool_lo && copy_seq[i] > wait_seq)
+            wait_seq = copy_seq[i];
+    }
+    return wait_seq;
+}
+
+// 3. p16 Ultrahand/RS_SCENE scaled depth readback coordinate fallback when a driver lacks depth blit support:
+//    maps guest [off, off + ext) into physical [0, phys_dim) without out-of-bounds Vulkan image copy coordinates.
+static inline void heap_readback_scaled_coord(int32_t off, uint32_t ext, uint32_t guest_dim, uint32_t phys_dim,
+                                              int32_t *out_off, uint32_t *out_ext) {
+    if (!phys_dim) {
+        if (out_off) *out_off = 0;
+        if (out_ext) *out_ext = 0;
+        return;
+    }
+    if (!guest_dim || guest_dim == phys_dim) {
+        int32_t o = off < 0 ? 0 : ((uint32_t)off >= phys_dim ? (int32_t)(phys_dim - 1u) : off);
+        uint32_t max_e = phys_dim - (uint32_t)o;
+        uint32_t e = ext > max_e ? max_e : (ext ? ext : 1u);
+        if (out_off) *out_off = o;
+        if (out_ext) *out_ext = e;
+        return;
+    }
+    int64_t scaled_off = off <= 0 ? 0 : ((int64_t)off * (int64_t)phys_dim) / (int64_t)guest_dim;
+    if (scaled_off >= (int64_t)phys_dim) scaled_off = (int64_t)phys_dim - 1;
+    uint64_t scaled_ext = ((uint64_t)ext * (uint64_t)phys_dim + (uint64_t)guest_dim / 2u) / (uint64_t)guest_dim;
+    if (scaled_ext < 1u) scaled_ext = 1u;
+    uint64_t max_e = (uint64_t)phys_dim - (uint64_t)scaled_off;
+    if (scaled_ext > max_e) scaled_ext = max_e;
+    if (out_off) *out_off = (int32_t)scaled_off;
+    if (out_ext) *out_ext = (uint32_t)scaled_ext;
 }
 
 // Sharp post-quick-switch draw rebound detector: detects > 2x draw rebounds after a < 180-frame low-draw dip

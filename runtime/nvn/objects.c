@@ -589,11 +589,22 @@ NVN(nvnMemoryPoolInitialize) {
     SET_HOST(A(0), p);
     RET(1);
 }
+static void textures_detach_pool(NvnPool *p);
+
 NVN(nvnMemoryPoolFinalize) {
     extern void vk_wb_forget(uint64_t lo, uint64_t hi) __attribute__((weak));  // (vulkan/exec.c: its queued write-backs)
     NvnPool *p = HOST(NvnPool, A(0));
-    if (p && vk_wb_forget) vk_wb_forget(p->storage, p->storage + p->size);
-    free(p);
+    if (p) {
+#ifdef __ANDROID__
+        // p16 crash-fix: drain the async render thread BEFORE cancelling write-backs and freeing NvnPool so a frame-ahead
+        // render-thread command list can neither dereference freed t->pool nor queue a late wb_queue() into [storage, +size)
+        // after vk_wb_forget() ran (which overwrote reused guest heap Actor objects with RT texels -> main+1561c SIGSEGV).
+        if (vk_async_on()) vk_async_drain();
+#endif
+        textures_detach_pool(p);
+        if (vk_wb_forget) vk_wb_forget(p->storage, p->storage + p->size);
+        free(p);
+    }
     SET_HOST(A(0), 0);
 }
 NVN(nvnMemoryPoolSetDebugLabel) { (void)c; }
@@ -848,6 +859,15 @@ static int g_owner_used, g_owner_gone;
 static NvnTexture *g_desc_hash[DESC_BUCKETS];
 static pthread_mutex_t g_live_lock = PTHREAD_MUTEX_INITIALIZER;
 static NvnTexture *g_all_tex;
+
+static void textures_detach_pool(NvnPool *p) {
+    if (!p) return;
+    pthread_mutex_lock(&g_live_lock);
+    for (NvnTexture *t = g_all_tex; t; t = t->next) {
+        if (t->pool == p) t->pool = NULL;
+    }
+    pthread_mutex_unlock(&g_live_lock);
+}
 uint64_t g_tex_stat_init, g_tex_stat_reinit, g_tex_stat_reused, g_tex_stat_fin_owner, g_tex_stat_fin_copy, g_tex_stat_reg;
 
 static uint32_t owner_hash(uint64_t g) { return (uint32_t)((g >> 3) * 0x9E3779B97F4A7C15ull >> 46) & (OWNER_SLOTS - 1); }
@@ -2122,25 +2142,29 @@ float rt_render_size(int axis, int32_t game, int32_t output_w) {
     float k = output_w > 1920 ? output_w / 1920.0f : 1.0f;
     return w ? (axis ? h : w) / k : (float)game;
 }
-// p15: world-ready state (false during initial boot / save-reload loading screens, true once [synclag] turns on).
-// Used by exec.c gate_refresh() to keep background shader compilation at 1 worker during loading screens (avoiding
-// the 2-worker loading-screen RAM spike) while keeping 2 workers active throughout normal gameplay.
+// p15/p16: world-ready state & sticky first-world-seen flag.
+// p16 restricts the 1-worker loading-screen compiler throttle strictly to initial cold boot (!g_first_world_seen)
+// so exiting >15 s menus mid-game (which resets g_world_back_live) NEVER drops gameplay compilation to 1 worker.
 static _Atomic bool g_world_back_live;
-void rt_world_back_set(bool back) { atomic_store_explicit(&g_world_back_live, back, memory_order_relaxed); }
+static _Atomic bool g_first_world_seen;
+void rt_world_back_set(bool back) {
+    atomic_store_explicit(&g_world_back_live, back, memory_order_relaxed);
+    if (back) atomic_store_explicit(&g_first_world_seen, true, memory_order_relaxed);
+}
 bool rt_world_back(void) { return atomic_load_explicit(&g_world_back_live, memory_order_relaxed); }
+bool rt_first_world_seen(void) { return atomic_load_explicit(&g_first_world_seen, memory_order_relaxed); }
 
-// p15 Ultrahand-safe thermal DRS:
+// p16 Ultrahand-safe resolution policy:
 //   - TotK's internal dynamic resolution controller (rt_dynres_scale_ctl / rt_dynres_tier) stays 100% pinned at
-//     1.00x (tier -1) unless LARECOMP_DYNRES=1 is explicitly requested, so TotK's internal depth/object-ID picking,
-//     Ultrahand, Fuse, Recall, and Camera coordinate spaces are NEVER desynchronized.
-//   - Opt-in LARECOMP_THERMAL_DRS=1 (default 0) drives TOTKDroid's transparent Vulkan RS_SCENE resolution scale
-//     (output_scale.c -> renderer_set_scene_scale) via rt_thermal_drs_scene_factor(), using the same clean 3-tier
-//     thermal ceiling (1.00x <39.0C -> 0.90x >=39.0C -> 0.80x >=41.5C / thermal>=3, 1.2C cool hysteresis) AND
-//     >= 180-frame / >= 4.0 s latch hysteresis.
+//     1.00x (tier -1) unless LARECOMP_DYNRES=1 is explicitly requested.
+//   - LARECOMP_THERMAL_DRS dynamic resolution scaling is disabled in p16 (always returns 1.00x) because downscaling
+//     RS_SCENE below 1.00x (1152x645 / 1024x573) still broke Ultrahand object grabbing (Zonai Fan) via scaled
+//     texelFetch/imageLoad/ReadTexels/write-back mismatches.
 static EcoDrsLatch g_drs_latch = { .thermal_tier = 0, .latched_scale = 1.0f };
 RT_ON_RESET(dynres_thermal_reset) {
     eco_cpu_thermal_drs_latch_reset(&g_drs_latch);
     atomic_store_explicit(&g_world_back_live, false, memory_order_relaxed);
+    atomic_store_explicit(&g_first_world_seen, false, memory_order_relaxed);
 }
 
 static bool dynres_full_env(void) {
@@ -2152,41 +2176,15 @@ static bool dynres_full_env(void) {
 float rt_thermal_drs_scene_factor(void) {
 #ifdef __ANDROID__
     if (dynres_full_env()) return 1.0f;
-    static int drs_on = -1;
-    if (drs_on < 0) {
-        extern bool vk_low_ram_auto(long *total_mb);
-        long total_mb = 0;
-        vk_low_ram_auto(&total_mb);
-        bool under_10gb = total_mb > 0 && total_mb < 10 * 1024;
-        drs_on = eco_cpu_thermal_drs_env_on(getenv("LARECOMP_THERMAL_DRS"), under_10gb) ? 1 : 0;
-        LOG("[totk] thermal DRS (RS_SCENE): %s (LARECOMP_THERMAL_DRS, default 0 opt-in, RAM %ld MB; TotK internal DRS pinned 1.00x; cool 1.00x <39.0C, warm 0.90x >=39.0C, hot 0.80x >=41.5C / thermal>=3, hold >=180f & >=4s)\n",
-            drs_on ? "enabled" : "disabled", total_mb);
-    }
-    if (!drs_on) return 1.0f;
-    static uint64_t poll_frame = ~0ull;
-    extern uint64_t renderer_present_count(void);
-    uint64_t pf = renderer_present_count();
-    if (pf != poll_frame) {
-        poll_frame = pf;
-        int prev_tier = g_drs_latch.thermal_tier;
-        int batt_mc = plat_batt_temp_mc();
-        int tstat = plat_thermal_status();
-        int next_tier = eco_cpu_thermal_drs_tier_step(true, batt_mc, tstat, &g_drs_latch.thermal_tier);
-        if (next_tier != prev_tier) {
-            LOG("[totk] thermal DRS (RS_SCENE) ceiling: %.2fx -> %.2fx (batt %.1fC, thermal %d)\n",
-                eco_cpu_thermal_drs_tier_scale(prev_tier), eco_cpu_thermal_drs_tier_scale(next_tier),
-                batt_mc >= 0 ? batt_mc / 1000.0 : -1.0, tstat);
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        const char *env = getenv("LARECOMP_THERMAL_DRS");
+        if (env && *env && atoi(env) != 0) {
+            LOG("[totk] thermal DRS (RS_SCENE): disabled in p16 (LARECOMP_THERMAL_DRS=1 ignored; holding 1.00x so Ultrahand/Fuse/Recall picking stays pixel-exact)\n");
         }
     }
-    float prev_out = g_drs_latch.latched_scale > 0.0f ? g_drs_latch.latched_scale : 1.0f;
-    float out_f = eco_cpu_thermal_drs_resolve_scale(&g_drs_latch, 1.0f, false, pf, plat_now_ns());
-    if (out_f < prev_out - 0.0005f || out_f > prev_out + 0.0005f) {
-        extern void vk_note_drs_scale_change(uint64_t frame);
-        vk_note_drs_scale_change(0);  // stamp render thread's vk_frame_counter() clock domain
-        LOG("[totk] frame %llu: thermal DRS RS_SCENE factor %.2f -> %.2f (tier %d)\n",
-            (unsigned long long)pf, prev_out, out_f, g_drs_latch.thermal_tier);
-    }
-    return out_f;
+    return eco_cpu_thermal_drs_scene_factor_disabled();
 #else
     return 1.0f;
 #endif

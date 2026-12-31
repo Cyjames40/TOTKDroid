@@ -22,6 +22,10 @@ enum {
     GPUFLOOR_AUTO_HOLD_MIN = 300u,        // initial floor hold duration (frames)
     GPUFLOOR_AUTO_HOLD_MAX = 4800u,       // max backoff hold duration (frames)
     GPUFLOOR_AUTO_RECENT_FRAMES = 30u,    // carry recent bad-window signal across smart-gate transitions
+    GPUFLOOR_SUST_GW_PCT = 15u,           // p16: sustained gpuwait >= 15% blind-spot threshold (catches 350 MHz 45-55 ms stalls)
+    GPUFLOOR_SUST_MAX_BATT_MC = 41000,    // p16: cool-only battery ceiling (< 41.0 C) for sustained-gpuwait trigger
+    GPUFLOOR_SUST_WINDOW = 75u,           // p16: ~2.5 s slow rolling window (75 frames at 30 fps)
+    GPUFLOOR_SUST_MISS_TRIG = 3u,         // p16: >= 3 misses in ~2.5 s with gpuwait >= 15% triggers floor 1 when cool
 };
 
 #define GPUFLOOR_GW_WINDOW_NS 500000000ull  // 500 ms measurement window
@@ -122,6 +126,16 @@ static inline bool gpufloor_smart_allow_auto(const GpuFloorSmart *s) {
     return s && s->gpu_bound && !s->temp_hot;
 }
 
+// p16: Allow sustained-gpuwait miss trigger ONLY when gpuwait >= 15% AND safely cool (batt < 41.0 C && thermal < 3),
+// preserving all hard thermal/temperature cutoffs (batt >= 42.5 C at thermal 3, batt >= 43.0 C or thermal >= 4).
+static inline bool gpufloor_smart_allow_sustained_gw(const GpuFloorSmart *s, int batt_temp_mc, int therm_status) {
+    if (!gpufloor_smart_allow_auto(s)) return false;
+    if (s->gpuwait_pct < GPUFLOOR_SUST_GW_PCT) return false;
+    if (batt_temp_mc >= 0 && batt_temp_mc >= GPUFLOOR_SUST_MAX_BATT_MC) return false;
+    if (therm_status >= GPUFLOOR_THERM_STATUS_SOFT) return false;
+    return true;
+}
+
 typedef struct {
     uint64_t hold_until;
     uint64_t dropped_at;
@@ -130,6 +144,8 @@ typedef struct {
     uint64_t recent_bad_until;  // frame until which recent miss pressure can trigger boost immediately
     unsigned win_n;
     unsigned win_miss;
+    unsigned sust_n;            // p16: slow ~2.5 s window frame counter for sustained-gpuwait blind-spot fix
+    unsigned sust_miss;         // p16: misses accumulated in slow ~2.5 s window
     bool boost;
 } GpuFloorAuto;
 
@@ -138,26 +154,31 @@ static inline void gpufloor_auto_reset_active(GpuFloorAuto *a) {
     a->boost = false;
     a->win_n = 0;
     a->win_miss = 0;
+    a->sust_n = 0;
+    a->sust_miss = 0;
     a->recent_bad_until = 0;
 }
 
-// Advances mode Auto missed-frame tracking and applies the smart gate (auto_allow).
-// Missed frames are always measured first so misses_total stays accurate and win_miss / recent_bad_until
-// are ready the instant auto_allow transitions false -> true, while suppressing boost cleanly (without
-// escalating hold backoff) whenever auto_allow is false.
-static inline bool gpufloor_auto_step(GpuFloorAuto *a, uint64_t frame, uint64_t dt_ns, uint64_t period_ns,
-                                      bool auto_allow) {
+// Advances mode Auto missed-frame tracking and applies the smart gate (auto_allow) plus optional cool sustained-gpuwait
+// trigger (sust_gw_allow: gpuwait >= 15% & batt < 41.0 C & thermal < 3 & >= 3 misses in 75-frame / ~2.5 s window).
+static inline bool gpufloor_auto_step_ex(GpuFloorAuto *a, uint64_t frame, uint64_t dt_ns, uint64_t period_ns,
+                                         bool auto_allow, bool sust_gw_allow) {
     if (!a) return false;
     if (!a->hold) a->hold = GPUFLOOR_AUTO_HOLD_MIN;
 
     if (dt_ns > 0 && period_ns > 0) {
         bool miss = dt_ns > period_ns + period_ns / 8 && dt_ns < 250000000ull;
         a->win_n++;
+        a->sust_n++;
         if (miss) {
             a->win_miss++;
+            a->sust_miss++;
             a->misses_total++;
         }
         if (a->win_miss >= GPUFLOOR_AUTO_MISS_TRIG) {
+            a->recent_bad_until = frame + GPUFLOOR_AUTO_RECENT_FRAMES;
+        }
+        if (sust_gw_allow && a->sust_miss >= GPUFLOOR_SUST_MISS_TRIG) {
             a->recent_bad_until = frame + GPUFLOOR_AUTO_RECENT_FRAMES;
         }
         if (a->win_n >= GPUFLOOR_AUTO_WINDOW) {
@@ -167,6 +188,12 @@ static inline bool gpufloor_auto_step(GpuFloorAuto *a, uint64_t frame, uint64_t 
                 a->hold_until = frame + a->hold;  // still missing: extend hold
             a->win_n = 0;
             a->win_miss = 0;
+        }
+        if (a->sust_n >= GPUFLOOR_SUST_WINDOW) {
+            if (sust_gw_allow && a->sust_miss >= GPUFLOOR_SUST_MISS_TRIG)
+                a->recent_bad_until = frame + GPUFLOOR_AUTO_RECENT_FRAMES;
+            a->sust_n = 0;
+            a->sust_miss = 0;
         }
     }
 
@@ -188,8 +215,10 @@ static inline bool gpufloor_auto_step(GpuFloorAuto *a, uint64_t frame, uint64_t 
         a->recent_bad_until = 0;
         a->win_n = 0;
         a->win_miss = 0;
+        a->sust_n = 0;
+        a->sust_miss = 0;
     } else if (a->boost && frame >= a->hold_until) {
-        if (a->win_miss > 0) {
+        if (a->win_miss > 0 || (sust_gw_allow && a->sust_miss >= GPUFLOOR_SUST_MISS_TRIG)) {
             a->hold_until = frame + a->hold;
         } else {
             a->boost = false;
@@ -199,4 +228,9 @@ static inline bool gpufloor_auto_step(GpuFloorAuto *a, uint64_t frame, uint64_t 
     }
 
     return a->boost;
+}
+
+static inline bool gpufloor_auto_step(GpuFloorAuto *a, uint64_t frame, uint64_t dt_ns, uint64_t period_ns,
+                                      bool auto_allow) {
+    return gpufloor_auto_step_ex(a, frame, dt_ns, period_ns, auto_allow, false);
 }

@@ -369,13 +369,14 @@ int main(void) {
     assert(async_skip_nodepth_allow(0, false, true, true) == false);
     assert(async_skip_nodepth_allow(2, false, true, false) == true);
 
-    // Program cache keep limit (p15: 1000 default on placed-heap & legacy; 90% gentle evict target -> 900).
-    assert(heap_prog_keep_limit(1600, true, NULL) == 1000);
-    assert(heap_prog_keep_limit(1600, true, "") == 1000);
-    assert(heap_prog_keep_limit(1600, false, NULL) == 1000);
+    // Program cache keep limit (p16: 1200 default on placed-heap -> 1080 gentle target; 1000 legacy).
+    assert(heap_prog_keep_limit(2000, true, NULL) == 1200);
+    assert(heap_prog_keep_limit(2000, true, "") == 1200);
+    assert(heap_prog_keep_limit(2000, false, NULL) == 1000);
     assert(heap_prog_keep_limit(0, true, NULL) == 0);
-    assert(heap_prog_keep_limit(1600, true, "0") == 0);
-    assert(heap_prog_keep_limit(1600, true, "2000") == 2000);
+    assert(heap_prog_keep_limit(2000, true, "0") == 0);
+    assert(heap_prog_keep_limit(2000, true, "2000") == 2000);
+    assert(heap_prog_evict_target_count(1200) == 1080);
     assert(heap_prog_evict_target_count(1250) == 1125);
     assert(heap_prog_evict_target_count(1000) == 900);
     assert(heap_prog_evict_target_count(0) == 0);
@@ -409,7 +410,7 @@ int main(void) {
     assert(heap_ring_idle_frames(false, true, 240) == 240);
     assert(heap_ring_idle_frames(false, true, 99999) == 3600);
 
-    // Dedicated VMA allocations & 2 MB VMA block cap (p15) on low_ram or <10 GB placed-heap (vs 0 = 256 MB default).
+    // Dedicated VMA allocations & 2 MB VMA block cap (p15/p16) on low_ram or <10 GB placed-heap (vs 0 = 256 MB default).
     assert(heap_ring_dedicated_alloc(false, true) == true);
     assert(heap_ring_dedicated_alloc(true, false) == true);
     assert(heap_ring_dedicated_alloc(false, false) == false);
@@ -521,11 +522,11 @@ int main(void) {
                                      true, false, true, 1, false) == HEAP_TEX_PAGEOUT_NONE);
     }
 
-    // --- 4d. Placed-heap 250 MB texture budget (p15), 82% low-water, 45f emergency / 90f low-yield backoff, & stale RT trimmer ---
-    // General budget: default 250 MB on <10 GB placed-heap (-80 MB GPU RAM vs 330 MB; proactive 225 -> 210 MB);
+    // --- 4d. Placed-heap 285 MB texture budget (p16), 82% low-water, 45f emergency / 90f low-yield backoff, & stale RT trimmer ---
+    // General budget: default 285 MB on <10 GB placed-heap (-45 MB vs p14's 330 MB; proactive 260 -> 245 MB, emergency > 301 MB);
     // 0 (OFF) on >=10 GB or non-placed unless LARECOMP_TEX_BUDGET_MB opts in.
-    assert(heap_tex_budget_bytes(true, NULL) == (250ull << 20));
-    assert(heap_tex_budget_bytes(true, "") == (250ull << 20));
+    assert(heap_tex_budget_bytes(true, NULL) == (285ull << 20));
+    assert(heap_tex_budget_bytes(true, "") == (285ull << 20));
     assert(heap_tex_budget_bytes(false, NULL) == 0);
     assert(heap_tex_budget_bytes(true, "0") == 0);
     assert(heap_tex_budget_bytes(true, "-1") == 0);
@@ -613,8 +614,10 @@ int main(void) {
     assert(heap_vc_dedicated_alloc(false, true, 256 * 1024) == true);
     assert(heap_vc_dedicated_alloc(false, true, 128 * 1024) == false);
     assert(heap_vc_dedicated_alloc(false, false, 16 * MB) == false);
-    assert(heap_wb_big_slots(true, NULL) == 16);        // 16 MB default on <10 GB placed-heap
-    assert(heap_wb_big_slots(true, "") == 16);
+    assert(HEAP_WB_SMALL_SLOTS == 256);
+    assert(HEAP_WB_MED_SLOTS_DEFAULT == 96);
+    assert(heap_wb_big_slots(true, NULL) == 21);        // p16: 256*4KB (1 MB) + 96*64KB (6 MB) + 21*1MB (21 MB) = 28 MB (+7.5 MB)
+    assert(heap_wb_big_slots(true, "") == 21);
     assert(heap_wb_big_slots(false, NULL) == 32);       // 32 MB default on 12 GB+ / non-placed
     assert(heap_wb_big_slots(true, "24") == 24);        // LARECOMP_WB_MB override
     assert(heap_wb_big_slots(true, "1") == 4);          // clamped >= 4
@@ -839,20 +842,20 @@ int main(void) {
     assert(heap_cbwin_placed_should_enable(1, false, true, false, false) == true);   // explicit LARECOMP_CB_WINDOW=1
     assert(heap_cbwin_placed_should_enable(1, true, false, false, false) == false);  // neither placed nor copy-mode
 
-    // --- 7. Prompt pipeline LRU burst pruning (<10 GB placed-heap Adreno cap = 1600 in p15, +128 burst slack, adaptive slice) ---
-    assert(heap_pipe_keep_limit(false, true, false, true, 7400, NULL) == 1600);      // S22 8 GB placed-heap Adreno
-    assert(heap_pipe_keep_limit(false, true, true, true, 7220, NULL) == 1600);       // S22 8 GB placed-heap + RAM saving on
+    // --- 7. Prompt pipeline LRU burst pruning (<10 GB placed-heap Adreno cap = 2000 in p16, +128 burst slack, adaptive slice) ---
+    assert(heap_pipe_keep_limit(false, true, false, true, 7400, NULL) == 2000);      // S22 8 GB placed-heap Adreno
+    assert(heap_pipe_keep_limit(false, true, true, true, 7220, NULL) == 2000);       // S22 8 GB placed-heap + RAM saving on
     assert(heap_pipe_keep_limit(false, true, false, false, 11500, NULL) == 0);       // 12 GB+ Adreno unlimited
     assert(heap_pipe_keep_limit(true, false, false, false, 7400, NULL) == 3800);     // 8 GB Mali
     assert(heap_pipe_keep_limit(false, true, true, false, 3600, NULL) == 1500);      // <= 4 GB legacy non-placed low-RAM Adreno
-    assert(heap_pipe_keep_limit(false, true, false, true, 7400, "2000") == 2000);    // env override
+    assert(heap_pipe_keep_limit(false, true, false, true, 7400, "2400") == 2400);    // env override
     assert(heap_pipe_keep_limit(false, true, false, true, 7400, "0") == 0);          // env disable
     {
         bool burst = false, cont = false;
-        assert(heap_pipe_should_evict(1600, 1600, false, 20, 10, &burst) == false && !burst);
-        assert(heap_pipe_should_evict(1728, 1600, false, 5, 10, &burst) == false && !burst);  // <= keep+128 waits for 10 s
-        assert(heap_pipe_should_evict(1728, 1600, false, 10, 10, &burst) == true && !burst);  // periodic 10 s prune
-        assert(heap_pipe_should_evict(1729, 1600, false, 2, 10, &burst) == true && burst);    // > keep+128 prunes immediately!
+        assert(heap_pipe_should_evict(2000, 2000, false, 20, 10, &burst) == false && !burst);
+        assert(heap_pipe_should_evict(2128, 2000, false, 5, 10, &burst) == false && !burst);  // <= keep+128 waits for 10 s
+        assert(heap_pipe_should_evict(2128, 2000, false, 10, 10, &burst) == true && !burst);  // periodic 10 s prune
+        assert(heap_pipe_should_evict(2129, 2000, false, 2, 10, &burst) == true && burst);    // > keep+128 prunes immediately!
         assert(heap_pipe_should_evict(400, 0, true, 2, 10, &burst) == true && !burst);        // OOM always prunes
 
         // Time-sliced pipe_evict(): 32 unused pipelines per frame across consecutive frames, uncapped (0) on OOM.
@@ -2784,46 +2787,23 @@ int main(void) {
             assert(heap_tex_is_font_atlas_ex(0x1u, 1u, 0x0u, 1u, 1u, false, false, 0u, 2048u, 4096u) == true);
             assert(heap_tex_is_font_atlas_ex(0x1u, 1u, 0x10u, 1u, 1u, false, false, 0u, 1280u, 720u) == true);
 
-            // Idle Prog::vs/fs VkShaderModule trimming (default on for low_ram / placed_tight_ram, 60 s idle):
-            assert(heap_shmod_trim_env_on(false, true, NULL) == true);
-            assert(heap_shmod_trim_env_on(true, false, NULL) == true);
-            assert(heap_shmod_trim_env_on(false, false, NULL) == false);
-            assert(heap_shmod_trim_env_on(false, true, "0") == false);
-            assert(heap_shmod_trim_env_on(false, false, "1") == true);
-            assert(heap_shmod_trim_eligible(true, true, true, true, false, 160u, 100u) == true);   // >= 60 s idle
-            assert(heap_shmod_trim_eligible(true, true, true, true, false, 159u, 100u) == false);  // < 60 s idle
-            assert(heap_shmod_trim_eligible(true, true, true, true, true, 200u, 100u) == false);   // pipe building!
-            assert(heap_shmod_trim_eligible(true, true, true, false, false, 200u, 100u) == false); // .spv not cached!
-            assert(heap_shmod_trim_eligible(true, true, false, true, false, 200u, 100u) == false); // already trimmed
-            assert(heap_shmod_trim_eligible(true, false, true, true, false, 200u, 100u) == false); // prog not ready
-            assert(heap_shmod_trim_eligible(false, true, true, true, false, 200u, 100u) == false); // disabled
-
             // p15: Fast chunk #3+ transient ring retirement (60 frames vs 150 frames on tight RAM):
             assert(heap_ring_effective_idle_frames(3, 2, 150ull, true) == 60ull);
             assert(heap_ring_effective_idle_frames(2, 2, 150ull, true) == 150ull);   // oversized chunk within keep uses 150f
             assert(heap_ring_effective_idle_frames(3, 2, 45ull, true) == 45ull);     // env override < 60 preserved
             assert(heap_ring_effective_idle_frames(5, 4, 300ull, false) == 300ull);  // 12 GB+ unchanged
 
-            // p15: Loading-screen compiler worker throttle (!world_back -> 1 worker; world_back -> 2 workers >=700 MB):
-            assert(eco_cpu_gate_mem_slots_ex(2, 1500ull, false, true, 0, false) == 1);  // loading screen -> 1 worker
-            assert(eco_cpu_gate_mem_slots_ex(2, 950ull, false, true, 0, false) == 1);   // loading < 1000 MB -> 1 worker
-            assert(eco_cpu_gate_mem_slots_ex(2, 700ull, false, true, 0, true) == 2);    // gameplay >= 700 MB -> 2 workers
+            // p16: Cold-boot-only 1-worker compiler throttle (!first_world_seen -> 1 worker; once first world seen -> 2 workers >=700 MB):
+            assert(eco_cpu_gate_mem_slots_ex(2, 1500ull, false, true, 0, false) == 1);  // initial cold boot -> 1 worker
+            assert(eco_cpu_gate_mem_slots_ex(2, 950ull, false, true, 0, false) == 1);   // initial cold boot -> 1 worker
+            assert(eco_cpu_gate_mem_slots_ex(2, 700ull, false, true, 0, true) == 2);    // after first world seen >= 700 MB -> 2 workers
             assert(eco_cpu_gate_mem_slots_ex(2, 699ull, false, true, 0, true) == 1);    // gameplay < 700 MB -> 1 worker
             assert(eco_cpu_gate_mem_slots_ex(2, 1500ull, true, true, 0, false) == 2);   // Mali untouched
             assert(eco_cpu_gate_mem_slots_ex(2, 1500ull, false, false, 0, false) == 2); // eco-cpu off untouched
 
-            // p15: Ultrahand-safe RS_SCENE thermal DRS scaling (keeps TotK internal DRS at 1.00x):
-            assert(fabs(eco_cpu_thermal_drs_scene_scale(0.80, 1.00f) - 0.80) < 1e-6);
-            assert(fabs(eco_cpu_thermal_drs_scene_scale(0.80, 0.90f) - 0.72) < 1e-6);
-            assert(fabs(eco_cpu_thermal_drs_scene_scale(0.80, 0.80f) - 0.64) < 1e-6);
-            assert(fabs(eco_cpu_thermal_drs_scene_scale(0.11, 0.80f) - 0.10) < 1e-6);   // clamped >= 0.1
-
-            // Isolated 2 MB RT VMA pool (non-dedicated RTs on low_ram / placed_tight_ram only):
-            assert(heap_rt_vma_pool_should_use(false, true, true, false) == true);
-            assert(heap_rt_vma_pool_should_use(true, false, true, false) == true);
-            assert(heap_rt_vma_pool_should_use(false, true, true, true) == false);   // dedicated >2 MB RT skips pool
-            assert(heap_rt_vma_pool_should_use(false, true, false, false) == false); // sampled texture stays in default
-            assert(heap_rt_vma_pool_should_use(false, false, true, false) == false); // 12 GB+ stays in default
+            // p16: Thermal DRS dynamic resolution scaling disabled (always returns 1.00x to keep Ultrahand picking pixel-exact):
+            assert(fabsf(eco_cpu_thermal_drs_scene_factor_disabled() - 1.0f) < 1e-6f);
+            assert(fabs(eco_cpu_thermal_drs_scene_scale(0.80, eco_cpu_thermal_drs_scene_factor_disabled()) - 0.80) < 1e-6);
 
             // Overflow Sub::pools[1..npools-1] reclamation after 64 consecutive idle reuses on tight RAM:
             assert(heap_sub_overflow_pool_should_trim(false, true, 1, 100u) == false);  // only pools[0]
@@ -2832,8 +2812,78 @@ int main(void) {
             assert(heap_sub_overflow_pool_should_trim(true, false, 2, 64u) == true);
             assert(heap_sub_overflow_pool_should_trim(false, false, 3, 200u) == false); // 12 GB+ keeps pools
         }
+
+        // p16: gpufloor sustained-gpuwait trigger, M_PURGE_ALL (-104) API>=34 + fallback, write-back pool bounds &
+        // pool-finalize GPU copy wait, and Ultrahand/RS_SCENE depth readback coordinate safety:
+        {
+            // 1. M_PURGE_ALL (-104) on API >= 34 (Android 14+/16), M_PURGE (-101) on API < 34 or when M_PURGE_ALL fails:
+            assert(heap_scudo_should_use_purge_all(33) == false);
+            assert(heap_scudo_should_use_purge_all(34) == true);
+            assert(heap_scudo_should_use_purge_all(36) == true);
+            assert(heap_scudo_purge_select_op(36, true) == -104);
+            assert(heap_scudo_purge_select_op(36, false) == -101);
+            assert(heap_scudo_purge_select_op(33, true) == -101);
+
+            // 2. gpufloor sustained-gpuwait (>= 15% & cool: batt < 41.0 C & thermal < 3) + >= 3 misses in ~2.5 s (75f):
+            GpuFloorSmart gs = {0};
+            gs.gpu_bound = true;
+            gs.temp_hot = false;
+            gs.gpuwait_pct = 18u;
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 2) == true);   // cool + gpuwait 18% -> allowed
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 41000, 2) == false);  // >= 41.0 C -> blocked
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 3) == false);  // thermal >= 3 -> blocked
+            gs.gpuwait_pct = 14u;
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 2) == false);  // gpuwait < 15% -> blocked
+            gs.gpuwait_pct = 20u;
+            gs.temp_hot = true;
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 2) == false);  // hard thermal cutoff always wins
+
+            // Verify 1 miss every 20 frames (win_miss never reaches 6/20!) STILL triggers boost on the 3rd miss
+            // inside the 75-frame slow window when sust_gw_allow == true, but NOT when sust_gw_allow == false:
+            GpuFloorAuto ga_sust = {0}, ga_nosust = {0};
+            const uint64_t p30 = 33333333ull;
+            bool boosted_sust = false, boosted_nosust = false;
+            for (uint64_t f = 1; f <= 60; f++) {
+                uint64_t dt = (f == 15 || f == 35 || f == 55) ? 45000000ull : 33000000ull;  // 1 miss per 20f window
+                if (gpufloor_auto_step_ex(&ga_sust, f, dt, p30, true, true)) boosted_sust = true;
+                if (gpufloor_auto_step_ex(&ga_nosust, f, dt, p30, true, false)) boosted_nosust = true;
+            }
+            assert(boosted_sust == true);
+            assert(boosted_nosust == false);
+            assert(ga_sust.misses_total == 3ull);
+
+            // 3. Guest heap range guard, pool-finalize GPU copy wait, & scaled depth readback fallback:
+            const uint64_t HBASE = 0x340000000ull, HMAX = 0x00D0000000ull;
+            assert(heap_tex_proactive_watermark_bytes(285ull * MB) == 260ull * MB);
+            assert(heap_tex_proactive_target_bytes(285ull * MB) == 245ull * MB);
+            assert(heap_wb_range_in_guest_heap(HBASE, 4096ull, HBASE, HMAX) == true);
+            assert(heap_wb_range_in_guest_heap(HBASE + HMAX - 4096ull, 4096ull, HBASE, HMAX) == true);
+            assert(heap_wb_range_in_guest_heap(HBASE + HMAX - 4096ull, 4097ull, HBASE, HMAX) == false);
+            assert(heap_wb_range_in_guest_heap(HBASE - 4096ull, 4096ull, HBASE, HMAX) == false);
+            assert(heap_wb_range_in_guest_heap(HBASE, 0ull, HBASE, HMAX) == false);
+            assert(heap_wb_range_in_guest_heap(UINT64_MAX - 16ull, 32ull, HBASE, HMAX) == false);
+
+            const uint64_t clo[3] = {HBASE + 0x10000ull, HBASE + 0x30000ull, HBASE + 0x50000ull};
+            const uint64_t chi[3] = {HBASE + 0x20000ull, HBASE + 0x40000ull, HBASE + 0x60000ull};
+            const uint64_t cseq[3] = {100ull, 105ull, 108ull};
+            assert(heap_wb_pool_finalize_wait_seq(HBASE + 0x20000ull, HBASE + 0x30000ull, clo, chi, cseq, 3, 99ull) == 0ull);
+            assert(heap_wb_pool_finalize_wait_seq(HBASE + 0x18000ull, HBASE + 0x38000ull, clo, chi, cseq, 3, 99ull) == 105ull);
+            assert(heap_wb_pool_finalize_wait_seq(HBASE + 0x18000ull, HBASE + 0x38000ull, clo, chi, cseq, 3, 105ull) == 0ull);
+            assert(heap_wb_pool_finalize_wait_seq(HBASE, HBASE + 0x80000ull, clo, chi, cseq, 3, 104ull) == 108ull);
+
+            int32_t ox = -1, oy = -1;
+            uint32_t ow = 0, oh = 0;
+            heap_readback_scaled_coord(800, 16, 1600, 1024, &ox, &ow);
+            assert(ox == 512 && ow == 10 && (uint32_t)ox + ow <= 1024u);
+            heap_readback_scaled_coord(1599, 16, 1600, 1024, &ox, &ow);
+            assert(ox == 1023 && ow == 1 && (uint32_t)ox + ow <= 1024u);
+            heap_readback_scaled_coord(0, 1600, 1600, 1152, &ox, &ow);
+            assert(ox == 0 && ow == 1152);
+            heap_readback_scaled_coord(450, 1, 900, 573, &oy, &oh);
+            assert(oy == 286 && oh == 1 && (uint32_t)oy + oh <= 573u);
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix, eco_cpu + guest_workers + thermal_drs + p14_drs_tier_sync_and_workers + p15_rs_scene_drs_and_load_gate, heap_vb_policy 64/250/1600/1000 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_shmod_trim60s_vma2mb_rtpool_ring60f_descpool_nonpot, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix + p16_sust_gw15, eco_cpu + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 64/285/2000/1200 + vma2mb + wb256_96_21 + scudo_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring60f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback, snap_large)\n");
     return 0;
 }

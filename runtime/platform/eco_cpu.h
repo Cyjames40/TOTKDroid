@@ -210,15 +210,15 @@ static inline int eco_cpu_gate_mem_slots(int max_workers, uint64_t avail_mb, boo
     return n;
 }
 
-// p15: Loading-screen compiler RAM spike guard.
-// During initial loading / save-reload screens (!world_back) on Turnip eco-cpu, throttle background shader
-// compilation to 1 worker (and honor the 1000 MB loading floor) so 2 simultaneous IR3/shaderc workers do not
-// stack on top of the 2144 MB placed heap + VMA ramp and trigger Android 16 lmkd. Once in-world (world_back),
-// full 2-worker gameplay throughput stays active at MemAvailable >= 700 MB & batt < 42.0 C & thermal < 4.
+// p16: Cold-boot-only 1-worker compiler RAM spike guard.
+// During initial cold boot (!first_world_seen) on Turnip eco-cpu, throttle background shader compilation to 1 worker
+// so 2 simultaneous IR3/shaderc workers do not stack on top of the 2144 MB placed heap + VMA ramp during boot.
+// Once the first world frame renders (first_world_seen == true), 2 workers stay active even across >15 s menu exits
+// (subject to MemAvailable >= 700 MB & batt < 42.0 C & thermal < 4).
 static inline int eco_cpu_gate_mem_slots_ex(int max_workers, uint64_t avail_mb, bool is_mali, bool eco_cpu,
-                                            long env_one_mb, bool world_back) {
+                                            long env_one_mb, bool first_world_seen) {
     int n = eco_cpu_gate_mem_slots(max_workers, avail_mb, is_mali, eco_cpu, env_one_mb);
-    if (eco_cpu && !is_mali && !world_back && n > 1) n = 1;
+    if (eco_cpu && !is_mali && !first_world_seen && n > 1) n = 1;
     return n;
 }
 
@@ -417,10 +417,12 @@ static inline float eco_cpu_thermal_drs_resolve_scale(EcoDrsLatch *l, float game
     return l->latched_scale;
 }
 
-// p15 Ultrahand-safe thermal DRS scene scale:
-//   Applies EcoDrsLatch's stepped factor (1.00x / 0.90x / 0.80x) to TOTKDroid's transparent Vulkan RS_SCENE scale
-//   (output_scale.c) while keeping TotK's internal DRS pinned at 1.00x (tier -1), guaranteeing 100% pixel-exact
-//   Ultrahand / Fuse / Recall / Camera screen-space picking at every thermal tier.
+// p16: Thermal DRS dynamic resolution scaling is disabled (always 1.00x) to keep Ultrahand / Fuse / Recall picking
+// 100% pixel-exact; downscaling RS_SCENE below 1.00x still caused grabbing failures on Zonai objects.
+static inline float eco_cpu_thermal_drs_scene_factor_disabled(void) {
+    return 1.0f;
+}
+
 static inline double eco_cpu_thermal_drs_scene_scale(double base_hs, float drs_factor) {
     if (drs_factor <= 0.0f || drs_factor >= 0.9995f) return base_hs;
     double scaled = base_hs * (double)drs_factor;

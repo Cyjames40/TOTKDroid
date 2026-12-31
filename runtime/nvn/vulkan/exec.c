@@ -255,7 +255,6 @@ static _Atomic int pipe_oom;  // (out of memory building a pipeline: pipe_evict 
 static uint64_t hk_last_frame;  // (vk_submit_extra: run non-emergency post-submit housekeeping once per frame)
 static void pipe_evict(void);  // (graphics pipelines: below)
 static void prog_evict(void);  // (their programs: below)
-static void shmod_trim(void);  // (p15: release idle Prog::vs/fs VkShaderModules backed by cache/spirv)
 static uint32_t g_exec_s;  // seconds, updated at each submission (Prog.used_s, Pipe.used_s: no clock read per draw; from BOTWRecomp fd7ec98)
 static uint64_t op_counts[CMD_COUNT];
 bool g_debug_frame;
@@ -1698,10 +1697,9 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         ring_retire();
         vk_textures_evict();
         if (!reload_trim && vk_placed_tight_ram()) vk_snaps_trim_idle(vk_completed_seq(), false);
-        __atomic_store_n(&g_exec_s, (uint32_t)(SDL_GetTicksNS() / 1000000000ull), __ATOMIC_RELAXED);  // (Prog.used_s, Pipe.used_s)
+        g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s, Pipe.used_s)
         pipe_evict();
         prog_evict();
-        shmod_trim();
     }
     drvt_add(DT_AFTER, ta);
     P2_ADD(p2_submit_ticks);
@@ -3091,12 +3089,12 @@ static void gate_refresh(void) {
         env_one_mb = v > 0 ? v : 0;
     }
     bool eco_on = plat_eco_cpu_on();
-    extern bool rt_world_back(void);
+    extern bool rt_first_world_seen(void);
     // (Mali pipelines take ~0.4 MB vs Turnip's hundreds of MB; holding to 1 under 600 MB stalled all 3 other workers
     // behind a single cold shaderc compile in Lookout Landing while MemAvailable sat at ~500-580 MB on a 16 GB phone)
-    // p15: during initial loading / save-reload screens (!world_back), cap Turnip eco-cpu to 1 worker to prevent
-    // 2 parallel IR3/shaderc workers from spiking RSS right during the loading screen; normal gameplay keeps 2.
-    int n = eco_cpu_gate_mem_slots_ex(g_gate_workers, av, g_vk.props.vendorID == 0x13B5, eco_on, env_one_mb, rt_world_back());
+    // p16: gate the 1-worker loading throttle strictly on initial cold boot (!rt_first_world_seen()) so exiting >15 s
+    // menus mid-game NEVER drops background compilation to 1 worker.
+    int n = eco_cpu_gate_mem_slots_ex(g_gate_workers, av, g_vk.props.vendorID == 0x13B5, eco_on, env_one_mb, rt_first_world_seen());
     bool maps_tight = mx > 0 && maps >= 0 && maps * 100 >= mx * 60;
     if (maps_tight) {
         if (maps * 100 >= mx * 75) n = 1;
@@ -4016,7 +4014,7 @@ static uint64_t wb_max(void) {  // (LARECOMP_WRITEBACK_MAX=<bytes>: a larger lim
 // slots of 512 KB each - all of them sized for a terrain tile - were full every frame once its previous one was still
 // on the GPU: the CPU waited for the GPU ~12 times a second, and the game stuttered (2026-10-27, 8,700 waits in 20
 // minutes). Now four frames of small ones fit, in about as much memory as before.
-#define WB_SMALL 128
+#define WB_SMALL HEAP_WB_SMALL_SLOTS
 #define WB_MED_MAX HEAP_WB_MED_SLOTS_DEFAULT
 #define WB_BIG_MAX HEAP_WB_BIG_SLOTS_MAX
 #define WB_SLOTS_MAX (WB_SMALL + WB_MED_MAX + WB_BIG_MAX)
@@ -4238,17 +4236,41 @@ static void wb_queue(NvnTexture *t, uint32_t lv) {
 void vk_wb_forget(uint64_t lo, uint64_t hi) {
     static int keep = -1;
     if (keep < 0) keep = getenv("LARECOMP_WB_KEEP_FREED") != NULL;
-    if (keep || !wb_ptr || hi <= lo) return;
+    if (keep || hi <= lo) return;
     static uint64_t forgot;
     int n = 0;
-    pthread_mutex_lock(&wb_lock);
-    int nslots = WB_SMALL + wb_med_slots + wb_big_slots;
-    for (int i = 0; i < nslots; i++) {
-        WbEntry *e = &wb_ent[i];
-        uint64_t end = e->addr + (e->pitch ? e->pitch * e->hb : (uint64_t)e->wb * e->hb * e->bpb);
-        if (e->busy && e->addr < hi && end > lo) e->busy = false, n++;
+    if (wb_ptr) {
+        pthread_mutex_lock(&wb_lock);
+        int nslots = WB_SMALL + wb_med_slots + wb_big_slots;
+        for (int i = 0; i < nslots; i++) {
+            WbEntry *e = &wb_ent[i];
+            if (!e->busy) continue;
+            uint64_t bh_rows = 1ull << (e->bh < 6 ? e->bh : 5);
+            uint64_t wb_len = e->pitch ? (uint64_t)e->hb * e->pitch
+                                       : (uint64_t)e->wb * (((uint64_t)e->hb + bh_rows - 1ull) & ~(bh_rows - 1ull)) * e->bpb;
+            uint64_t end = e->addr + (wb_len ? wb_len : (uint64_t)e->size);
+            if (e->addr < hi && end > lo) e->busy = false, n++;
+        }
+        pthread_mutex_unlock(&wb_lock);
     }
-    pthread_mutex_unlock(&wb_lock);
+    // p16 crash-fix: under synclag=1, also ensure any in-flight GPU buffer copy targeting [lo, hi) has completed
+    // before nvnMemoryPoolFinalize returns and the game reuses the guest heap memory (render thread already drained).
+    if (bcopy_npend > 0) {
+        uint64_t clo[BCOPY_PEND], chi[BCOPY_PEND], cseq[BCOPY_PEND];
+        int nc = bcopy_npend < BCOPY_PEND ? bcopy_npend : BCOPY_PEND;
+        for (int i = 0; i < nc; i++) {
+            clo[i] = bcopy_pend[i].lo;
+            chi[i] = bcopy_pend[i].hi;
+            cseq[i] = bcopy_pend[i].seq;
+        }
+        uint64_t done = vk_completed_seq();
+        uint64_t wait_seq = heap_wb_pool_finalize_wait_seq(lo, hi, clo, chi, cseq, nc, done);
+        if (wait_seq > done) {
+            wait_why = "pool finalize gpu copy";
+            if (wait_seq >= vk_pending_seq()) renderer_flush();
+            else vk_wait_seq(wait_seq);
+        }
+    }
     if (!n) return;
     uint64_t k = __atomic_add_fetch(&forgot, (uint64_t)n, __ATOMIC_RELAXED);
     static int nlog;
@@ -4277,18 +4299,20 @@ static void wb_apply_locked(uint64_t done) {
 #endif
     for (int r = 0; r < nready; r++) {
         WbEntry *e = &wb_ent[ready[r]];
+        uint64_t bh_rows = 1ull << (e->bh < 6 ? e->bh : 5);
+        uint64_t wb_len = e->pitch ? (uint64_t)e->hb * e->pitch
+                                   : (uint64_t)e->wb * (((uint64_t)e->hb + bh_rows - 1ull) & ~(bh_rows - 1ull)) * e->bpb;
+        if (!wb_len) wb_len = e->size;
+        if (!heap_wb_range_in_guest_heap(e->addr, wb_len, HEAP_BASE, HEAP_MAX)) {
+            e->busy = false;
+            continue;
+        }
         vmaInvalidateAllocation(g_vk.vma, wb_mem, (VkDeviceSize)e->off, e->size);
         if (e->pitch)
             for (uint32_t y = 0; y < e->hb; y++)
                 memcpy((uint8_t *)(uintptr_t)(e->addr + y * e->pitch), wb_ptr + (size_t)e->off + (size_t)y * e->wb * e->bpb, (size_t)e->wb * e->bpb);
         else tegra_swizzle(wb_ptr + (size_t)e->off, (uint8_t *)(uintptr_t)e->addr, e->wb, e->hb, 1, e->bpb, e->bh, 0);
-        {
-            uint64_t bh_rows = 1ull << (e->bh < 6 ? e->bh : 5);
-            uint64_t wb_len = e->pitch ? (uint64_t)e->hb * e->pitch
-                                       : (uint64_t)e->wb * (((uint64_t)e->hb + bh_rows - 1ull) & ~(bh_rows - 1ull)) * e->bpb;
-            if (!wb_len) wb_len = e->size;
-            guest_copy_invalidate_async(e->addr, e->addr + wb_len);
-        }
+        guest_copy_invalidate_async(e->addr, e->addr + wb_len);
         {   // LARECOMP_LOG_WB_NAN=1: the auto exposure's small targets - inf / NaN in them, and a black frame (the
             // 2x2 luminance of the previous image near 0) with the 12x1 parameters and the 1x1 average at that point
             static int on = -1;
@@ -5457,9 +5481,6 @@ typedef struct {
     uint32_t bump_frame;   // (prog_bump) the frame its queued job last moved to the queue head
     uint64_t meta_h1[2], meta_h2[2];  // (.smeta keys of its stages: vertex, fragment; BOTWRecomp b4e80e7)
     bool meta_key_ok[2];
-    uint64_t spv_hash[2];  // p15: cache/spirv/<hash>.spv keys for vs & fs (allows releasing idle VkShaderModules)
-    bool spv_hash_ok;
-    uint32_t pipe_build_s; // p15: g_exec_s of last pipeline build using this Prog
     uint8_t fetch_n, fetch_slot[4], fetch_att[4];  // (LARECOMP_FEEDBACK_INPUT_ATT: a variant that reads these fragment textures - slot
                                                    // numbers - as input attachments of these colour targets; fetch_n 0: a normal program)
     uint8_t evict;      // (prog_evict, vk_exec_reset) 1: to be freed, 2: kept - a pipeline of its still building
@@ -5605,8 +5626,7 @@ static bool meta_cache_on(void);  // (.smeta: below)
 
 // The program from its two SPIR-V modules (taken over): reflection, shader modules, layout. From compile_program (shaderc /
 // the .spv cache after a translation) or from prog_fast_or_translate (from_meta: no translation at all; BOTWRecomp b4e80e7)
-static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_t *sf, size_t nf,
-                                       uint64_t vs_h, uint64_t fs_h, bool from_meta) {
+static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_t *sf, size_t nf, bool from_meta) {
     if (!sv || !sf || atomic_load_explicit(&jobs_abort, memory_order_acquire)) { free(sv); free(sf); signal_build_done(&p->state, 2); return; }
 #ifdef __ANDROID__
     if (prewarm_enabled()) {  // (the program's identity for the prewarm records: its SPIR-V and shader keys, the same from the .smeta cache or a translation)
@@ -5619,10 +5639,6 @@ static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_
         p->pw_id.key_h = hash_words(kh, &p->fkey, sizeof p->fkey);
     }
 #endif
-    p->spv_hash[0] = vs_h;
-    p->spv_hash[1] = fs_h;
-    p->spv_hash_ok = vs_h != 0 && fs_h != 0 && getenv("LARECOMP_VK_NO_SPIRV_CACHE") == NULL;
-    p->pipe_build_s = __atomic_load_n(&g_exec_s, __ATOMIC_RELAXED);
     p->nbinds = vk_reflect(sv, nv, p->binds, MAX_BIND);
     p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
     p->vs = vk_module(sv, nv);
@@ -5685,7 +5701,7 @@ static void compile_program(void *arg) {
         if (p->meta_key_ok[0]) mw_meta_store("cache/spirv", p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, p->vi, vs_h, nv, p->vs_uses_vid, 1);
         if (p->meta_key_ok[1]) mw_meta_store("cache/spirv", p->meta_h1[1], p->meta_h2[1], STAGE_FRAGMENT, p->fi, fs_h, nf, false, p->fs_gather);
     }
-    compile_program_from_spirv(p, sv, nv, sf, nf, vs_h, fs_h, false);
+    compile_program_from_spirv(p, sv, nv, sf, nf, false);
 }
 
 #ifdef __ANDROID__
@@ -6020,7 +6036,7 @@ static bool prog_load_from_meta_cache(Prog *p, bool from_peek, uint32_t peeked_o
                 static int n;
                 if (n++ < 20) LOG("[shader] vertex shader %llx writes the layer / viewport index: dropped\n", (unsigned long long)p->code[0]);
             }
-            compile_program_from_spirv(p, sv, nv, sf, nf, vs_h, fs_h, true);
+            compile_program_from_spirv(p, sv, nv, sf, nf, true);
             return true;
         }
     }
@@ -6780,62 +6796,6 @@ static void prog_evict(void) {
     if (freed && nlog++ < 20) LOG("[vk] programs: %d unused ones freed with %d pipeline keys, %d kept\n", freed, fpipes, live);
 }
 
-// p15: Release idle Prog::vs / Prog::fs VkShaderModules (Turnip retains full SPIR-V copies inside vk_shader_module,
-// ~100-180 MB across 1250 programs) while keeping Prog + all VkPipelines resident. If a new pipeline permutation is
-// needed later, build_pipeline_ex reloads temporary VkShaderModules from cache/spirv/<hash>.spv and destroys them
-// immediately after vkCreateGraphicsPipelines. Runs every 10 s on the render thread (zero data races).
-static void shmod_trim(void) {
-    static uint32_t next;
-    static int on = -1;
-    if (on < 0) {
-        extern bool vk_low_ram(void);
-        on = heap_shmod_trim_env_on(vk_low_ram(), vk_placed_tight_ram(), getenv("LARECOMP_SHMOD_TRIM")) ? 1 : 0;
-    }
-    if (!on || g_exec_s < next || !prog_cache.capacity) return;
-    next = g_exec_s + 10;
-    for (size_t i = 0; i < prog_cache.capacity; i++) {
-        Prog *p = prog_cache.entries[i].object;
-        if (p) p->evict = 0;
-    }
-    for (size_t i = 0; i < pipe_cache.capacity; i++) {
-        Pipe *pp = pipe_cache.entries[i].object;
-        if (!pp || !pp->k.prog) continue;
-        if ((atomic_load(&pp->state) == 0 && !pp->evicted)
-#ifdef __ANDROID__
-            || pp == pw_pending
-#endif
-        )
-            pp->k.prog->evict = 1;
-    }
-#ifdef __ANDROID__
-    if (pw_pending && pw_pending->k.prog) pw_pending->k.prog->evict = 1;
-#endif
-    int trimmed = 0;
-    for (size_t i = 0; i < prog_cache.capacity && trimmed < (int)HEAP_SHMOD_TRIM_SLICE_MAX; i++) {
-        Prog *p = prog_cache.entries[i].object;
-        if (!p) continue;
-        bool has_mod = p->vs != VK_NULL_HANDLE || p->fs != VK_NULL_HANDLE;
-        if (!heap_shmod_trim_eligible(true, atomic_load(&p->state) == 1, has_mod, p->spv_hash_ok, p->evict != 0,
-                                      g_exec_s, p->pipe_build_s))
-            continue;
-        if (!vk_spirv_cached_exists(p->spv_hash[0]) || !vk_spirv_cached_exists(p->spv_hash[1])) {
-            p->spv_hash_ok = false;
-            continue;
-        }
-        if (p->vs) { vkDestroyShaderModule(g_vk.dev, p->vs, NULL); p->vs = VK_NULL_HANDLE; }
-        if (p->fs) { vkDestroyShaderModule(g_vk.dev, p->fs, NULL); p->fs = VK_NULL_HANDLE; }
-        trimmed++;
-    }
-    for (size_t i = 0; i < prog_cache.capacity; i++) {
-        Prog *p = prog_cache.entries[i].object;
-        if (p) p->evict = 0;
-    }
-    if (trimmed >= 16) vk_malloc_purge_request(false);
-    static int nlog;
-    if (trimmed && (nlog++ < 16 || !(nlog % 10)))
-        LOG("[vk] shader modules trimmed: %d idle program pairs released (programs/pipelines kept)\n", trimmed);
-}
-
 // 8 bytes a step (PipeKey is ~700 bytes, hashed per draw); in-memory tables only - hmix values are compared with
 // stored constants (fragment-shader hashes) and must not change.
 static uint64_t hash_words(uint64_t h, const void *p, size_t n) {
@@ -6911,33 +6871,9 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&pp->state, 2); return false; }  // (jobs_drain)
     if (!cache_only) test_build_hang(pp);
     PipeKey *k = &pp->k;
-    bool elide_fs = fs_elide(k);
-    VkShaderModule vs_mod = k->prog->vs;
-    VkShaderModule fs_mod = elide_fs ? VK_NULL_HANDLE : k->prog->fs;
-    VkShaderModule tmp_vs = VK_NULL_HANDLE, tmp_fs = VK_NULL_HANDLE;
-    if (!vs_mod || (!elide_fs && !fs_mod)) {
-        if (k->prog->spv_hash_ok) {
-            if (!vs_mod) {
-                size_t nv = 0;
-                uint32_t *sv = vk_spirv_load_cached(k->prog->spv_hash[0], &nv);
-                if (sv) { tmp_vs = vk_module(sv, nv); free(sv); vs_mod = tmp_vs; }
-            }
-            if (!elide_fs && !fs_mod) {
-                size_t nf = 0;
-                uint32_t *sf = vk_spirv_load_cached(k->prog->spv_hash[1], &nf);
-                if (sf) { tmp_fs = vk_module(sf, nf); free(sf); fs_mod = tmp_fs; }
-            }
-        }
-        if (!vs_mod || (!elide_fs && !fs_mod)) {
-            if (tmp_vs) vkDestroyShaderModule(g_vk.dev, tmp_vs, NULL);
-            if (tmp_fs) vkDestroyShaderModule(g_vk.dev, tmp_fs, NULL);
-            if (!cache_only) signal_build_done(&pp->state, 2);
-            return false;
-        }
-    }
     VkPipelineShaderStageCreateInfo stages[2] = {
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_mod, .pName = "main"},
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main"}};
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = k->prog->vs, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = k->prog->fs, .pName = "main"}};
     VkVertexInputAttributeDescription va[32];
     VkVertexInputBindingDescription vb[17];
     VkVertexInputBindingDivisorDescriptionEXT vd[17];
@@ -7038,8 +6974,6 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pipe);
     vk_fp_put(fp);
-    if (tmp_vs) vkDestroyShaderModule(g_vk.dev, tmp_vs, NULL);
-    if (tmp_fs) vkDestroyShaderModule(g_vk.dev, tmp_fs, NULL);
     if (cache_only && r != VK_SUCCESS) {
         if (pipe != VK_NULL_HANDLE) vkDestroyPipeline(g_vk.dev, pipe, NULL);
         return false;
@@ -7162,7 +7096,6 @@ static void prog_bump(Prog *p) {
 // A pipeline a draw is about to wait for (keep): built right here, no queue, no gate (from BOTWRecomp e8fac0f).
 static void schedule_pipeline_build(Pipe *pp, bool keep) {
     pp->waited = keep;
-    if (pp->k.prog) pp->k.prog->pipe_build_s = g_exec_s;
     StuckShader *s = pp->k.prog ? stuck_shader(pp->k.prog->code[1]) : NULL;
     if (s) {  // (a build of its ran past the ceiling: never waited for again, two at a time, off the workers)
         pthread_mutex_lock(&build_done_lock);
@@ -10069,8 +10002,8 @@ placed_ahb:  // (MEMFD_FAILED: the heap as an Android hardware buffer)
     gmem_coherent = type >= 0 && (mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     gmem_placed = true;
     atomic_store_explicit(&g_heap_place_done, true, memory_order_relaxed);
-    pipe_keep_val = -1;  // re-evaluate pipe_keep() with gmem_placed == true (1600 default on <10 GB)
-    prog_keep_val = -1;  // re-evaluate prog_keep() with gmem_placed == true (1000 default)
+    pipe_keep_val = -1;  // re-evaluate pipe_keep() with gmem_placed == true (2000 default on <10 GB)
+    prog_keep_val = -1;  // re-evaluate prog_keep() with gmem_placed == true (1200 default)
     gmem_file = memfd;
     gcopy_mode = false;
     gmem_bda = 0;
@@ -15848,18 +15781,44 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     vk_full_barrier(cb);
     VkImage srcimg = b->image;
     VmaAllocation small_mem = NULL;
-    if ((tsx != 1 || tsy != 1) && level == 0 && !renderer_format_is_depth(t->format)) {
-        // the CPU expects guest-sized texels: filter the scaled allocation down first
-        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = b->format,
-                                .extent = {t->width, t->height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
-                                .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &srcimg, &small_mem, NULL));
-        vk_image_init_layout(cb, srcimg, VK_IMAGE_ASPECT_COLOR_BIT);
-        VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {(int32_t)b->width, (int32_t)b->height, 1}},
-                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {(int32_t)t->width, (int32_t)t->height, 1}}};
-        vkCmdBlitImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, srcimg, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
-        vk_full_barrier(cb);
+    bool is_depth = renderer_format_is_depth(t->format);
+    bool depth_scaled_fallback = false;
+    if ((tsx != 1 || tsy != 1) && level == 0 && (b->width != t->width || b->height != t->height)) {
+        if (!is_depth) {
+            // the CPU expects guest-sized texels: filter the scaled allocation down first (nearest for integer ID buffers)
+            VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = b->format,
+                                    .extent = {t->width, t->height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                    .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+            VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &srcimg, &small_mem, NULL));
+            vk_image_init_layout(cb, srcimg, VK_IMAGE_ASPECT_COLOR_BIT);
+            VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {(int32_t)b->width, (int32_t)b->height, 1}},
+                              .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {(int32_t)t->width, (int32_t)t->height, 1}}};
+            vkCmdBlitImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, srcimg, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+                           rt_kind(t->format) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+            vk_full_barrier(cb);
+        } else {
+            // p16 Ultrahand/RS_SCENE audit: scaled depth readbacks must not copy out-of-bounds guest coordinates
+            // from a shrunk RS_SCENE depth RT; blit nearest to guest size when supported, else scale/clamp region.
+            VkFormatProperties fp = {0};
+            vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
+            const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+            if ((fp.optimalTilingFeatures & need) == need) {
+                VkImageAspectFlags dasp = b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect;
+                VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = b->format,
+                                        .extent = {t->width, t->height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                        .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+                VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &srcimg, &small_mem, NULL));
+                vk_image_init_layout(cb, srcimg, b->aspect);
+                VkImageBlit bl = {.srcSubresource = {dasp, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {(int32_t)b->width, (int32_t)b->height, 1}},
+                                  .dstSubresource = {dasp, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {(int32_t)t->width, (int32_t)t->height, 1}}};
+                vkCmdBlitImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, srcimg, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
+                vk_full_barrier(cb);
+            } else {
+                depth_scaled_fallback = true;
+            }
+        }
     }
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t nz = (uint32_t)rg[5];
@@ -15867,12 +15826,18 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     uint64_t total = img * nz;
     uint64_t readback_size = depth16_pack ? total * 2 : total;
     VkSpan out = vk_readback(readback_size);
+    int32_t copy_x = rg[0], copy_y = rg[1];
+    uint32_t copy_w = (uint32_t)rg[3], copy_h = (uint32_t)rg[4];
+    if (depth_scaled_fallback) {
+        heap_readback_scaled_coord(rg[0], (uint32_t)rg[3], t->width, b->width, &copy_x, &copy_w);
+        heap_readback_scaled_coord(rg[1], (uint32_t)rg[4], t->height, b->height, &copy_y, &copy_h);
+    }
     VkBufferImageCopy c = {.bufferOffset = out.off, .bufferRowLength = (uint32_t)(row / fi->bpb) * fi->bw,
                            .bufferImageHeight = (uint32_t)(img / row) * fi->bh,
                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
                                                 (uint32_t)level, array ? (uint32_t)rg[2] : 0, array ? nz : 1},
-                           .imageOffset = {rg[0], rg[1], array ? 0 : rg[2]},
-                           .imageExtent = {(uint32_t)rg[3], (uint32_t)rg[4], array ? 1 : nz}};
+                           .imageOffset = {copy_x, copy_y, array ? 0 : rg[2]},
+                           .imageExtent = {copy_w, copy_h, array ? 1 : nz}};
     vkCmdCopyImageToBuffer(cb, srcimg, VK_IMAGE_LAYOUT_GENERAL, out.buf, 1, &c);
     wait_why = "texture -> buffer readback";
     renderer_flush();  // the CPU may read the result right after the fence

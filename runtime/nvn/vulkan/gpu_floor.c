@@ -399,6 +399,7 @@ void vk_gpu_floor_frame(uint64_t frame) {
     int hroom = plat_thermal_headroom_milli();
     bool smart_changed = gpufloor_smart_update(&smart, now, vk_cum_wait_ns(), temp_mc, tstat, hroom, max_temp_mc);
     bool auto_allow = !smart_on || gpufloor_smart_allow_auto(&smart);
+    bool sust_gw_allow = smart_on && gpufloor_smart_allow_sustained_gw(&smart, temp_mc, tstat);
     if (smart_on && mode == 2 && smart_changed && log_on()) {
         LOG("[gpufloor] smart gate: %s (gpuwait %u%%, batt %.1f C / hard %.1f C, thermal %d / hard %d, headroom %.2f)\n",
             smart.temp_hot ? "thermal ceiling" : smart.gpu_bound ? "GPU-bound" : "CPU-bound",
@@ -408,7 +409,7 @@ void vk_gpu_floor_frame(uint64_t frame) {
     bool auto_want = false;
     if (mode == 2) {
         uint64_t dt = last_ns && now >= last_ns ? now - last_ns : 0;
-        auto_want = gpufloor_auto_step(&auto_st, frame, dt, framepace_period_ns(), auto_allow);
+        auto_want = gpufloor_auto_step_ex(&auto_st, frame, dt, framepace_period_ns(), auto_allow, sust_gw_allow);
     } else {
         gpufloor_auto_reset_active(&auto_st);
     }

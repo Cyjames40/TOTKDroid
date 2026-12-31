@@ -997,32 +997,6 @@ static uint64_t tex_est_image_bytes(const NvnTexture *t, uint32_t tw, uint32_t t
     return total;
 }
 
-static VmaPool g_rt_vma_pool;
-static uint32_t g_rt_vma_pool_mem_type;
-static bool g_rt_vma_pool_tried;
-
-// p15: Isolate non-dedicated <= 2 MB render targets into their own 2 MB VMA pool so transient UI/blur/DRS RTs
-// never punch holes in permanent < 256 KB sampled-texture VMA blocks (cutting 68-109 MB VMA slack).
-static VmaPool tex_rt_vma_pool_for(const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai) {
-    uint32_t mem_type = 0;
-    if (vmaFindMemoryTypeIndexForImageInfo(g_vk.vma, ci, ai, &mem_type) != VK_SUCCESS) return NULL;
-    if (!g_rt_vma_pool_tried) {
-        g_rt_vma_pool_tried = true;
-        extern bool vk_low_ram(void);
-        const char *blk_env = getenv("LARECOMP_VMA_BLOCK_MB");
-        VmaPoolCreateInfo pci = {
-            .memoryTypeIndex = mem_type,
-            .blockSize = heap_vma_block_size_bytes(vk_low_ram(), vk_placed_tight_ram(),
-                                                   blk_env ? atol(blk_env) : 0L),
-        };
-        if (vmaCreatePool(g_vk.vma, &pci, &g_rt_vma_pool) == VK_SUCCESS)
-            g_rt_vma_pool_mem_type = mem_type;
-        else
-            g_rt_vma_pool = NULL;
-    }
-    return (g_rt_vma_pool != NULL && mem_type == g_rt_vma_pool_mem_type) ? g_rt_vma_pool : NULL;
-}
-
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
     b->scalable = b->rs_group != RS_NONE;
@@ -1160,14 +1134,8 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     bool dedicated = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_placed_tight_ram(), is_rt, est_bytes);
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                   .flags = dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
-    if (heap_rt_vma_pool_should_use(vk_low_ram(), vk_placed_tight_ram(), is_rt, dedicated))
-        ai.pool = tex_rt_vma_pool_for(&ci, &ai);
     VmaAllocationInfo alloc_info = {0};
     VkResult r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &alloc_info);
-    if (r != VK_SUCCESS && ai.pool != NULL) {
-        ai.pool = NULL;
-        r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &alloc_info);
-    }
     if (r != VK_SUCCESS) {
         LOG("[vk] image creation failed (%d): nvn fmt %#x %ux%ux%u target %u\n", r, t->format, t->width, t->height, t->depth, t->target);
         ci.format = vf = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1183,7 +1151,6 @@ static void create_image(NvnTexture *t, TexBackend *b) {
             vk_textures_evict_oom();
         else
             vk_textures_evict_prealloc(est_bytes);
-        ai.pool = NULL;
         ai.flags = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_placed_tight_ram(), is_rt, est_bytes)
                        ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &alloc_info));
@@ -1724,6 +1691,9 @@ static void clear_recreated_rt(TexBackend *b) {
     }
 }
 
+static void texture_snapshot_forget(TexBackend *b);
+static void tex_check_forget(TexBackend *b);
+
 static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) {
@@ -1734,9 +1704,12 @@ static TexBackend *tex_backend(NvnTexture *t) {
             // Zero-initialize recreated non-CPU-backed / render-target images so recycled VMA/KGSL pages never flash stale garbage.
             if (!t->addr || b->rs_group != RS_NONE || renderer_format_is_depth(t->format))
                 clear_recreated_rt(b);
-        } else if (rs_stale(b)) {  // output resolution changed: reallocate
+        } else if (rs_stale(b)) {  // output/scene resolution changed: reallocate cleanly
+            texture_snapshot_forget(b);
             destroy_image(b);
             create_image(t, b);
+            if (!t->addr || b->rs_group != RS_NONE || renderer_format_is_depth(t->format))
+                clear_recreated_rt(b);
         }
         return b;
     }
@@ -1748,9 +1721,6 @@ static TexBackend *tex_backend(NvnTexture *t) {
     live_add(t, b);
     return b;
 }
-
-static void texture_snapshot_forget(TexBackend *b);
-static void tex_check_forget(TexBackend *b);
 
 typedef struct { int idx; uint8_t tier; uint64_t age_bucket, last_frame, alloc_bytes; } TexEvictCand;
 static int tex_evict_cmp(const void *a, const void *b) {
@@ -2159,7 +2129,7 @@ void vk_textures_evict(void) {
         for (int i = 0; i < g_nlive && evicted_drs < HEAP_DRS_RT_SLICE_MAX_COUNT; i++) {
             NvnTexture *t = g_live[i];
             TexBackend *b = t ? t->backend : NULL;
-            if (!b || !b->image || !b->gpu_owned || b->rs_group != RS_SCENE) continue;
+            if (!b || !b->image || !b->gpu_owned || b->rs_group != RS_SCENE || !rs_stale(b)) continue;
             HeapTexEvictInfo info = tex_evict_info(t, b);
             if (!heap_drs_stale_rt_evict_eligible(&info, done, now, drs_change)) continue;
             freed_drs += evict_texture_entry(b);
@@ -2316,12 +2286,6 @@ void vk_textures_reset(void) {
     tex_discarded_bytes = 0;
     texture_scratch_trim(true);
     vk_collect_dead();
-    if (g_rt_vma_pool != NULL) {
-        vmaDestroyPool(g_vk.vma, g_rt_vma_pool);
-        g_rt_vma_pool = NULL;
-    }
-    g_rt_vma_pool_mem_type = 0;
-    g_rt_vma_pool_tried = false;
     LOG("[vk] reboot: %d textures released\n", n);
 }
 
@@ -4639,6 +4603,12 @@ bool vk_texture_read_texels(NvnTexture *t, uint32_t level, uint32_t first_layer,
     extern bool vk_async_on(void);
     extern void vk_async_drain(void);
     extern void kernel_blocking_begin(void), kernel_blocking_end(void);
+    // p16 Ultrahand/1.00x ReadTexels audit: if a render-target texture was just drawn on the async render thread
+    // (1 frame ahead), t->backend or b->gpu_owned may not be populated yet; drain before checking gpu_owned.
+    if (vk_async_on() && (t->flags & 8u)) {
+        TexBackend *b_pre = (TexBackend *)__atomic_load_n(&t->backend, __ATOMIC_ACQUIRE);
+        if (!b_pre || !b_pre->gpu_owned) vk_async_drain();
+    }
 #endif
     const char *why = readtex_gpu_check(t, t->backend, level, first_layer, nlayers, x0, y0, wb, hb, row);
     if (why && !*why) return false;
