@@ -554,7 +554,11 @@ NVN(nvnEventInitialize) {
     G(uint64_t, A(0), 16) = off;
     RET(1);
 }
-NVN(nvnEventFinalize) { (void)c; }
+NVN(nvnEventFinalize) {
+    extern void vk_events_forget(uint64_t lo, uint64_t hi) __attribute__((weak));
+    uint64_t a = event_addr(A(0));
+    if (a && vk_events_forget) vk_events_forget(a, a + 4);
+}
 void renderer_events_poll(void);  // (vulkan/exec.c: the values of finished submissions' SignalEvents)
 NVN(nvnEventGetValue) {
     renderer_events_poll();
@@ -593,15 +597,17 @@ static void textures_detach_pool(NvnPool *p);
 
 NVN(nvnMemoryPoolFinalize) {
     extern void vk_wb_forget(uint64_t lo, uint64_t hi) __attribute__((weak));  // (vulkan/exec.c: its queued write-backs)
+    extern void vk_events_forget(uint64_t lo, uint64_t hi) __attribute__((weak));
     NvnPool *p = HOST(NvnPool, A(0));
     if (p) {
 #ifdef __ANDROID__
-        // p16 crash-fix: drain the async render thread BEFORE cancelling write-backs and freeing NvnPool so a frame-ahead
-        // render-thread command list can neither dereference freed t->pool nor queue a late wb_queue() into [storage, +size)
-        // after vk_wb_forget() ran (which overwrote reused guest heap Actor objects with RT texels -> main+1561c SIGSEGV).
+        // p16/p17 crash-fix: drain the async render thread BEFORE cancelling write-backs/events and freeing NvnPool
+        // so a frame-ahead render-thread command list can neither dereference freed t->pool nor queue a late wb_queue()
+        // into [storage, +size) after vk_wb_forget() ran.
         if (vk_async_on()) vk_async_drain();
 #endif
         textures_detach_pool(p);
+        if (vk_events_forget) vk_events_forget(p->storage, p->storage + p->size);
         if (vk_wb_forget) vk_wb_forget(p->storage, p->storage + p->size);
         free(p);
     }
@@ -670,7 +676,11 @@ NVN(nvnBufferInitialize) {
     G(uint64_t, A(0), 0x20) = next_debug_id++;
     RET(1);
 }
-NVN(nvnBufferFinalize) { (void)c; }
+NVN(nvnBufferFinalize) {
+    extern void vk_bcopy_wait_range(uint64_t lo, uint64_t hi) __attribute__((weak));
+    uint64_t addr = G(uint64_t, A(0), 0), size = G(uint64_t, A(0), 0x18);
+    if (addr && size && vk_bcopy_wait_range) vk_bcopy_wait_range(addr, addr + size);
+}
 NVN(nvnBufferSetDebugLabel) { (void)c; }
 NVN(nvnBufferMap) { RET(G(uint64_t, A(0), 0)); }
 NVN(nvnBufferGetAddress) { RET(G(uint64_t, A(0), 0)); }
@@ -864,7 +874,8 @@ static void textures_detach_pool(NvnPool *p) {
     if (!p) return;
     pthread_mutex_lock(&g_live_lock);
     for (NvnTexture *t = g_all_tex; t; t = t->next) {
-        if (t->pool == p) t->pool = NULL;
+        if (__atomic_load_n(&t->pool, __ATOMIC_RELAXED) == p)
+            __atomic_store_n(&t->pool, NULL, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_live_lock);
 }
@@ -1024,9 +1035,30 @@ static void texture_retire(NvnTexture *t) {
     pthread_mutex_unlock(&g_live_lock);
 }
 static void texture_drop_owner(NvnTexture *t) {
+    extern void vk_wb_forget_tex(uint64_t lo, uint64_t hi) __attribute__((weak));
+    uint64_t forget_lo = 0, forget_hi = 0;
     pthread_mutex_lock(&g_live_lock);
-    if (!--t->owners) t->finalized = true;
+    if (!--t->owners) {
+        __atomic_store_n(&t->finalized, true, __ATOMIC_RELEASE);
+        if (t->addr) {
+            uint64_t sz = tegra_total_size(&t->layout);
+            if (t->flags & 0x50u) {
+                uint64_t bpb = t->layout.fmt ? t->layout.fmt->bpb : 4ull;
+                uint64_t pitch = (t->flags & 0x10u) ? t->stride : nvn_linear_rt_pitch((uint64_t)t->width * bpb);
+                uint64_t lsz = (uint64_t)t->height * (pitch ? pitch : (uint64_t)t->width * bpb);
+                if (lsz > sz) sz = lsz;
+            }
+            if (sz) {
+                forget_lo = t->addr;
+                forget_hi = t->addr + sz;
+            }
+        }
+    }
     pthread_mutex_unlock(&g_live_lock);
+    // p17 SIGSEGV-fix: TotK sub-allocates temporary RTs/textures inside long-lived NvnMemoryPools without calling
+    // nvnMemoryPoolFinalize; cancel any pending write-backs targeting [forget_lo, forget_hi) under wb_lock right here
+    // (after t->finalized=true release-store) so wb_apply_locked can NEVER overwrite reused sead::ExpHeap Actor objects!
+    if (forget_hi > forget_lo && vk_wb_forget_tex) vk_wb_forget_tex(forget_lo, forget_hi);
     texture_retire(t);
 }
 RT_ON_RESET(textures_reset) {
@@ -1133,7 +1165,7 @@ NVN(nvnTextureInitialize) {
     }
     t->refs++;
     t->owners++;
-    t->finalized = false;
+    __atomic_store_n(&t->finalized, false, __ATOMIC_RELEASE);
     owner_put(A(0), t);
     pthread_mutex_unlock(&g_live_lock);
     if (old) {

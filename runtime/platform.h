@@ -74,6 +74,11 @@ const char *plat_symbol(uint64_t pc, uint64_t *offset);
 void plat_print_backtrace(void);
 void plat_fatal_notice(void);  // a fatal error is about to end the process: tell the user (Windows release: message box)
 void plat_crash_handler_install(void);  // per thread where the OS needs it (alternate signal stack)
+#ifdef __ANDROID__
+void plat_crash_phase_set(const char *tag);  // lock-free phase tag for async-signal-safe crash breadcrumb
+#else
+static inline void plat_crash_phase_set(const char *tag) { (void)tag; }
+#endif
 // Called by the crash handler (runtime/dispatch.c): true = fault handled (watchpoint), resume.
 // wnr: 1 a write, 0 a read, -1 unknown; regs: x0-x30 and sp at the fault (native game code), or NULL.
 bool rt_fault_watch(uint64_t fault_addr, uint64_t host_pc, int wnr, const uint64_t *regs);

@@ -22,10 +22,10 @@ enum {
     GPUFLOOR_AUTO_HOLD_MIN = 300u,        // initial floor hold duration (frames)
     GPUFLOOR_AUTO_HOLD_MAX = 4800u,       // max backoff hold duration (frames)
     GPUFLOOR_AUTO_RECENT_FRAMES = 30u,    // carry recent bad-window signal across smart-gate transitions
-    GPUFLOOR_SUST_GW_PCT = 15u,           // p16: sustained gpuwait >= 15% blind-spot threshold (catches 350 MHz 45-55 ms stalls)
-    GPUFLOOR_SUST_MAX_BATT_MC = 41000,    // p16: cool-only battery ceiling (< 41.0 C) for sustained-gpuwait trigger
-    GPUFLOOR_SUST_WINDOW = 75u,           // p16: ~2.5 s slow rolling window (75 frames at 30 fps)
-    GPUFLOOR_SUST_MISS_TRIG = 3u,         // p16: >= 3 misses in ~2.5 s with gpuwait >= 15% triggers floor 1 when cool
+    GPUFLOOR_SUST_GW_PCT = 15u,           // p16/p17: sustained gpuwait >= 15% blind-spot threshold (catches 350 MHz 45-55 ms stalls)
+    GPUFLOOR_SUST_MAX_BATT_MC = 42000,    // p17: < 42.0 C battery ceiling (fixes S22 thermal 3 blind spot; hard cap stays 42.5 C at T3 / 43.0 C / T4)
+    GPUFLOOR_SUST_WINDOW = 75u,           // p16/p17: ~2.5 s slow rolling window (75 frames at 30 fps)
+    GPUFLOOR_SUST_MISS_TRIG = 3u,         // p16/p17: >= 3 misses in ~2.5 s with gpuwait >= 15% triggers floor 1
 };
 
 #define GPUFLOOR_GW_WINDOW_NS 500000000ull  // 500 ms measurement window
@@ -126,13 +126,14 @@ static inline bool gpufloor_smart_allow_auto(const GpuFloorSmart *s) {
     return s && s->gpu_bound && !s->temp_hot;
 }
 
-// p16: Allow sustained-gpuwait miss trigger ONLY when gpuwait >= 15% AND safely cool (batt < 41.0 C && thermal < 3),
-// preserving all hard thermal/temperature cutoffs (batt >= 42.5 C at thermal 3, batt >= 43.0 C or thermal >= 4).
+// p17: Allow sustained-gpuwait miss trigger when gpuwait >= 15% AND batt < 42.0 C && thermal <= 3
+// (S22 reports thermal 3 starting around 38.5-39 C; gpufloor_smart_allow_auto still hard-blocks at batt >= 42.5 C
+// at thermal 3, batt >= 43.0 C, or thermal >= 4).
 static inline bool gpufloor_smart_allow_sustained_gw(const GpuFloorSmart *s, int batt_temp_mc, int therm_status) {
     if (!gpufloor_smart_allow_auto(s)) return false;
     if (s->gpuwait_pct < GPUFLOOR_SUST_GW_PCT) return false;
     if (batt_temp_mc >= 0 && batt_temp_mc >= GPUFLOOR_SUST_MAX_BATT_MC) return false;
-    if (therm_status >= GPUFLOOR_THERM_STATUS_SOFT) return false;
+    if (therm_status >= GPUFLOOR_THERM_STATUS_HOT) return false;
     return true;
 }
 
@@ -159,8 +160,8 @@ static inline void gpufloor_auto_reset_active(GpuFloorAuto *a) {
     a->recent_bad_until = 0;
 }
 
-// Advances mode Auto missed-frame tracking and applies the smart gate (auto_allow) plus optional cool sustained-gpuwait
-// trigger (sust_gw_allow: gpuwait >= 15% & batt < 41.0 C & thermal < 3 & >= 3 misses in 75-frame / ~2.5 s window).
+// Advances mode Auto missed-frame tracking and applies the smart gate (auto_allow) plus optional sustained-gpuwait
+// trigger (sust_gw_allow: gpuwait >= 15% & batt < 42.0 C & thermal <= 3 & >= 3 misses in 75-frame / ~2.5 s window).
 static inline bool gpufloor_auto_step_ex(GpuFloorAuto *a, uint64_t frame, uint64_t dt_ns, uint64_t period_ns,
                                          bool auto_allow, bool sust_gw_allow) {
     if (!a) return false;

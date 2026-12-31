@@ -616,9 +616,11 @@ int main(void) {
     assert(heap_vc_dedicated_alloc(false, false, 16 * MB) == false);
     assert(HEAP_WB_SMALL_SLOTS == 256);
     assert(HEAP_WB_MED_SLOTS_DEFAULT == 96);
-    assert(heap_wb_big_slots(true, NULL) == 21);        // p16: 256*4KB (1 MB) + 96*64KB (6 MB) + 21*1MB (21 MB) = 28 MB (+7.5 MB)
-    assert(heap_wb_big_slots(true, "") == 21);
-    assert(heap_wb_big_slots(false, NULL) == 32);       // 32 MB default on 12 GB+ / non-placed
+    assert(heap_wb_large_slots(true) == 48);            // p17: 48 x 320 KB = 15.0 MB (260x260 terrain tile tier)
+    assert(heap_wb_large_slots(false) == 64);           // p17: 64 x 320 KB = 20.0 MB on 12 GB+ / non-placed
+    assert(heap_wb_big_slots(true, NULL) == 6);         // p17: 1 + 6 + 15 + 6 = 28.0 MB exact (+157% terrain tile slots!)
+    assert(heap_wb_big_slots(true, "") == 6);
+    assert(heap_wb_big_slots(false, NULL) == 12);       // p17: 1 + 6 + 20 + 12 = 39.0 MB exact on 12 GB+ / non-placed
     assert(heap_wb_big_slots(true, "24") == 24);        // LARECOMP_WB_MB override
     assert(heap_wb_big_slots(true, "1") == 4);          // clamped >= 4
     assert(heap_wb_big_slots(true, "200") == 64);       // clamped <= 64
@@ -1945,9 +1947,9 @@ int main(void) {
         heap_stage_dirty_bind_ubos(&sd, 5, 0u, 4u);
         heap_stage_dirty_clear(&sd, 5);
 
-        // 16d. Coalesced submit chunk/split windows (Turnip = is_qualcomm=false, S22 tight RAM; p13 12/18 ms):
-        assert(heap_vk_coalesce_chunk_us(false, false, true, true, NULL) == 12000L);   // S22 tight RAM + coalesce -> 12 ms
-        assert(heap_vk_coalesce_split_us(false, false, true, true, NULL) == 18000L);   // S22 tight RAM + coalesce -> 18 ms
+        // 16d. Coalesced submit chunk/split windows (Turnip = is_qualcomm=false, S22 tight RAM; p17 16/22 ms for 30 fps):
+        assert(heap_vk_coalesce_chunk_us(false, false, true, true, NULL) == 16000L);   // p17 S22 tight RAM + coalesce -> 16 ms
+        assert(heap_vk_coalesce_split_us(false, false, true, true, NULL) == 22000L);   // p17 S22 tight RAM + coalesce -> 22 ms
         assert(heap_vk_coalesce_chunk_us(false, false, true, false, NULL) == 4500L);   // coalesce=0 -> legacy 4.5 ms
         assert(heap_vk_coalesce_split_us(false, false, true, false, NULL) == 7500L);   // coalesce=0 -> legacy 7.5 ms
         assert(heap_vk_coalesce_chunk_us(true, false, true, true, NULL) == 0L);        // Qualcomm proprietary -> 0
@@ -2683,30 +2685,30 @@ int main(void) {
             assert(heap_drs_stale_rt_evict_eligible(&drs_rt, 50ull, 1006ull, 1000ull) == false);
         }
 
-        // p13: Active-submission-age & work-floor chunk/split flush gating (cuts 245-267 flushes/2s):
+        // p13/p17: Active-submission-age & work-floor chunk/split flush gating (p17: 16 ms / 22 ms / 128-op floor):
         {
             const uint64_t MS = 1000000ull;
-            // Chunk flush requires main_begun, elapsed > chunk_us (12 ms), and >= 64 ops (or >= 2x chunk_us):
-            assert(heap_vk_should_chunk_flush(false, 100ull * MS, 130ull * MS, 12000L, 500u) == false);
-            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 112ull * MS, 12000L, 500u) == false);
-            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 113ull * MS, 12000L, 10u) == false);   // below 64-op floor
-            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 124ull * MS, 12000L, 10u) == true);    // >= 2x chunk_us fallback
-            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 113ull * MS, 12000L, 64u) == true);    // real work >= 64 ops
+            // Chunk flush requires main_begun, elapsed > chunk_us (16 ms), and >= 128 ops (or >= 2x chunk_us):
+            assert(heap_vk_should_chunk_flush(false, 100ull * MS, 130ull * MS, 16000L, 500u) == false);
+            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 116ull * MS, 16000L, 500u) == false);
+            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 117ull * MS, 16000L, 64u) == false);   // below 128-op floor
+            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 132ull * MS, 16000L, 64u) == true);    // >= 2x chunk_us fallback
+            assert(heap_vk_should_chunk_flush(true, 100ull * MS, 117ull * MS, 16000L, 128u) == true);   // real work >= 128 ops
 
-            // Mid-pass split requires in_pass + main_begun + >= 256 draws in THIS pass + sub > split_us (18 ms) + pass >= 12 ms:
-            assert(heap_vk_should_split_pass(false, true, 100ull * MS, 100ull * MS, 125ull * MS, 18000L, 500u) == false);
-            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 100ull * MS, 125ull * MS, 18000L, 32u) == false);  // < 256 draws
-            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 112ull * MS, 120ull * MS, 18000L, 400u) == false); // pass only 8 ms old
-            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 105ull * MS, 118ull * MS, 18000L, 400u) == false); // sub only 18 ms (not > 18 ms)
-            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 105ull * MS, 119ull * MS, 18000L, 256u) == true);  // sub 19 ms, pass 14 ms, 256 draws
+            // Mid-pass split requires in_pass + main_begun + >= 256 draws in THIS pass + sub > split_us (22 ms) + pass >= 12 ms:
+            assert(heap_vk_should_split_pass(false, true, 100ull * MS, 100ull * MS, 130ull * MS, 22000L, 500u) == false);
+            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 100ull * MS, 130ull * MS, 22000L, 32u) == false);  // < 256 draws
+            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 115ull * MS, 125ull * MS, 22000L, 400u) == false); // pass only 10 ms old
+            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 105ull * MS, 122ull * MS, 22000L, 400u) == false); // sub only 22 ms (not > 22 ms)
+            assert(heap_vk_should_split_pass(true, true, 100ull * MS, 105ull * MS, 123ull * MS, 22000L, 256u) == true);  // sub 23 ms, pass 18 ms, 256 draws
             // Explicit short env override (e.g. 5 ms) clamps min_pass_ns to split_ns:
             assert(heap_vk_should_split_pass(true, true, 100ull * MS, 100ull * MS, 106ull * MS, 5000L, 256u) == true);
 
             // End-of-list coalescing keeps coalescing when !main_begun or active age < coal_us:
-            assert(heap_vk_should_coalesce_list(false, 0ull, 200ull * MS, 12000L, 0u) == true);
-            assert(heap_vk_should_coalesce_list(true, 100ull * MS, 106ull * MS, 12000L, 300u) == true);
-            assert(heap_vk_should_coalesce_list(true, 100ull * MS, 113ull * MS, 12000L, 12u) == true);   // < 64 ops
-            assert(heap_vk_should_coalesce_list(true, 100ull * MS, 113ull * MS, 12000L, 64u) == false);  // flush chunk
+            assert(heap_vk_should_coalesce_list(false, 0ull, 200ull * MS, 16000L, 0u) == true);
+            assert(heap_vk_should_coalesce_list(true, 100ull * MS, 112ull * MS, 16000L, 300u) == true);
+            assert(heap_vk_should_coalesce_list(true, 100ull * MS, 117ull * MS, 16000L, 64u) == true);   // < 128 ops
+            assert(heap_vk_should_coalesce_list(true, 100ull * MS, 117ull * MS, 16000L, 128u) == false); // flush chunk
         }
         // p14 Ultrahand / picking DRS tier-ID synchronization with EcoDrsLatch:
         {
@@ -2824,19 +2826,21 @@ int main(void) {
             assert(heap_scudo_purge_select_op(36, false) == -101);
             assert(heap_scudo_purge_select_op(33, true) == -101);
 
-            // 2. gpufloor sustained-gpuwait (>= 15% & cool: batt < 41.0 C & thermal < 3) + >= 3 misses in ~2.5 s (75f):
+            // 2. gpufloor sustained-gpuwait (p17: >= 15% & batt < 42.0 C & thermal <= 3; hard-blocked >= 42.0 C or thermal >= 4) + >= 3 misses in ~2.5 s (75f):
             GpuFloorSmart gs = {0};
             gs.gpu_bound = true;
             gs.temp_hot = false;
             gs.gpuwait_pct = 18u;
-            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 2) == true);   // cool + gpuwait 18% -> allowed
-            assert(gpufloor_smart_allow_sustained_gw(&gs, 41000, 2) == false);  // >= 41.0 C -> blocked
-            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 3) == false);  // thermal >= 3 -> blocked
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 2) == true);   // cool + thermal 2 + gpuwait 18% -> allowed
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 41500, 3) == true);   // p17: S22 thermal 3 @ 41.5 C -> allowed!
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 41999, 3) == true);   // p17: thermal 3 @ 41.999 C -> allowed
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 42000, 3) == false);  // >= 42.0 C -> blocked
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 4) == false);  // thermal >= 4 -> blocked
             gs.gpuwait_pct = 14u;
-            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 2) == false);  // gpuwait < 15% -> blocked
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 3) == false);  // gpuwait < 15% -> blocked
             gs.gpuwait_pct = 20u;
             gs.temp_hot = true;
-            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 2) == false);  // hard thermal cutoff always wins
+            assert(gpufloor_smart_allow_sustained_gw(&gs, 38500, 3) == false);  // hard thermal cutoff always wins
 
             // Verify 1 miss every 20 frames (win_miss never reaches 6/20!) STILL triggers boost on the 3rd miss
             // inside the 75-frame slow window when sust_gw_allow == true, but NOT when sust_gw_allow == false:
@@ -2882,8 +2886,68 @@ int main(void) {
             heap_readback_scaled_coord(450, 1, 900, 573, &oy, &oh);
             assert(oy == 286 && oh == 1 && (uint32_t)oy + oh <= 573u);
         }
+
+        // p17: SIGSEGV-elimination (exact Tegra GOB surface bytes + pool guard), 4-tier 28 MB write-back pool,
+        // and cross-submit StageSnap reuse:
+        {
+            // 1. Exact Tegra GOB surface byte footprint (matches tegra.c level_size):
+            //    - 1x1 R16F (bpb=2, bh=0): 1 GOB wide x 8 rows = 512 bytes (p16 underestimated as 2 bytes!)
+            assert(heap_wb_surface_bytes(1u, 1u, 2u, 0u, 0ull) == 512ull);
+            //    - 12x1 R11G11B10F (bpb=4, bh=0): 1 GOB wide x 8 rows = 512 bytes
+            assert(heap_wb_surface_bytes(12u, 1u, 4u, 0u, 0ull) == 512ull);
+            //    - 260x260 RG8 (bpb=2, bh=4 -> 128 GOB rows/block, 3 blocks tall, 9 GOBs wide): 9 * 8192 * 3 = 221184 bytes
+            assert(heap_wb_surface_bytes(260u, 260u, 2u, 4u, 0ull) == 9ull * 8192ull * 3ull);
+            //    - 260x260 RGBA8 (bpb=4, bh=4 -> 17 GOBs wide x 3 blocks tall): 17 * 8192 * 3 = 417792 bytes
+            assert(heap_wb_surface_bytes(260u, 260u, 4u, 4u, 0ull) == 17ull * 8192ull * 3ull);
+            //    - Linear surface (wb=32, hb=16, bpb=4 -> row=128 B, pitch=256): exact last written byte = 15*256 + 128 = 3968 B;
+            //      1-row linear (12x1 RGBA8 pitch=64) = 48 B exact; undersized pitch clamps to wb*bpb
+            assert(heap_wb_surface_bytes(32u, 16u, 4u, 0u, 256ull) == 15ull * 256ull + 128ull);
+            assert(heap_wb_surface_bytes(12u, 1u, 4u, 0u, 64ull) == 48ull);
+            assert(heap_wb_surface_bytes(32u, 16u, 4u, 0u, 64ull) == 2048ull);
+            assert(heap_wb_surface_bytes(0u, 16u, 4u, 0u, 0ull) == 0ull);
+
+            // 2. Pool-range guard prevents out-of-pool write-back scribbling:
+            const uint64_t PBASE = 0x360000000ull, PSIZE = 0x1000000ull;
+            assert(heap_wb_range_in_pool(PBASE, 512ull, PBASE, PSIZE) == true);
+            assert(heap_wb_range_in_pool(PBASE + PSIZE - 512ull, 512ull, PBASE, PSIZE) == true);
+            assert(heap_wb_range_in_pool(PBASE + PSIZE - 512ull, 513ull, PBASE, PSIZE) == false);
+            assert(heap_wb_range_in_pool(PBASE - 512ull, 512ull, PBASE, PSIZE) == false);
+            assert(heap_wb_range_in_pool(PBASE, 0ull, PBASE, PSIZE) == false);
+            assert(heap_wb_range_in_pool(PBASE, 512ull, PBASE, 0ull) == false);
+
+            // 3. 4-tier 28.0 MB tight / 39.0 MB default write-back pool & 260x260 terrain tile routing:
+            uint64_t tight_wb_bytes = (uint64_t)HEAP_WB_SMALL_SLOTS * 4096ull +
+                                      (uint64_t)HEAP_WB_MED_SLOTS_DEFAULT * (uint64_t)HEAP_WB_MED_SLOT_BYTES +
+                                      (uint64_t)heap_wb_large_slots(true) * (uint64_t)HEAP_WB_LARGE_SLOT_BYTES +
+                                      (uint64_t)heap_wb_big_slots(true, NULL) * (1024ull * 1024ull);
+            uint64_t def_wb_bytes = (uint64_t)HEAP_WB_SMALL_SLOTS * 4096ull +
+                                    (uint64_t)HEAP_WB_MED_SLOTS_DEFAULT * (uint64_t)HEAP_WB_MED_SLOT_BYTES +
+                                    (uint64_t)heap_wb_large_slots(false) * (uint64_t)HEAP_WB_LARGE_SLOT_BYTES +
+                                    (uint64_t)heap_wb_big_slots(false, NULL) * (1024ull * 1024ull);
+            assert(tight_wb_bytes == 28ull * MB);
+            assert(def_wb_bytes == 39ull * MB);
+            assert(heap_wb_select_tier4(4096ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_SMALL);
+            assert(heap_wb_select_tier4(65536ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_MED);
+            assert(heap_wb_select_tier4(260ull * 260ull * 2ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_LARGE); // 132 KB terrain normal
+            assert(heap_wb_select_tier4(260ull * 260ull * 4ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_LARGE); // 264 KB terrain height
+            assert(heap_wb_select_tier4(327681ull, 4096ull, 65536ull, 327680ull) == HEAP_WB_TIER_BIG);
+
+            // 4. Cross-submit StageSnap reuse within same frame:
+            assert(heap_stage_snap_seq_valid(false, false, 10ull, 10ull, 5ull, 5ull, 2ull, 2ull, 7u, 7u) == true);   // same seq always OK
+            assert(heap_stage_snap_seq_valid(false, false, 10ull, 11ull, 5ull, 5ull, 2ull, 2ull, 7u, 7u) == false);  // !fdedup -> miss cross-submit
+            assert(heap_stage_snap_seq_valid(true, false, 10ull, 11ull, 5ull, 5ull, 2ull, 2ull, 7u, 7u) == true);    // fdedup + same frame/pool -> hit!
+            assert(heap_stage_snap_seq_valid(true, true, 10ull, 11ull, 5ull, 5ull, 2ull, 2ull, 7u, 7u) == false);    // ui2d_gmem_snap stays per-seq
+            assert(heap_stage_snap_seq_valid(true, false, 10ull, 11ull, 5ull, 5ull, 2ull, 3ull, 7u, 7u) == false);   // pool_gen reset -> miss
+            assert(heap_stage_snap_seq_valid(true, false, 10ull, 11ull, 5ull, 6ull, 2ull, 2ull, 7u, 7u) == false);   // new frame -> miss
+            assert(heap_stage_snap_seq_valid(true, false, 10ull, 11ull, 5ull, 5ull, 2ull, 2ull, 7u, 8u) == false);   // inval_gen changed -> miss
+
+            // 5. p17 snowy-island chunk flush gate tuning (16 ms chunk, 22 ms split, 128 min ops):
+            assert(HEAP_VK_COALESCE_CHUNK_US == 16000L);
+            assert(HEAP_VK_COALESCE_SPLIT_US == 22000L);
+            assert(HEAP_VK_CHUNK_MIN_OPS == 128u);
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix + p16_sust_gw15, eco_cpu + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 64/285/2000/1200 + vma2mb + wb256_96_21 + scudo_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring60f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_42.5C_headroom_fix + p17_sust_gw15_t3_42c, eco_cpu + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 64/285/2000/1200 + vma2mb + wb256_96_48_6 + scudo_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring60f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier28mb_xsub_snap_16ms_vb_fast_t3_42c, snap_large)\n");
     return 0;
 }

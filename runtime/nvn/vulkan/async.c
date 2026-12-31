@@ -171,9 +171,13 @@ static void *render_main(void *arg) {
             else if (r.type == REQ_PRESENT) vk_present_now((NvnTexture *)r.p);
             if (r.type != REQ_FENCE) vk_tl(r.type == REQ_EXEC ? "render: list end" : "render: present end", r.id, 0);
             else if (r.type == REQ_FENCE) {
-                nvn_sync_set_seq(r.a, renderer_fence_seq());
-                if (vk_async_has_waiters() || vk_async_flush_needed(vk_pending_seq()))
+                if (r.a) {
+                    nvn_sync_set_seq(r.a, renderer_fence_seq());
+                    if (vk_async_has_waiters() || vk_async_flush_needed(vk_pending_seq()))
+                        vk_submit_for_fence();
+                } else {
                     vk_submit_for_fence();
+                }
             }
         }
         uint64_t elapsed = plat_now_ns() - t0;
@@ -328,6 +332,19 @@ void vk_async_drain(void) {
     }
     // Queue already idle: still ensure any published replay packets have landed (releases core 0 if it waits).
     vk_rp_drain_at(__builtin_return_address(0));
+}
+
+// p17 SIGSEGV-fix: safely submit any unsubmitted render-thread command buffer from a non-render thread (e.g.
+// nvnMemoryPoolFinalize / nvnBufferFinalize waiting on a pending gpu_buffer_copy) without calling renderer_flush()
+// off-thread while the render thread owns subs[cur_sub] and replay state.
+void vk_async_flush_sub(void) {
+    if (!g_vk_render_started || vk_async_is_render_thread()) {
+        extern void renderer_submit(void);
+        renderer_submit();
+        return;
+    }
+    uint64_t id = push(REQ_FENCE, 0, NULL);
+    vk_async_wait_id(id);
 }
 
 // The fences a command list signals (CMD_FENCE_SYNC, in it or in the lists it calls) get the list's request: a wait

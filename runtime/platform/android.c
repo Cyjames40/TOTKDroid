@@ -47,6 +47,98 @@ static bool g_logf_in_folder;               // g_logf is in the picked folder (e
 static bool g_folder_started, g_root_started;  // this run's file was made there (a later switch on appends)
 static char g_early[64 << 10];
 static size_t g_early_n;
+static char g_crash_path[1100];
+static _Atomic(const char *) g_crash_phase;
+
+static void crash_path_init(void) {
+    pthread_mutex_lock(&g_logf_lock);
+    if (!g_crash_path[0]) {
+        const char *dr = rt_data_root();
+        if (dr && *dr) snprintf(g_crash_path, sizeof g_crash_path, "%s/totkrecomp-crash.txt", dr);
+    }
+    pthread_mutex_unlock(&g_logf_lock);
+}
+
+void plat_crash_phase_set(const char *tag) {
+    atomic_store_explicit(&g_crash_phase, tag, memory_order_relaxed);
+}
+
+static size_t bc_str(char *dst, size_t cap, size_t n, const char *s) {
+    if (!s) s = "(null)";
+    while (*s && n + 1 < cap) dst[n++] = *s++;
+    return n;
+}
+static size_t bc_hex(char *dst, size_t cap, size_t n, uint64_t v) {
+    static const char hx[] = "0123456789abcdef";
+    n = bc_str(dst, cap, n, "0x");
+    char tmp[16];
+    int k = 0;
+    do { tmp[k++] = hx[v & 0xFu]; v >>= 4; } while (v && k < 16);
+    while (k > 0 && n + 1 < cap) dst[n++] = tmp[--k];
+    return n;
+}
+static size_t bc_dec(char *dst, size_t cap, size_t n, int64_t v) {
+    if (v < 0) {
+        if (n + 1 < cap) dst[n++] = '-';
+        v = -v;
+    }
+    char tmp[24];
+    int k = 0;
+    uint64_t u = (uint64_t)v;
+    do { tmp[k++] = (char)('0' + (u % 10u)); u /= 10u; } while (u && k < 24);
+    while (k > 0 && n + 1 < cap) dst[n++] = tmp[--k];
+    return n;
+}
+static void bc_write_all(int fd, const char *buf, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, buf + off, n - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+}
+static void write_crash_breadcrumb(int sig, const siginfo_t *si, const ucontext_t *uc, int wnr) {
+    if (!g_crash_path[0]) return;
+    int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    uint64_t fa = si ? (uint64_t)(uintptr_t)si->si_addr : 0ull;
+    uint64_t pc = uc ? (uint64_t)uc->uc_mcontext.pc : 0ull;
+    uint64_t lr = uc ? (uint64_t)uc->uc_mcontext.regs[30] : 0ull;
+    uint64_t sp = uc ? (uint64_t)uc->uc_mcontext.sp : 0ull;
+    const char *phase = atomic_load_explicit(&g_crash_phase, memory_order_relaxed);
+    char buf[768];
+    size_t n = 0;
+    n = bc_str(buf, sizeof buf, n, "sig="); n = bc_dec(buf, sizeof buf, n, sig);
+    n = bc_str(buf, sizeof buf, n, " si_code="); n = bc_dec(buf, sizeof buf, n, si ? si->si_code : 0);
+    n = bc_str(buf, sizeof buf, n, " wnr="); n = bc_dec(buf, sizeof buf, n, wnr);
+    n = bc_str(buf, sizeof buf, n, "\nsi_addr="); n = bc_hex(buf, sizeof buf, n, fa);
+    n = bc_str(buf, sizeof buf, n, "\npc="); n = bc_hex(buf, sizeof buf, n, pc);
+    n = bc_str(buf, sizeof buf, n, " lr="); n = bc_hex(buf, sizeof buf, n, lr);
+    n = bc_str(buf, sizeof buf, n, " sp="); n = bc_hex(buf, sizeof buf, n, sp);
+    n = bc_str(buf, sizeof buf, n, "\nguest_lo="); n = bc_hex(buf, sizeof buf, n, g_guest_lo);
+    n = bc_str(buf, sizeof buf, n, " phase="); n = bc_str(buf, sizeof buf, n, phase ? phase : "none");
+    n = bc_str(buf, sizeof buf, n, "\n");
+    bc_write_all(fd, buf, n);
+    // Best-effort second write with dladdr module+offset (raw register breadcrumb above is already on disk).
+    Dl_info di_pc = {0}, di_lr = {0};
+    n = 0;
+    if (pc && dladdr((const void *)(uintptr_t)pc, &di_pc) && di_pc.dli_fname) {
+        const char *bn = strrchr(di_pc.dli_fname, '/');
+        n = bc_str(buf, sizeof buf, n, "pc_mod="); n = bc_str(buf, sizeof buf, n, bn ? bn + 1 : di_pc.dli_fname);
+        n = bc_str(buf, sizeof buf, n, "+"); n = bc_hex(buf, sizeof buf, n, pc - (uint64_t)(uintptr_t)di_pc.dli_fbase);
+        if (di_pc.dli_sname) { n = bc_str(buf, sizeof buf, n, " ("); n = bc_str(buf, sizeof buf, n, di_pc.dli_sname); n = bc_str(buf, sizeof buf, n, ")"); }
+        n = bc_str(buf, sizeof buf, n, "\n");
+    }
+    if (lr && dladdr((const void *)(uintptr_t)lr, &di_lr) && di_lr.dli_fname) {
+        const char *bn = strrchr(di_lr.dli_fname, '/');
+        n = bc_str(buf, sizeof buf, n, "lr_mod="); n = bc_str(buf, sizeof buf, n, bn ? bn + 1 : di_lr.dli_fname);
+        n = bc_str(buf, sizeof buf, n, "+"); n = bc_hex(buf, sizeof buf, n, lr - (uint64_t)(uintptr_t)di_lr.dli_fbase);
+        if (di_lr.dli_sname) { n = bc_str(buf, sizeof buf, n, " ("); n = bc_str(buf, sizeof buf, n, di_lr.dli_sname); n = bc_str(buf, sizeof buf, n, ")"); }
+        n = bc_str(buf, sizeof buf, n, "\n");
+    }
+    if (n) bc_write_all(fd, buf, n);
+    close(fd);
+}
 
 static void log_file_line(const char *line) {
     struct timespec ts;
@@ -134,6 +226,7 @@ void android_log_file(bool on) {
     char root[1100], root_prev[1100];
     snprintf(root, sizeof root, "%s/totkrecomp.log", rt_data_root());
     snprintf(root_prev, sizeof root_prev, "%s/totkrecomp-previous.log", rt_data_root());
+    crash_path_init();
     pthread_mutex_lock(&g_logf_lock);
     if (!on) {
         if (g_logf) fclose(g_logf);
@@ -911,6 +1004,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         if (sig == SIGSEGV && wnr != 1 && null_read(uc, fa, pc)) return;
     }
     if (sig == SIGSEGV && wt_fault(fa)) return;  // (write tracking - whatever the code: mprotect decides, #70)
+    write_crash_breadcrumb(sig, si, uc, wnr);
     if (sig == SIGSEGV) {  // (what the next report needs: the kernel's code, and the page's tracking state)
         extern int g_fault_wnr;
         uint64_t odd;
@@ -934,6 +1028,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
 }
 
 void plat_crash_handler_install(void) {
+    crash_path_init();
     stack_t ss = {.ss_sp = malloc(1 << 20), .ss_size = 1 << 20};
     sigaltstack(&ss, NULL);
     struct sigaction sa = {0};

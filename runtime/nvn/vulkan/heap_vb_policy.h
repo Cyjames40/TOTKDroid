@@ -44,14 +44,18 @@ enum {
     HEAP_RT_DEDICATED_MIN_BYTES = (2 << 20),    // > 2 MB RTs get dedicated VkDeviceMemory; <= 2 MB UI/blur RTs stay in VMA blocks
     HEAP_VC_DEDICATED_MIN_BYTES = (256 << 10),  // >= 256 KB vcache buffers get dedicated VkDeviceMemory on tight RAM
     HEAP_TEX_HUGE_PARTIAL_MIN_BYTES = (8 << 20), // >= 8 MB CPU-backed textures (e.g. 5120x5120 fmt 0x49) use partial WriteTexels uploads
-    HEAP_WB_SMALL_SLOTS = 256,                  // p16: 256 x 4 KB = 1.0 MB small write-back slots (+0.5 MB vs 128; stops burst stalls)
+    HEAP_WB_SMALL_SLOTS = 256,                  // 256 x 4 KB = 1.0 MB small write-back slots
     HEAP_WB_MED_SLOT_BYTES = (64 << 10),        // 64 KB medium write-back slots (covers 8..64 KB terrain normal/height mips)
-    HEAP_WB_MED_SLOTS_DEFAULT = 96,             // p16: 96 x 64 KB = 6.0 MB medium write-back tier (+2.0 MB vs 64; 1.5x burst headroom)
+    HEAP_WB_MED_SLOTS_DEFAULT = 96,             // 96 x 64 KB = 6.0 MB medium write-back tier
+    HEAP_WB_LARGE_SLOT_BYTES = (320 << 10),     // p17: 320 KB large write-back slots (covers 260x260 RG8=132 KB & 260x260 RGBA8/R32F=264 KB terrain tiles)
+    HEAP_WB_LARGE_SLOTS_TIGHT = 48,             // p17: 48 x 320 KB = 15.0 MB on <10 GB placed-heap (48+6=54 terrain tile slots vs p16's 21!)
+    HEAP_WB_LARGE_SLOTS_DEFAULT = 64,           // p17: 64 x 320 KB = 20.0 MB on 12 GB+ / non-placed
     HEAP_WB_TIER_SMALL = 0,
     HEAP_WB_TIER_MED = 1,
-    HEAP_WB_TIER_BIG = 2,
-    HEAP_WB_BIG_SLOTS_DEFAULT = 32,       // default 32 x 1 MB write-back slots (~39 MB total)
-    HEAP_WB_BIG_SLOTS_TIGHT = 21,         // p16: 21 x 1 MB big slots (28.0 MB total = +7.5 MB vs p15's 20.5 MB; stops world-transition fence waits)
+    HEAP_WB_TIER_LARGE = 2,
+    HEAP_WB_TIER_BIG = 3,
+    HEAP_WB_BIG_SLOTS_DEFAULT = 12,       // p17: 12 x 1 MB big slots (1 + 6 + 20 + 12 = 39.0 MB total, unchanged vs p16)
+    HEAP_WB_BIG_SLOTS_TIGHT = 6,          // p17: 6 x 1 MB big slots (1 + 6 + 15 + 6 = 28.0 MB total, exact same 28 MB as p16; +157% terrain tile headroom)
     HEAP_WB_BIG_SLOTS_MIN = 4,            // minimum tunable LARECOMP_WB_MB slots
     HEAP_WB_BIG_SLOTS_MAX = 64,           // maximum tunable LARECOMP_WB_MB slots
     HEAP_TEX_SMALL_ICON_MAX_DIM = 512,    // protect small offscreen 3D icon renders (e.g. fused weapon icons <= 512x512) from RT eviction
@@ -1070,8 +1074,8 @@ static inline bool heap_vc_dedicated_alloc(bool low_ram, bool placed_tight_ram, 
 }
 
 // Number of 1 MB write-back slots in wb_buf (LARECOMP_WB_MB overrides when > 0, clamped to 4..64):
-//   - Default 16 (~16.5 MB total) on < 10 GB GPU-placed heap (-16 MB vs 32 MB default).
-//   - Default 32 (~32.5 MB total) on 12 GB+ or non-placed mode.
+//   - p17 tight (< 10 GB GPU-placed): 6 x 1 MB + 48 x 320 KB + 96 x 64 KB + 256 x 4 KB = 28.0 MB exact.
+//   - p17 default (12 GB+ / non-placed): 12 x 1 MB + 64 x 320 KB + 96 x 64 KB + 256 x 4 KB = 39.0 MB exact.
 static inline int heap_wb_big_slots(bool placed_tight_ram, const char *env_val) {
     if (env_val && *env_val) {
         long mb = atol(env_val);
@@ -1082,10 +1086,23 @@ static inline int heap_wb_big_slots(bool placed_tight_ram, const char *env_val) 
     return placed_tight_ram ? HEAP_WB_BIG_SLOTS_TIGHT : HEAP_WB_BIG_SLOTS_DEFAULT;
 }
 
-// Selects write-back slot tier: small (<= small_max), medium (<= med_max when enabled), or big (> med_max).
+// p17: Number of 320 KB large write-back slots (covers 260x260 RG8=132 KB & 260x260 RGBA8/R32F=264 KB terrain tiles).
+static inline int heap_wb_large_slots(bool placed_tight_ram) {
+    return placed_tight_ram ? HEAP_WB_LARGE_SLOTS_TIGHT : HEAP_WB_LARGE_SLOTS_DEFAULT;
+}
+
+// Selects write-back slot tier (legacy 3-tier helper kept for callers/tests): small, med, or big.
 static inline int heap_wb_select_tier(uint64_t copy_bytes, uint64_t small_max, uint64_t med_max) {
     if (copy_bytes <= small_max) return HEAP_WB_TIER_SMALL;
     if (med_max > small_max && copy_bytes <= med_max) return HEAP_WB_TIER_MED;
+    return HEAP_WB_TIER_BIG;
+}
+
+// p17: 4-tier write-back slot selection: small (<= small_max), med (<= med_max), large (<= large_max), or big.
+static inline int heap_wb_select_tier4(uint64_t copy_bytes, uint64_t small_max, uint64_t med_max, uint64_t large_max) {
+    if (copy_bytes <= small_max) return HEAP_WB_TIER_SMALL;
+    if (med_max > small_max && copy_bytes <= med_max) return HEAP_WB_TIER_MED;
+    if (large_max > med_max && copy_bytes <= large_max) return HEAP_WB_TIER_LARGE;
     return HEAP_WB_TIER_BIG;
 }
 
@@ -1340,12 +1357,36 @@ static inline bool heap_sub_overflow_pool_should_trim(bool low_ram, bool placed_
     return idle_reuses >= (uint32_t)HEAP_SUB_DESC_OVERFLOW_IDLE_REUSES;
 }
 
-// p16 Crash-fix helpers:
+// p16/p17 Crash-fix helpers:
 // 1. Validate a GPU write-back landing range stays strictly within [heap_base, heap_base + heap_max) without overflow.
 static inline bool heap_wb_range_in_guest_heap(uint64_t addr, uint64_t len, uint64_t heap_base, uint64_t heap_max) {
     if (!len || addr < heap_base) return false;
     uint64_t off = addr - heap_base;
     return off <= heap_max && len <= heap_max - off;
+}
+
+// 1b. p17 SIGSEGV-fix: exact guest byte footprint touched by wb_apply_locked() (matches tegra.c level_size / copy_surface).
+//     Linear surfaces write hb rows at stride >= wb * bpb; block-linear surfaces swizzle into 64-byte-wide GOBs
+//     stacked (8 << bh) rows tall per block (fixes p16's 8x-256x underestimate in vk_wb_forget & bounds checks).
+static inline uint64_t heap_wb_surface_bytes(uint32_t wb, uint32_t hb, uint32_t bpb, uint32_t bh, uint64_t pitch) {
+    if (!wb || !hb || !bpb) return 0ull;
+    uint64_t row_bytes = (uint64_t)wb * (uint64_t)bpb;
+    if (pitch) {
+        uint64_t stride = pitch >= row_bytes ? pitch : row_bytes;
+        return (uint64_t)(hb - 1u) * stride + row_bytes;
+    }
+    uint32_t bh_c = bh < 6u ? bh : 5u;
+    uint64_t width_gobs = (row_bytes + 63ull) / 64ull;
+    uint64_t gob_rows = 8ull << bh_c;
+    uint64_t blocks_rows = ((uint64_t)hb + gob_rows - 1ull) / gob_rows;
+    return width_gobs * (512ull << bh_c) * blocks_rows;
+}
+
+// 1c. p17 SIGSEGV-fix: validate a write-back stays strictly inside its owning NvnPool [pool_storage, pool_storage + pool_size).
+static inline bool heap_wb_range_in_pool(uint64_t addr, uint64_t len, uint64_t pool_storage, uint64_t pool_size) {
+    if (!len || !pool_size || addr < pool_storage) return false;
+    uint64_t off = addr - pool_storage;
+    return off <= pool_size && len <= pool_size - off;
 }
 
 // 2. When nvnMemoryPoolFinalize frees [pool_lo, pool_hi) under synclag=1, find the highest incomplete GPU buffer copy
@@ -3458,6 +3499,19 @@ static inline bool heap_ds_cache_entry_valid(uint64_t entry_frame, uint64_t cur_
            entry_frame == cur_frame && entry_pool_gen == cur_pool_gen && entry_inval_gen == cur_inval_gen;
 }
 
+// 7b. p17 low-ms: cross-submit StageSnap / fii / cb0 / rscale validity within the same frame when ubo_frame_dedup
+//     pins transient ring chunks for the whole frame and the owning VkDescriptorPool generation matches.
+static inline bool heap_stage_snap_seq_valid(bool fdedup, bool ui2d_gmem_snap,
+                                             uint64_t snap_seq, uint64_t cur_seq,
+                                             uint64_t snap_frame, uint64_t cur_frame,
+                                             uint64_t snap_pool_gen, uint64_t cur_pool_gen,
+                                             uint32_t snap_inval, uint32_t cur_inval) {
+    if (snap_frame != cur_frame || snap_inval != cur_inval) return false;
+    if (snap_seq == cur_seq) return true;
+    if (!fdedup || ui2d_gmem_snap) return false;
+    return heap_ds_cache_entry_valid(snap_frame, cur_frame, snap_pool_gen, cur_pool_gen, snap_inval, cur_inval);
+}
+
 // 8. Per-stage dirty UBO / texture / binding mask tracker for stage_set_fast(): consecutive draws on the same
 //    program that only update 1 UBO slot (e.g. object transform in cb3) reuse all clean StageVal descriptors.
 enum {
@@ -3537,10 +3591,10 @@ static inline void heap_stage_dirty_clear(HeapStageDirty *d, int stage) {
 //      in the current pass for mid-pass GMEM split) cuts 245-267 flushes/2s sharply while keeping Adreno 730 fed
 //      above KGSL idle-downclock gaps.
 enum {
-    HEAP_VK_COALESCE_CHUNK_US = 12000L,
-    HEAP_VK_COALESCE_SPLIT_US = 18000L,
+    HEAP_VK_COALESCE_CHUNK_US = 16000L,
+    HEAP_VK_COALESCE_SPLIT_US = 22000L,
     HEAP_VK_SPLIT_MIN_PASS_US = 12000L,
-    HEAP_VK_CHUNK_MIN_OPS = 64u,
+    HEAP_VK_CHUNK_MIN_OPS = 128u,
     HEAP_VK_SPLIT_MIN_PASS_DRAWS = 256u,
 };
 
