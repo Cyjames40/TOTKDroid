@@ -1201,9 +1201,8 @@ static void create_device(void) {
     ai.vulkanApiVersion = g_vk.api;
     VmaVulkanFunctions vf = {.vkGetInstanceProcAddr = vkGetInstanceProcAddr, .vkGetDeviceProcAddr = vkGetDeviceProcAddr};
     ai.pVulkanFunctions = &vf;  // (VMA_DYNAMIC_VULKAN_FUNCTIONS: from the driver volk loaded)
-    {   // Low RAM (exec.c vk_low_ram) or <= 8 GB (< 10 GB) unified tight-RAM (BOTH GPU-Mem-On and GPU-Mem-Off):
-        // 2 MB VMA blocks instead of VMA's 256 MB default so temporary Purah Pad map, inventory, and pause menu
-        // textures/buffers cannot grab and permanently pin large VMA blocks and eviction frees empty blocks immediately.
+    {   // p23: 1 MB VMA blocks on <= 8 GB tight RAM (down from 2 MB; cuts 70-74 MB VMA fragmentation slack while
+        // keeping < 256 KB textures pooled and >= 256 KB non-RT textures dedicated); 2 MB on non-8GB low-RAM.
         extern bool vk_low_ram(void), vk_tight_ram_8gb(void);
         bool tight_8gb = vk_tight_ram_8gb();
         const char *blk_env = getenv("LARECOMP_VMA_BLOCK_MB");
@@ -1211,7 +1210,7 @@ static void create_device(void) {
         if (blk) {
             ai.preferredLargeHeapBlockSize = blk;
             LOG("[vk] VMA large heap block size: %llu MB (%s)\n", (unsigned long long)(blk >> 20),
-                blk_env && *blk_env ? "LARECOMP_VMA_BLOCK_MB" : vk_low_ram() ? "low RAM" : "unified <=8 GB RAM");
+                blk_env && *blk_env ? "LARECOMP_VMA_BLOCK_MB" : tight_8gb ? "<=8GB tight RAM" : "low RAM");
         }
         if ((vk_low_ram() || tight_8gb) && !getenv("LARECOMP_NO_MALLOC_TRIM")) {
             // Limit Bionic Scudo's secondary mmap cache (default caches up to 32 multi-MB blocks) so freed

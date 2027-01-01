@@ -25,7 +25,8 @@ enum {
     HEAP_RING_IDLE_FRAMES_DEFAULT = 300,  // ~10 s at 30 fps
     HEAP_RING_IDLE_FRAMES_TIGHT = 150,    // ~5 s at 30 fps (~2.5 s at 60 fps menus) for oversized chunks
     HEAP_RING_OVERFLOW_IDLE_FRAMES_TIGHT = 45, // p19: 45f (~1.5 s at 30 fps) fast-reclaim for chunk #3+ above keep=2
-    HEAP_VMA_BLOCK_TIGHT_MB = 2,          // p15/p16: 2 MB VMA blocks on low-RAM / <=8 GB (without separate RT pool)
+    HEAP_VMA_BLOCK_TIGHT_MB = 2,          // p15/p16: 2 MB VMA blocks on non-8GB low-RAM
+    HEAP_VMA_BLOCK_TIGHT_8GB_MB_P23 = 1,  // p23: 1 MB VMA blocks on <=8 GB tight RAM (cuts 70-74 MB VMA slack)
     HEAP_TEX_BUDGET_PLACED_8GB_MB = 285,  // p16/p19: 285 MB GPU texture/RT cap on <=8 GB in BOTH GPU-Mem-On & Off
     HEAP_TEX_EVICT_LOW_WATER_PCT = 82,    // budget eviction low-water target (82% of budget: ~233 MB at 285 MB)
     HEAP_TEX_EMERGENCY_OVER_MB = 16,      // live_bytes > budget + 16 MB uses emergency cooldown (or prealloc ceiling bypass when !low_yield)
@@ -421,15 +422,16 @@ static inline bool heap_ring_dedicated_alloc(bool low_ram, bool placed_tight_ram
     return low_ram || placed_tight_ram;
 }
 
-// VMA preferredLargeHeapBlockSize (LARECOMP_VMA_BLOCK_MB overrides when > 0, clamped to 2..256 MB; 0 = VMA default 256 MB).
-// On low-RAM or < 10 GB RAM with GPU-placed guest heap, cap VMA blocks at 4 MB so surviving small textures/buffers
-// cannot pin 150+ MB of VMA block slack after scene transitions.
+// VMA preferredLargeHeapBlockSize (LARECOMP_VMA_BLOCK_MB overrides when > 0, clamped to 1..256 MB; 0 = VMA default 256 MB).
+// p23: On <= 8 GB tight RAM (placed_tight_ram), cap VMA blocks at 1 MB (down from 2 MB) to cut 70-74 MB of VMA
+// fragmentation slack while keeping < 256 KB textures pooled; non-8GB low-RAM keeps 2 MB; 12 GB+ keeps VMA default.
 static inline uint64_t heap_vma_block_size_bytes(bool low_ram, bool placed_tight_ram, long env_block_mb) {
     if (env_block_mb > 0) {
-        long mb = env_block_mb < 2 ? 2 : (env_block_mb > 256 ? 256 : env_block_mb);
+        long mb = env_block_mb < 1 ? 1 : (env_block_mb > 256 ? 256 : env_block_mb);
         return (uint64_t)mb << 20;
     }
-    return (low_ram || placed_tight_ram) ? ((uint64_t)HEAP_VMA_BLOCK_TIGHT_MB << 20) : 0ull;
+    if (placed_tight_ram) return (uint64_t)HEAP_VMA_BLOCK_TIGHT_8GB_MB_P23 << 20;
+    return low_ram ? ((uint64_t)HEAP_VMA_BLOCK_TIGHT_MB << 20) : 0ull;
 }
 
 // Whether a non-active, completed transient ring chunk should be destroyed and returned to Vulkan.
@@ -5427,4 +5429,91 @@ static inline int heap_pipe_mem_trim_target_p22(int keep, int severity, bool tig
     if (keep <= 0 || severity < 2) return keep;
     int cap = tight_ram_8gb ? (int)HEAP_STICKY_PIPE_KEEP_P22 : (int)HEAP_PIPE_TRIM_TARGET_P20;
     return keep > cap ? cap : keep;
+}
+
+// ================================================================== p23: Targeted pass fixing the 4 exact issues
+// confirmed in the p22 Lookout Landing + Hyrule Castle Ruins log (S22 SM-S901E, 7220 MB, API 36, GPU-Mem-On, 0.75X SGSR 1):
+//   (1) Raise sticky <=8 GB vcache cap 24 MB -> 40 MB (baseline stays 48 MB), eliminating the 500-681 MB/2s transient
+//       ring spill in Lookout Landing / Castle Ruins and dropping ring back from 48 MB (3 chunks) -> 32 MB (2 chunks).
+//   (2) Cut 70-74 MB VMA fragmentation slack by lowering <=8 GB VMA preferredLargeHeapBlockSize 2 MB -> 1 MB
+//       (keeping >= 256 KB non-RT textures dedicated via heap_tex_dedicated_alloc_ex and < 256 KB pooled in 1 MB blocks).
+//   (3) Make sticky prog_evict() actually hold 700 programs: while tight_ram_8gb && sticky && live > keep + 32,
+//       run every 3 s, free up to 64 unused programs/tick with >= 45 s idle floor (never < 45 s!), and purge Scudo
+//       (non-blocking) whenever >= 16 programs are freed.
+//   (4) Wall-clock ~2.0 s cap on overflow texture idle floor: keep 60f at >= 22 fps, scale to clamp(fps * 2, 24, 60)
+//       below 20 fps (smooth ramp 20..22 fps, hard floor 24f) so low-FPS dense bursts never stall eviction for 7-10 s.
+enum {
+    // (1) Sticky <=8 GB vcache cap raised 24 -> 40 MB (0 MB net VRAM vs 48 MB ring spill; restores 20-30 fps):
+    HEAP_STICKY_VC_BUDGET_MB_P23 = 40,
+
+    // (3) Sticky prog_evict() burst parameters (holds 700-program cap without freeing active < 45 s shaders):
+    HEAP_PROG_STICKY_BURST_SLACK_P23 = 32,          // live > keep + 32 engages sticky prog_evict burst
+    HEAP_PROG_STICKY_BURST_INTERVAL_S_P23 = 3u,     // 3 s interval during sticky burst (vs 10 s normal / 5 s WARN)
+    HEAP_PROG_STICKY_BURST_MAX_FREE_P23 = 64,       // up to 64 unused programs freed per tick (vs 32 normal)
+    HEAP_PROG_STICKY_BURST_MIN_AGE_S_P23 = 45u,     // >= 45 s idle floor during sticky burst (NEVER < 45 s!)
+    HEAP_PROG_PURGE_SCUDO_MIN_FREED_P23 = 16,       // >= 16 freed programs triggers vk_purge_scudo("prog-evict", false)
+
+    // (4) Wall-clock ~2.0 s FPS-scaled overflow texture idle floor:
+    HEAP_TEX_OVERFLOW_FPS_FULL_X10_P23 = 220u,      // >= 22.0 fps keeps full 60f overflow floor (zero thrash)
+    HEAP_TEX_OVERFLOW_FPS_SCALE_X10_P23 = 200u,     // < 20.0 fps scales to round(fps * 2.0 s), clamped to [24, 60]
+    HEAP_TEX_OVERFLOW_IDLE_MIN_FRAMES_P23 = 24,     // never evict overflow textures newer than 24 frames
+};
+
+// (1) Sticky <=8 GB vcache budget: 48 MB baseline -> 40 MB when sticky (up from p22's 24 MB).
+static inline uint64_t heap_sticky_vc_budget_bytes_p23(uint64_t base_budget, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || !base_budget) return base_budget;
+    uint64_t cap = (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P23 << 20;
+    return base_budget > cap ? cap : base_budget;
+}
+
+// (3) Sticky prog_evict() cadence, per-tick cap, and minimum idle age:
+//     - Returns true during sticky burst (tight_ram_8gb && sticky && keep > 0 && live > keep + 32):
+//       3 s interval, up to 64 programs freed per tick, >= 45 s idle floor (never < 45 s).
+//     - Outside sticky burst: gentle 10 s (or 5 s under WARN/CRIT pressure) / 32-program pruning.
+static inline bool heap_prog_evict_policy_p23(int live, int keep, bool tight_ram_8gb, bool sticky, int mem_p,
+                                              uint32_t *out_interval_s, int *out_max_free, uint32_t *out_min_age_s) {
+    bool sticky_burst = tight_ram_8gb && sticky && keep > 0 &&
+                        live > keep + (int)HEAP_PROG_STICKY_BURST_SLACK_P23;
+    if (sticky_burst) {
+        if (out_interval_s) *out_interval_s = (uint32_t)HEAP_PROG_STICKY_BURST_INTERVAL_S_P23;
+        if (out_max_free) *out_max_free = (int)HEAP_PROG_STICKY_BURST_MAX_FREE_P23;
+        if (out_min_age_s) *out_min_age_s = (uint32_t)HEAP_PROG_STICKY_BURST_MIN_AGE_S_P23;
+        return true;
+    }
+    if (out_interval_s) *out_interval_s = (mem_p >= HEAP_MEM_PRESSURE_WARN) ? 5u : 10u;
+    if (out_max_free) *out_max_free = 32;
+    if (out_min_age_s) *out_min_age_s = (mem_p > HEAP_MEM_PRESSURE_NONE || (keep > 0 && live > keep + 64)) ? 60u : 120u;
+    return false;
+}
+
+// (4) Wall-clock capped overflow texture idle floor:
+//     - hard_oom: oom_min_idle (12f / 1f)
+//     - overflow_cap: 60f at >= 22.0 fps (or unknown recent_fps_x10 == 0); below 20.0 fps scales to ~2.0 s
+//       (round(fps * 2), clamped to [24, 60] frames — never below 24f!); smooth ramp 40..60f across 20.0..22.0 fps.
+//     - hard_cap / soft emergency: 90f (preserves p19's smooth zero-thrash Hyrule Field).
+//     - normal cooldown: normal_idle (150f).
+static inline uint64_t heap_tex_min_idle_p23(uint64_t normal_idle, bool overflow_cap, bool hard_cap,
+                                             bool emergency, bool hard_oom, uint64_t oom_min_idle,
+                                             uint32_t recent_fps_x10) {
+    if (hard_oom) return oom_min_idle;
+    uint64_t cap = normal_idle;
+    if (overflow_cap) {
+        cap = (uint64_t)HEAP_TEX_OVERFLOW_IDLE_FRAMES_P20;
+        if (recent_fps_x10 > 0u && recent_fps_x10 < (uint32_t)HEAP_TEX_OVERFLOW_FPS_FULL_X10_P23) {
+            uint64_t scaled = 0ull;
+            if (recent_fps_x10 < (uint32_t)HEAP_TEX_OVERFLOW_FPS_SCALE_X10_P23) {
+                scaled = ((uint64_t)recent_fps_x10 * 2ull + 5ull) / 10ull;
+            } else {
+                scaled = 40ull + (uint64_t)(recent_fps_x10 - (uint32_t)HEAP_TEX_OVERFLOW_FPS_SCALE_X10_P23);
+            }
+            if (scaled < (uint64_t)HEAP_TEX_OVERFLOW_IDLE_MIN_FRAMES_P23)
+                scaled = (uint64_t)HEAP_TEX_OVERFLOW_IDLE_MIN_FRAMES_P23;
+            if (scaled > (uint64_t)HEAP_TEX_OVERFLOW_IDLE_FRAMES_P20)
+                scaled = (uint64_t)HEAP_TEX_OVERFLOW_IDLE_FRAMES_P20;
+            cap = scaled;
+        }
+    } else if (hard_cap || emergency) {
+        cap = (uint64_t)HEAP_TEX_HIGH_PRESSURE_IDLE_FRAMES_P19;
+    }
+    return cap < normal_idle ? cap : normal_idle;
 }

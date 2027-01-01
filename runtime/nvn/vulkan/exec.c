@@ -1796,7 +1796,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                                                                 g_exec_s, &sticky_reason);
             atomic_store_explicit(&g_os_trim_sticky, g_sticky_state.active, memory_order_release);
             if (sticky_entered) {
-                LOG("[vk] sticky <=8GB survival caps engaged (reason=%s, MemAvailable=%llu MB): pipes<=1150, progs<=700, vcache<=24MB, tex<=220MB/460MB, rt30f, ring<=48MB\n",
+                LOG("[vk] sticky <=8GB survival caps engaged (reason=%s, MemAvailable=%llu MB): pipes<=1150, progs<=700, vcache<=40MB, tex<=220MB/460MB, rt30f, ring<=48MB\n",
                     sticky_reason ? sticky_reason : "MemAvailable<1050MB", (unsigned long long)avail_mb_hk);
                 if (!mem_trim_sev) {
                     uint64_t done_s = vk_completed_seq();
@@ -1805,7 +1805,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                     ring_trim_idle(done_s, now_s + 1000000ull);
                     vk_snaps_trim_pressure(done_s, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
                     vc_trim_idle(done_s, now_s, (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
-                                 (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P22 << 20);
+                                 (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P23 << 20);
                     pipe_trim_target_override = (int)HEAP_STICKY_PIPE_KEEP_P22;
 #ifdef __ANDROID__
                     extern void fs_romfs_drop_page_cache(void);
@@ -1857,7 +1857,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
             } else if (vk_os_trim_sticky()) {
                 vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
                 vc_trim_idle(done_hk, renderer_present_count(), (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
-                             (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P22 << 20);
+                             (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P23 << 20);
             } else if (vk_snaps_bytes() > (uint64_t)HEAP_SNAP_BYTES_PRESSURE_CAP) {
                 vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
             } else {
@@ -7231,37 +7231,47 @@ static int prog_keep(void) {
 }
 
 static void prog_evict(void) {
-    static uint32_t next;
+    static uint32_t last_s;
     bool tight8 = vk_tight_ram_8gb();
+    bool sticky = vk_os_trim_sticky();
     int keep = prog_keep(), live = atomic_load(&live_programs);
-    keep = heap_sticky_prog_keep_p22(keep, tight8, vk_os_trim_sticky());
+    keep = heap_sticky_prog_keep_p22(keep, tight8, sticky);
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight8, vk_low_ram());
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
-    if (keep <= 0 || g_exec_s < next || live <= keep) return;
-    next = g_exec_s + (mem_p >= HEAP_MEM_PRESSURE_WARN ? 5u : 10u);  // (faster under MemAvailable pressure)
+    uint32_t interval_s = 10u, min_age_s = 120u;
+    int max_free = 32;
+    bool sticky_burst = heap_prog_evict_policy_p23(live, keep, tight8, sticky, mem_p,
+                                                   &interval_s, &max_free, &min_age_s);
+    if (keep <= 0 || live <= keep) return;
+    if (last_s && g_exec_s >= last_s && g_exec_s - last_s < interval_s) return;
+    last_s = g_exec_s ? g_exec_s : 1u;
     uint64_t done = vk_completed_seq();
     int target = heap_prog_evict_target_count(keep), freed = 0, fpipes = 0;
-    int prog_slice_budget = 32;  // cap single-frame program/pipeline teardown to avoid frame stalls
-    static uint32_t ages[4];
-    static int npasses;
-    if (!npasses) {
+    int prog_slice_budget = max_free;  // p23: 64 during sticky burst (>keep+32), 32 normal
+    int pipe_slice_budget = max_free > HEAP_PIPE_EVICT_SLICE_MAX ? max_free : HEAP_PIPE_EVICT_SLICE_MAX;
+    uint32_t ages[5];
+    int npasses = 0;
+    static int env_age = -1;
+    if (env_age < 0) {
         const char *e = getenv("LARECOMP_PROG_AGE");
-        if (e && atoi(e) > 0) {
-            ages[0] = ages[1] = (uint32_t)atoi(e);
-            npasses = 2;
-        } else {
-            // 10 min -> 3 min down to 90% of keep; then 2 min down to keep, and 60 s only during >+64 bursts
-            // (protects recently-used Ultrahand/area programs from premature eviction and synchronous rebuilds).
-            ages[0] = 600;
-            ages[1] = 180;
-            ages[2] = 120;
-            ages[3] = 60;
-            npasses = 4;
-        }
+        env_age = (e && atoi(e) > 0) ? atoi(e) : 0;
     }
-    for (int pass = 0; pass < npasses && live > target && freed < prog_slice_budget && fpipes < HEAP_PIPE_EVICT_SLICE_MAX; pass++) {
+    if (env_age > 0) {
+        ages[0] = ages[1] = (uint32_t)env_age;
+        npasses = 2;
+    } else {
+        // 10 min -> 3 min down to 90% of keep; then 2 min -> 60 s -> 45 s (sticky burst only) down to keep
+        // (protects active/recent < 45 s programs from premature eviction and synchronous rebuilds).
+        ages[0] = 600u;
+        ages[1] = 180u;
+        ages[2] = 120u;
+        ages[3] = 60u;
+        ages[4] = min_age_s;
+        npasses = (sticky_burst && min_age_s < 60u) ? 5 : 4;
+    }
+    for (int pass = 0; pass < npasses && live > target && freed < prog_slice_budget && fpipes < pipe_slice_budget; pass++) {
         int pass_target = pass < 2 ? target : keep;
-        if (pass == 3 && mem_p == HEAP_MEM_PRESSURE_NONE && live <= keep + 64) break;
+        if (pass == 3 && !sticky_burst && mem_p == HEAP_MEM_PRESSURE_NONE && live <= keep + 64) break;
         if (live <= pass_target) break;
         int want = live - pass_target;
         if (want > prog_slice_budget - freed) want = prog_slice_budget - freed;
@@ -7269,7 +7279,8 @@ static void prog_evict(void) {
         for (size_t i = 0; i < prog_cache.capacity; i++) {
             Prog *p = prog_cache.entries[i].object;
             if (!p) continue;
-            p->evict = atomic_load(&p->state) == 1 && p != last_prog && g_exec_s - p->used_s >= ages[pass] && p->used_seq <= done;
+            p->evict = atomic_load(&p->state) == 1 && p != last_prog &&
+                       g_exec_s >= p->used_s && g_exec_s - p->used_s >= ages[pass] && p->used_seq <= done;
         }
         // (a pipeline of its still building, or still in the GPU's hands, keeps it)
         for (size_t i = 0; i < pipe_cache.capacity; i++) {
@@ -7288,7 +7299,7 @@ static void prog_evict(void) {
         cache_drop(&prog_cache, prog_gone);
         freed += marked, live -= marked;
     }
-    if (freed > 0) vk_purge_scudo("prog-evict", true);
+    if (freed >= (int)HEAP_PROG_PURGE_SCUDO_MIN_FREED_P23) vk_purge_scudo("prog-evict", false);
     static int nlog;
     if (freed && nlog++ < 20) LOG("[vk] programs: %d unused ones freed with %d pipeline keys, %d kept\n", freed, fpipes, live);
 }
@@ -12129,7 +12140,7 @@ static uint64_t vc_budget(void) {
                                              e ? atol(e) : 0L);
         LOG("[vk] buffer cache: up to %llu MB on the GPU\n", (unsigned long long)(vc_budget_val >> 20));
     }
-    return heap_sticky_vc_budget_bytes_p22(vc_budget_val, vk_tight_ram_8gb(), vk_os_trim_sticky());
+    return heap_sticky_vc_budget_bytes_p23(vc_budget_val, vk_tight_ram_8gb(), vk_os_trim_sticky());
 }
 #define VC_BUDGET vc_budget()
 // (frame: the presented frame it was last drawn from. An entry drawn from in this frame or the last isn't evicted: with
@@ -12478,8 +12489,8 @@ static bool vcache_lookup_ex(uint64_t addr, uint64_t size, uint64_t probe_addr, 
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                       .flags = vc_ded ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
         if (!vc_ded && (vk_low_ram() || vk_tight_ram_8gb())) {
-            // Isolate small (< 256 KB) vcache buffers into their own 2 MB VMA pool so long-lived vertex/index
-            // buffers never share VkDeviceMemory slabs with evictable VkImage textures.
+            // Isolate small (< 256 KB) vcache buffers into their own 1 MB (<=8 GB) / 2 MB VMA pool so long-lived
+            // vertex/index buffers never share VkDeviceMemory slabs with evictable VkImage textures.
             if (!vc_vma_pool_tried) {
                 vc_vma_pool_tried = true;
                 uint32_t mem_type = 0;

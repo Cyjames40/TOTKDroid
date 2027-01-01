@@ -700,6 +700,33 @@ static uint32_t g_tex_proactive_low_yield_streak;
 static bool g_tex_proactive_draining;
 static uint64_t g_tex_proactive_drain_freed;
 static int g_tex_proactive_drain_count;
+static uint64_t g_tex_fps_win_frame;
+static uint64_t g_tex_fps_win_ns;
+static uint32_t g_tex_recent_fps_x10;
+
+// p23: Render-thread 1-second sliding FPS tracker (tenths of FPS) for wall-clock overflow eviction scaling.
+static uint32_t tex_update_recent_fps_x10(uint64_t now_frame) {
+    uint64_t now_ns = SDL_GetTicksNS();
+    if (!g_tex_fps_win_ns || now_frame < g_tex_fps_win_frame || now_ns < g_tex_fps_win_ns) {
+        g_tex_fps_win_frame = now_frame;
+        g_tex_fps_win_ns = now_ns ? now_ns : 1ull;
+        g_tex_recent_fps_x10 = 0u;
+        return 0u;
+    }
+    uint64_t dt_ns = now_ns - g_tex_fps_win_ns;
+    uint64_t df = now_frame - g_tex_fps_win_frame;
+    if (dt_ns >= 1000000000ull && df > 0ull) {
+        uint64_t fps_x10 = (df * 10000000000ull) / dt_ns;
+        if (fps_x10 > 1200ull) fps_x10 = 1200ull;
+        g_tex_recent_fps_x10 = (uint32_t)(fps_x10 ? fps_x10 : 1ull);
+        g_tex_fps_win_frame = now_frame;
+        g_tex_fps_win_ns = now_ns ? now_ns : 1ull;
+    } else if (dt_ns >= 2000000000ull && df == 0ull) {
+        g_tex_recent_fps_x10 = 50u;  // stalled >2 s -> clamp overflow floor to 24f minimum
+        g_tex_fps_win_ns = now_ns ? now_ns : 1ull;
+    }
+    return g_tex_recent_fps_x10;
+}
 
 // Active guarded linear glyph atlas registry (typically 1-2 atlases, e.g. 2048x4096 R8 flags=0x14):
 // enables game-thread submit-time 100%-all-row NEON diff + snapshotting (as well as FlushMappedRange /
@@ -1940,9 +1967,11 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
         vk_collect_dead();
     }
     if (hard_cap && !hard_oom) g_tex_high_pressure_was_over = true;
-    // p20 progressive warm floor: 90f soft-emergency & 365-385 MB high-pressure (zero Hyrule thrash),
-    // 60f overflow cap (>385 MB live / >570 MB VRAM / CRIT), while Tier 0 stays >= full `idle` (150f).
-    uint64_t min_idle = heap_tex_min_idle_p20(idle, overflow_cap, hard_cap, emergency, hard_oom, oom_min_idle);
+    // p23 wall-clock overflow floor: 60f at >= 22 fps (zero thrash), scaling to ~2.0 s (clamp(fps*2, 24, 60))
+    // during low-FPS dense bursts so overflow eviction never stretches to 7-10 s; high-pressure/emerg stay 90f.
+    uint32_t recent_fps_x10 = tex_update_recent_fps_x10(now);
+    uint64_t min_idle = heap_tex_min_idle_p23(idle, overflow_cap, hard_cap, emergency, hard_oom, oom_min_idle,
+                                              recent_fps_x10);
     TexEvictCand *cands = malloc((size_t)g_nlive * sizeof *cands);
     if (!cands) return;
     int nc = 0;
@@ -2307,6 +2336,9 @@ bool vk_textures_area_load_trim_slice(void) {
     g_tex_hard_cap_low_yield_streak = 0u;
     g_tex_hard_cap_was_overflow = false;
     g_tex_high_pressure_was_over = false;
+    g_tex_fps_win_frame = 0;
+    g_tex_fps_win_ns = 0;
+    g_tex_recent_fps_x10 = 0u;
     last_load_trim_frame = 0;
     if (g_tex_load_trim_count > 0) {
         LOG("[vk] area-load trim: evicted %d textures (%llu MB, %d stale RTs), live %llu MB (target %llu MB, vma %llu MB, %d resident)\n",
@@ -2438,13 +2470,14 @@ static void tex_evict_proactive_slice(uint64_t budget, uint64_t target, uint64_t
 void vk_textures_evict(void) {
     tex_evict_read_env();
     texture_scratch_trim(false);
+    uint64_t now = vk_frame_counter();
+    (void)tex_update_recent_fps_x10(now);
     if (g_nlive <= 0) return;
 
     bool tight = vk_tight_ram_8gb();
     bool sticky = vk_os_trim_sticky();
     uint64_t stale_rt_idle = heap_stale_rt_idle_frames_p22(tight, sticky, g_tex_stale_rt_env);
     uint64_t budget = tex_effective_budget();
-    uint64_t now = vk_frame_counter();
     uint64_t eff_live = tex_effective_live_bytes();
     uint64_t drs_change = __atomic_load_n(&g_tex_drs_change_frame, __ATOMIC_ACQUIRE);
     bool drs_trim_active = heap_drs_rt_trim_window_active(now, drs_change);
@@ -2633,6 +2666,9 @@ void vk_textures_reset(void) {
     g_tex_hard_cap_low_yield_streak = 0;
     g_tex_hard_cap_was_overflow = false;
     g_tex_high_pressure_was_over = false;
+    g_tex_fps_win_frame = 0;
+    g_tex_fps_win_ns = 0;
+    g_tex_recent_fps_x10 = 0u;
     g_stale_rt_last_frame = 0;
     __atomic_store_n(&g_tex_menu_exit_frame, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&g_tex_drs_change_frame, 0ull, __ATOMIC_RELEASE);
