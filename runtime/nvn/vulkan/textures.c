@@ -690,6 +690,7 @@ static int g_tex_evict_drain_count;
 static int g_tex_evict_drain_rt;
 static uint64_t g_tex_hard_cap_last_frame;
 static uint32_t g_tex_hard_cap_low_yield_streak;
+static bool g_tex_hard_cap_was_overflow;
 static bool g_tex_high_pressure_was_over;
 static uint64_t g_stale_rt_last_frame;
 static uint64_t g_tex_menu_exit_frame;   // written atomically on menu/quick-switch exit (45-frame post-menu settle window)
@@ -1890,7 +1891,7 @@ static uint64_t tex_effective_budget(void) {
     uint64_t base = heap_tex_budget_bytes(tight, g_tex_bud_env);
     if (!base) return 0ull;
     int pressure = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight, vk_low_ram());
-    return heap_tex_effective_budget_bytes_p19(base, pressure);
+    return heap_sticky_tex_budget_bytes_p21(base, tight, vk_os_trim_sticky(), pressure);
 }
 
 static uint64_t tex_effective_live_bytes(void) {
@@ -1960,6 +1961,7 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
         g_tex_evict_last_frame = now ? now : 1;
         if (hard_cap) {
             g_tex_hard_cap_last_frame = now ? now : 1;
+            g_tex_hard_cap_was_overflow = overflow_cap;
             if (g_tex_hard_cap_low_yield_streak < 3u) g_tex_hard_cap_low_yield_streak++;
         } else {
             g_tex_evict_low_yield = hard_oom ? true : (g_tex_evict_drain_freed < (uint64_t)HEAP_TEX_LOW_YIELD_MIN_BYTES);
@@ -2001,6 +2003,7 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
         if (g_tex_high_pressure_was_over && tex_effective_live_bytes() <= target) {
             g_tex_high_pressure_was_over = false;
             g_tex_hard_cap_low_yield_streak = 0u;
+            g_tex_hard_cap_was_overflow = false;
             LOG("[vk] high-pressure texture trim cleared: live %llu+%llu MB <= %llu MB (vma %llu MB, budget %llu MB, %d resident)\n",
                 (unsigned long long)(g_tex_live_bytes >> 20), (unsigned long long)(vk_snaps_bytes() >> 20),
                 (unsigned long long)(target >> 20),
@@ -2012,6 +2015,7 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
             if (hard_cap) {
                 g_tex_hard_cap_last_frame = now ? now : 1;
                 g_tex_hard_cap_low_yield_streak = 0u;
+                g_tex_hard_cap_was_overflow = overflow_cap;
             }
             g_tex_evict_draining = true;
             return;
@@ -2021,6 +2025,7 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
         bool hc_low_y = false;
         if (hard_cap) {
             g_tex_hard_cap_last_frame = now ? now : 1;
+            g_tex_hard_cap_was_overflow = overflow_cap;
             if (tex_effective_live_bytes() > target &&
                 g_tex_evict_drain_freed < (uint64_t)HEAP_TEX_HARD_CAP_LOW_YIELD_BYTES) {
                 if (g_tex_hard_cap_low_yield_streak < 3u) g_tex_hard_cap_low_yield_streak++;
@@ -2060,6 +2065,7 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
     g_tex_evict_draining = false;
     g_tex_evict_last_frame = now ? now : 1;
     g_tex_hard_cap_last_frame = now ? now : 1;
+    g_tex_hard_cap_was_overflow = overflow_cap;
     g_tex_hard_cap_low_yield_streak = freed_bytes < (uint64_t)HEAP_TEX_HARD_CAP_LOW_YIELD_BYTES ? 1u : 0u;
     g_tex_evict_low_yield = freed_bytes < (uint64_t)HEAP_TEX_LOW_YIELD_MIN_BYTES;
     g_tex_evict_low_yield_streak = g_tex_evict_low_yield
@@ -2108,21 +2114,23 @@ void vk_textures_evict_prealloc(uint64_t req_bytes) {
     tex_evict_read_env();
     if (g_nlive <= 0) return;
     extern bool vk_low_ram(void);
+    bool sticky = vk_os_trim_sticky();
     uint64_t budget = tex_effective_budget();
     uint64_t gpu_mem = vk_gpu_mem_bytes_cached();
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
     bool overflow_cap = false, hard_cap = false, emerg = false;
-    if (!heap_tex_prealloc_should_evict_p20(tex_effective_live_bytes(), budget, gpu_mem, mem_p, req_bytes,
+    if (!heap_tex_prealloc_should_evict_p21(tex_effective_live_bytes(), budget, gpu_mem, mem_p, sticky, req_bytes,
                                             vk_frame_counter(), g_tex_evict_last_frame, g_tex_evict_slice_frame,
                                             g_tex_evict_low_yield_streak, g_tex_hard_cap_last_frame,
-                                            g_tex_hard_cap_low_yield_streak, &overflow_cap, &hard_cap, &emerg))
+                                            g_tex_hard_cap_low_yield_streak, g_tex_hard_cap_was_overflow,
+                                            &overflow_cap, &hard_cap, &emerg))
         return;
     uint64_t stop_target = hard_cap ? heap_tex_high_pressure_target_bytes_p19(budget)
                                     : heap_tex_evict_low_water_bytes(budget);
     tex_evict_to_target(budget, stop_target,
                         heap_tex_evict_idle_frames(g_tex_idle_env), overflow_cap, hard_cap, emerg, false,
                         g_tex_evict_draining, (uint64_t)HEAP_TEX_OVERFLOW_IDLE_FRAMES_P20,
-                        overflow_cap ? "prealloc >=2MB overflow"
+                        overflow_cap ? (sticky ? "prealloc >=2MB sticky-overflow" : "prealloc >=2MB overflow")
                         : hard_cap ? "prealloc >=2MB high-pressure"
                         : emerg ? "prealloc >=4MB emergency" : "prealloc >=4MB");
 }
@@ -2294,6 +2302,7 @@ bool vk_textures_area_load_trim_slice(void) {
     g_tex_evict_low_yield = false;
     g_tex_evict_low_yield_streak = 0u;
     g_tex_hard_cap_low_yield_streak = 0u;
+    g_tex_hard_cap_was_overflow = false;
     g_tex_high_pressure_was_over = false;
     last_load_trim_frame = 0;
     if (g_tex_load_trim_count > 0) {
@@ -2515,20 +2524,22 @@ void vk_textures_evict(void) {
     }
     bool overflow_cap = false, hard_cap = false, emergency = false, continue_drain = false;
     extern bool vk_low_ram(void);
+    bool sticky = vk_os_trim_sticky();
     uint64_t gpu_mem = vk_gpu_mem_bytes_cached();
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight, vk_low_ram());
     uint64_t menu_exit = __atomic_load_n(&g_tex_menu_exit_frame, __ATOMIC_ACQUIRE);
-    if (heap_tex_budget_should_evict_slice_p20(eff_live, budget, gpu_mem, mem_p, target, now, g_tex_evict_last_frame,
-                                               g_tex_evict_slice_frame, menu_exit, g_tex_evict_low_yield_streak,
-                                               g_tex_hard_cap_last_frame, g_tex_hard_cap_low_yield_streak,
+    if (heap_tex_budget_should_evict_slice_p21(eff_live, budget, gpu_mem, mem_p, sticky, target, now,
+                                               g_tex_evict_last_frame, g_tex_evict_slice_frame, menu_exit,
+                                               g_tex_evict_low_yield_streak, g_tex_hard_cap_last_frame,
+                                               g_tex_hard_cap_low_yield_streak, g_tex_hard_cap_was_overflow,
                                                g_tex_evict_draining, &overflow_cap, &hard_cap, &emergency,
                                                &continue_drain)) {
         g_tex_proactive_draining = false;
         uint64_t stop_target = hard_cap ? heap_tex_high_pressure_target_bytes_p19(budget) : target;
         tex_evict_to_target(budget, stop_target, heap_tex_evict_idle_frames(g_tex_idle_env), overflow_cap, hard_cap,
                             emergency, false, continue_drain, (uint64_t)HEAP_TEX_OVERFLOW_IDLE_FRAMES_P20,
-                            overflow_cap ? "overflow >+100MB/570MB"
-                            : hard_cap ? "high-pressure >+80MB/580MB"
+                            overflow_cap ? (sticky ? "overflow >+100MB/520MB" : "overflow >+100MB/540MB")
+                            : hard_cap ? (sticky ? "high-pressure >+80MB/520MB" : "high-pressure >+80MB/540MB")
                             : emergency ? "emergency >+16MB" : "cooldown");
         return;
     }
@@ -2615,6 +2626,7 @@ void vk_textures_reset(void) {
     g_tex_mem_trim_freed = 0;
     g_tex_hard_cap_last_frame = 0;
     g_tex_hard_cap_low_yield_streak = 0;
+    g_tex_hard_cap_was_overflow = false;
     g_tex_high_pressure_was_over = false;
     g_stale_rt_last_frame = 0;
     __atomic_store_n(&g_tex_menu_exit_frame, 0ull, __ATOMIC_RELEASE);

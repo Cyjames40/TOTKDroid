@@ -275,6 +275,10 @@ uint64_t vk_snaps_bytes(void);        // p18: live bytes held by feedback snapsh
 uint64_t vk_gpu_mem_bytes_cached(void); // p18: per-frame cached total VMA GPU allocation bytes (exec.c)
 void vk_snaps_trim_pressure(uint64_t done, uint64_t min_idle);  // p18: trim idle snaps under VRAM cap / MemAvailable pressure
 uint64_t vk_mem_avail_cached_mb(void); // p18: 2s-cached Android /proc/meminfo MemAvailable in MB (0 if unavailable)
+bool vk_os_trim_sticky(void);         // p21: true while sticky <=8GB survival caps are active (MemAvailable<1050MB or onTrimMemory sev>=2)
+uint32_t vk_last_frame_draws(void);   // p21: latest presented frame's draw count (for loading-screen vs menu guard)
+uint32_t vk_last_frame_passes(void);  // p21: latest presented frame's render-pass count (for loading-screen vs menu guard)
+uint32_t vk_true_loading_streak(void); // p21: consecutive true loading-screen frames (<=120 draws && <=16 passes, 0 in world/menus)
 uint64_t vk_cold_translate_count(void); // p18: total cold shader translations since boot (exec.c, triggers Scudo purge)
 void vk_purge_scudo(const char *reason, bool immediate);  // p18: async off-render-thread Scudo M_PURGE_ALL (-104)
 void vk_malloc_purge_request(bool immediate);         // Android: async low-priority Scudo M_PURGE off the render thread

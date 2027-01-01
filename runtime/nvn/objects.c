@@ -378,6 +378,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
                     HEAP_SYNCLAG_MENU_HOLD_FRAMES);
         }
         extern uint64_t vk_scene_frame(void), renderer_present_count(void);
+        extern uint32_t vk_last_frame_draws(void), vk_last_frame_passes(void), vk_true_loading_streak(void);
         static uint64_t world_since, world_on_ns, away_since_ns;
         static bool prev_in_menu, post_load_purged, area_load_trimmed;
         extern void rt_world_back_set(bool back);
@@ -398,9 +399,12 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         if (!world) {
             if (!away_since_ns) away_since_ns = now_ns;
             uint64_t away_ns = now_ns >= away_since_ns ? now_ns - away_since_ns : 0ull;
-            // p20: Early area/shrine loading-screen transition trim (>= 2.5 s and >= 75 frames away from 3D world,
-            // skipping quick 0.5-1.5 s menus) so shrine textures drain to <=160 MB BEFORE Hyrule Field streams in!
-            if (heap_area_load_trim_due(false, on_title, in_menu, world_since, now, seen, away_ns, area_load_trimmed)) {
+            // p21: Early area/shrine loading-screen transition trim (>= 2.5 s, >= 75f away from 3D world, AND
+            // >= 75 consecutive true-loading-screen frames with draws<=120 && passes<=16) so inventory/pause menus
+            // (300-760 draws / 50-180 passes) never false-fire area-load trim!
+            if (heap_area_load_trim_due_p21(false, on_title, in_menu, world_since, now, seen, away_ns,
+                                            vk_last_frame_draws(), vk_last_frame_passes(), vk_true_loading_streak(),
+                                            area_load_trimmed)) {
                 area_load_trimmed = true;
 #ifdef __ANDROID__
                 plat_set_game_state(ANDROID_GAME_STATE_LOADING);

@@ -127,7 +127,8 @@ static void scudo_purge_now(const char *reason) {
                 api, reason ? reason : "init",
                 (unsigned long long)rss_before, (unsigned long long)rss_after, (unsigned long long)slack_mb);
     } else if (purge_count <= 24u || (purge_count % 8u) == 0u || rss_before > rss_after + 8ull ||
-               (reason && (!strcmp(reason, "trim-memory") || !strcmp(reason, "area-load")))) {
+               (reason && (!strcmp(reason, "trim-memory") || !strcmp(reason, "area-load") ||
+                           !strcmp(reason, "sticky-survival")))) {
         LOG("[vk] Scudo purge #%u (%s): rss %llu -> %llu MB (slack %llu MB)\n",
             purge_count, reason ? reason : "event",
             (unsigned long long)rss_before, (unsigned long long)rss_after, (unsigned long long)slack_mb);
@@ -3463,9 +3464,9 @@ static void pcache_autosave_poll(void) {
             vk_purge_scudo("cold-shaders", false);
         } else {
             uint64_t av = pcache_mem_avail_mb();
-            if (heap_scudo_periodic_purge_due_p19(now, last_ms, av)) {
-                vk_purge_scudo(av < (uint64_t)HEAP_MEM_PRESSURE_WARN_MB ? "mem-pressure" : "low-mem-45s",
-                               av < (uint64_t)HEAP_MEM_PRESSURE_CRIT_MB);
+            if (heap_scudo_periodic_purge_due_p21(now, last_ms, av, vk_os_trim_sticky())) {
+                vk_purge_scudo(av > 0ull && av < (uint64_t)HEAP_MEM_PRESSURE_WARN_MB ? "mem-pressure" : "low-mem-45s",
+                               av > 0ull && av < (uint64_t)HEAP_MEM_PRESSURE_CRIT_MB);
             }
         }
     }

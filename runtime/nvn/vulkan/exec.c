@@ -123,7 +123,12 @@ static _Atomic bool g_area_load_trim_init;
 static _Atomic bool g_mem_trim_tex_active;
 static _Atomic int g_mem_trim_pending;
 static _Atomic bool g_sync_lag_live;
+static _Atomic bool g_os_trim_sticky;
+static HeapStickySurvivalState g_sticky_state;
+static bool g_ring_prev_in_world;
+static uint64_t g_ring_world_enter_frame;
 static int pipe_trim_target_override;
+bool vk_os_trim_sticky(void) { return atomic_load_explicit(&g_os_trim_sticky, memory_order_relaxed); }
 void vk_note_reload_trim(void) { atomic_store_explicit(&g_reload_trim_pending, true, memory_order_release); }
 void vk_note_area_load_trim(void) {
     atomic_store_explicit(&g_area_load_trim_init, true, memory_order_release);
@@ -1765,7 +1770,33 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                   atomic_load_explicit(&pipe_oom, memory_order_relaxed) != 0;
     if (hk_due) {
         hk_last_frame = hk_frame;
-        int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
+        g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s, Pipe.used_s, sticky survival)
+        uint64_t avail_mb_hk = vk_mem_avail_cached_mb();
+        int mem_p = heap_mem_pressure_level(avail_mb_hk, vk_tight_ram_8gb(), vk_low_ram());
+        // p21: Proactive sticky <=8GB survival caps on MemAvailable < 1050 MB (gameplay) OR onTrimMemory(sev>=2),
+        // protecting Samsung Game Hub from silent Android 16 PSI lmkd kills before onTrimMemory arrives!
+        {
+            const char *sticky_reason = NULL;
+            bool sticky_entered = heap_sticky_survival_step_p21(&g_sticky_state, vk_tight_ram_8gb(), mem_trim_sev >= 2,
+                                                                avail_mb_hk, vk_in_world(), vk_frame_counter(),
+                                                                g_exec_s, &sticky_reason);
+            atomic_store_explicit(&g_os_trim_sticky, g_sticky_state.active, memory_order_release);
+            if (sticky_entered) {
+                LOG("[vk] sticky <=8GB survival caps engaged (reason=%s, MemAvailable=%llu MB): pipes<=1400, progs<=850, vcache<=32MB, tex<=255MB/520MB, ring<=48MB\n",
+                    sticky_reason ? sticky_reason : "MemAvailable<1050MB", (unsigned long long)avail_mb_hk);
+                if (!mem_trim_sev) {
+                    uint64_t done_s = vk_completed_seq();
+                    uint64_t now_s = renderer_present_count();
+                    vk_collect_dead();
+                    ring_trim_idle(done_s, now_s + 1000000ull);
+                    vk_snaps_trim_pressure(done_s, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
+                    vc_trim_idle(done_s, now_s, (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
+                                 (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P21 << 20);
+                    pipe_trim_target_override = (int)HEAP_STICKY_PIPE_KEEP_P21;
+                    vk_purge_scudo("sticky-survival", true);
+                }
+            }
+        }
         if (atomic_load_explicit(&g_area_load_trim_active, memory_order_acquire)) {
             plat_crash_phase_set("area_load_trim");
             if (atomic_exchange_explicit(&g_area_load_trim_init, false, memory_order_acq_rel)) {
@@ -1801,13 +1832,16 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                 vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
                 vc_trim_idle(done_hk, renderer_present_count(), (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
                              vc_budget() / 2ull);
+            } else if (vk_os_trim_sticky()) {
+                vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
+                vc_trim_idle(done_hk, renderer_present_count(), (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
+                             (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P21 << 20);
             } else if (vk_snaps_bytes() > (uint64_t)HEAP_SNAP_BYTES_PRESSURE_CAP) {
                 vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
             } else {
                 vk_snaps_trim_idle(done_hk, false);
             }
         }
-        g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s, Pipe.used_s)
         plat_crash_phase_set("pipe_evict");
         pipe_evict();
         plat_crash_phase_set("prog_evict");
@@ -2090,7 +2124,11 @@ static int ring_max_chunks(int mem_p) {
         const char *e = getenv("LARECOMP_RING_MAX_MB");
         env_max_mb = e && *e ? atol(e) : 0L;
     }
-    return heap_ring_max_chunks_p19(vk_low_ram() || ring_placed_tight_ram(), vk_in_world(), mem_p, env_max_mb, CHUNK_SIZE);
+    bool in_w = vk_in_world();
+    uint64_t now_r = renderer_present_count();
+    heap_ring_track_world_entry_p21(&g_ring_prev_in_world, &g_ring_world_enter_frame, in_w, now_r);
+    return heap_ring_max_chunks_p21(vk_low_ram() || ring_placed_tight_ram(), in_w, now_r,
+                                    g_ring_world_enter_frame, vk_os_trim_sticky(), mem_p, env_max_mb, CHUNK_SIZE);
 }
 typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame, gen, frame_pin; } Chunk;  // frame: last picked
 static Chunk *chunks;
@@ -3792,6 +3830,13 @@ bool renderer_origin_lower_left(void) { return nvn_window_origin() == 0; }
 
 static HeapDrawReboundTracker g_draw_rebound;
 static uint32_t g_frame_draws;
+static uint32_t g_frame_passes;
+static _Atomic uint32_t g_last_frame_draws;
+static _Atomic uint32_t g_last_frame_passes;
+static _Atomic uint32_t g_true_loading_streak;
+uint32_t vk_last_frame_draws(void) { return atomic_load_explicit(&g_last_frame_draws, memory_order_relaxed); }
+uint32_t vk_last_frame_passes(void) { return atomic_load_explicit(&g_last_frame_passes, memory_order_relaxed); }
+uint32_t vk_true_loading_streak(void) { return atomic_load_explicit(&g_true_loading_streak, memory_order_relaxed); }
 
 // (LARECOMP_VK_PROF) called once per presented frame: frames over 50 ms are logged with where their time went.
 // present_ns: time in backend_present's acquire/blit/present.
@@ -3802,12 +3847,24 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
         stat_flushes = 0;
     }
     uint32_t fdraws = g_frame_draws;
+    uint32_t fpasses = g_frame_passes;
     g_frame_draws = 0;
+    g_frame_passes = 0;
+    atomic_store_explicit(&g_last_frame_draws, fdraws, memory_order_relaxed);
+    atomic_store_explicit(&g_last_frame_passes, fpasses, memory_order_relaxed);
     if (heap_draw_rebound_frame_end(&g_draw_rebound, fdraws))
         vk_note_menu_exit(frame ? frame : vk_frame_counter());
     uint64_t vk_scene_frame(void);
+    extern bool framepace_on_title(void), framepace_in_menu(void);
     uint64_t sf = vk_scene_frame();
-    if (sf > 0 && sf == frame)
+    bool has_scene = sf > 0 && (sf >= frame ? (sf - frame) <= 2ull : (frame - sf) <= 2ull);
+    heap_ring_track_world_entry_p21(&g_ring_prev_in_world, &g_ring_world_enter_frame,
+                                    vk_in_world(), renderer_present_count());
+    uint32_t prev_streak = atomic_load_explicit(&g_true_loading_streak, memory_order_relaxed);
+    uint32_t next_streak = heap_loading_streak_step_p21(prev_streak, has_scene, framepace_on_title(),
+                                                        framepace_in_menu(), fdraws, fpasses);
+    atomic_store_explicit(&g_true_loading_streak, next_streak, memory_order_relaxed);
+    if (has_scene || next_streak == 0u)
         atomic_store_explicit(&g_area_load_trim_active, false, memory_order_release);
     if (__builtin_expect(vk_profile_on(), 0)) {
         p2_present_ns += present_ns;
@@ -5470,6 +5527,7 @@ static void begin_pass(void) {
     inplace_bar_mask = 0;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
+    g_frame_passes++;
     g_p2_in_begin_pass = prev_ibp_;
     if (__builtin_expect(p2_bp_t0_ != 0, 0)) {
         uint64_t dt_ = p2_ticks() - p2_bp_t0_;
@@ -6917,13 +6975,16 @@ static int pipe_evict_drain_max_slice;
 static uint64_t pipe_evict_slice_frame;
 
 static void pipe_evict(void) {
+    bool tight8 = vk_tight_ram_8gb();
+    bool sticky = vk_os_trim_sticky();
     int keep = pipe_keep();
-    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
+    keep = heap_sticky_pipe_keep_p21(keep, tight8, sticky);
+    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight8, vk_low_ram());
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     bool mem_trim_pipe = false;
     if (pipe_trim_target_override > 0 && keep > 0) {
         int t = heap_pipe_mem_trim_target_p20(keep, 2);
-        if (t < keep) { keep = t; mem_trim_pipe = true; }
+        if (t <= keep) { keep = t; mem_trim_pipe = true; }
     }
     bool oom = atomic_exchange(&pipe_oom, 0) != 0;  // (out of memory: now, uncapped, down to 3/4 of live)
     int approx = atomic_load_explicit(&live_gpipes, memory_order_relaxed);
@@ -6933,9 +6994,9 @@ static void pipe_evict(void) {
         mem_trim_pipe = false;
     }
     bool burst = false, cont = false;
-    if (!heap_pipe_should_evict_slice(approx, keep, oom, g_exec_s, mem_trim_pipe ? 0u : pipe_evict_next_s, now_frame,
-                                      pipe_evict_slice_frame, pipe_evict_draining, pipe_evict_target,
-                                      &burst, &cont)) {
+    if (!heap_pipe_should_evict_slice_p21(approx, keep, oom, tight8, g_exec_s, mem_trim_pipe ? 0u : pipe_evict_next_s,
+                                          now_frame, pipe_evict_slice_frame, pipe_evict_draining, pipe_evict_target,
+                                          &burst, &cont)) {
         if (pipe_evict_draining && !oom && approx <= pipe_evict_target) {
             pipe_evict_draining = false;
             pipe_trim_target_override = 0;
@@ -6969,8 +7030,10 @@ static void pipe_evict(void) {
         pipe_evict_drain_max_slice = 0;
         pipe_evict_drain_burst = burst;
         pipe_evict_target = mem_trim_pipe ? keep : heap_pipe_evict_target_count(keep, burst);
-    } else if (burst && !pipe_evict_drain_burst) {
-        pipe_evict_drain_burst = true;
+    } else {
+        if (burst && !pipe_evict_drain_burst) pipe_evict_drain_burst = true;
+        if (keep > 0 && pipe_evict_target > keep)
+            pipe_evict_target = mem_trim_pipe ? keep : heap_pipe_evict_target_count(keep, burst);
     }
     int target = pipe_evict_target;
     if (!oom && live <= target) {
@@ -6980,7 +7043,7 @@ static void pipe_evict(void) {
         return;
     }
     uint64_t done = vk_completed_seq(), pend = vk_pending_seq();
-    int slice_cap = heap_pipe_evict_slice_cap_ex(oom, live, keep);
+    int slice_cap = heap_pipe_evict_slice_cap_p21(oom, tight8, live, keep);
     int gone = 0;
     // Oldest first: 180 s -> 60 s during normal pruning; 30 s -> 15 s only while still above pipe_keep during bursts.
     // Non-OOM pruning NEVER runs pass 4 (age == 0), protecting active/recent pipelines (e.g. Link/world) from mid-session eviction.
@@ -7147,8 +7210,10 @@ static int prog_keep(void) {
 
 static void prog_evict(void) {
     static uint32_t next;
+    bool tight8 = vk_tight_ram_8gb();
     int keep = prog_keep(), live = atomic_load(&live_programs);
-    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
+    keep = heap_sticky_prog_keep_p21(keep, tight8, vk_os_trim_sticky());
+    int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight8, vk_low_ram());
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     if (keep <= 0 || g_exec_s < next || live <= keep) return;
     next = g_exec_s + (mem_p >= HEAP_MEM_PRESSURE_WARN ? 5u : 10u);  // (faster under MemAvailable pressure)
@@ -12042,7 +12107,7 @@ static uint64_t vc_budget(void) {
                                              e ? atol(e) : 0L);
         LOG("[vk] buffer cache: up to %llu MB on the GPU\n", (unsigned long long)(vc_budget_val >> 20));
     }
-    return vc_budget_val;
+    return heap_sticky_vc_budget_bytes_p21(vc_budget_val, vk_tight_ram_8gb(), vk_os_trim_sticky());
 }
 #define VC_BUDGET vc_budget()
 // (frame: the presented frame it was last drawn from. An entry drawn from in this frame or the last isn't evicted: with
@@ -12736,6 +12801,14 @@ void vk_exec_reset(void) {
     rt_frame_refresh();
     g_draw_rebound = (HeapDrawReboundTracker){0};
     g_frame_draws = 0;
+    g_frame_passes = 0;
+    atomic_store_explicit(&g_last_frame_draws, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_last_frame_passes, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_true_loading_streak, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_os_trim_sticky, false, memory_order_relaxed);
+    g_sticky_state = (HeapStickySurvivalState){0};
+    g_ring_prev_in_world = false;
+    g_ring_world_enter_frame = 0;
 #ifdef __ANDROID__
     ubo_frame_dedup_logged = false;
 #endif
@@ -17955,12 +18028,19 @@ int vk_live_counts(char *out, int cap) {
         vma_blk += bud[i].statistics.blockBytes;
         vma_alloc += bud[i].statistics.allocationBytes;
     }
+    uint64_t avail_mb = vk_mem_avail_cached_mb();
+    char extra_buf[48] = "";
+    if (avail_mb)
+        snprintf(extra_buf, sizeof extra_buf, ", avail %llu MB%s", (unsigned long long)avail_mb,
+                 vk_os_trim_sticky() ? " [sticky]" : "");
+    else if (vk_os_trim_sticky())
+        snprintf(extra_buf, sizeof extra_buf, " [sticky]");
     return snprintf(out, (size_t)cap, "programs %d, pipelines %d + compute %d, textures %d (%llu MB, render targets %llu MB), "
-                    "ring %llu MB in %d, buffer cache %llu MB, snaps %llu MB, wb %llu MB, gfast %llu MB, vma %llu/%llu MB (slack %llu MB)",
+                    "ring %llu MB in %d, buffer cache %llu MB, snaps %llu MB, wb %llu MB, gfast %llu MB, vma %llu/%llu MB (slack %llu MB)%s",
                     atomic_load(&live_programs), atomic_load(&live_gpipes),
                     atomic_load(&live_cpipes), vk_texture_count(), (unsigned long long)(tex >> 20), (unsigned long long)(rt >> 20),
                     (unsigned long long)(ring >> 20), nchunks, (unsigned long long)(vc_bytes >> 20),
                     (unsigned long long)(snaps_b >> 20), (unsigned long long)(wb_b >> 20), (unsigned long long)(gf_b >> 20),
                     (unsigned long long)(vma_alloc >> 20), (unsigned long long)(vma_blk >> 20),
-                    (unsigned long long)((vma_blk > vma_alloc ? vma_blk - vma_alloc : 0) >> 20));
+                    (unsigned long long)((vma_blk > vma_alloc ? vma_blk - vma_alloc : 0) >> 20), extra_buf);
 }

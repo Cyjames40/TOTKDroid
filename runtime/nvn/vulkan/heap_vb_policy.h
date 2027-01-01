@@ -4876,3 +4876,329 @@ static inline int heap_pipe_mem_trim_target_p20(int keep, int severity) {
     if (keep <= 0 || severity < 2) return keep;
     return keep > (int)HEAP_PIPE_TRIM_TARGET_P20 ? (int)HEAP_PIPE_TRIM_TARGET_P20 : keep;
 }
+
+// ================================================================== p21: Targeted pass for the 4 exact issues
+// confirmed in the p20 0.75X Hyrule Field + Shrine log:
+//   (1) Proactive sticky <=8 GB survival caps latched on MemAvailable < 1050 MB (gameplay) OR onTrimMemory(sev>=2),
+//       released only on reboot or MemAvailable >= 1450 MB continuously for 60 s:
+//       pipes <= 1400, progs <= 850, vcache <= 32 MB, tex <= 255 MB (335 MB hp / 355 MB or 520 MB ov / 290 MB tgt),
+//       ring <= 48 MB; baseline pre-sticky overflow VRAM tightened 570 -> 540 MB; decoupled overflow escalation.
+//   (2) Clamp pipeline burst overshoot (+128 -> +64 slack on <=8 GB, burst slice 32 -> 64/frame, immediate every frame).
+//   (3) Stop area-load trim from false-firing inside inventory/pause menus by requiring >= 75 consecutive true
+//       loading-screen frames (<= 120 draws/frame AND <= 16 passes/frame, reset immediately on menu/world frames).
+//   (4) Keep 3-chunk (48 MB) transient ring cap active through !in_world, the 60-frame (~2 s) post-world-entry
+//       streaming burst, sticky survival mode, and MemAvailable WARN/CRIT pressure.
+enum {
+    // (1) Proactive sticky <=8 GB survival mode thresholds & caps:
+    HEAP_STICKY_SURVIVAL_ENTER_AVAIL_MB_P21 = 1050u,      // latch sticky survival when MemAvailable < 1050 MB in play
+    HEAP_STICKY_SURVIVAL_EXIT_AVAIL_MB_P21 = 1450u,       // release only if MemAvailable >= 1450 MB for 60 s straight
+    HEAP_STICKY_SURVIVAL_EXIT_HOLD_S_P21 = 60u,
+    HEAP_STICKY_SURVIVAL_MIN_FRAME_P21 = 300u,            // gameplay gate: in_world || frame > 300
+    HEAP_STICKY_PIPE_KEEP_P21 = 1400,                     // locked graphics pipeline cap when sticky (~45-60 MB saved)
+    HEAP_STICKY_PROG_KEEP_P21 = 850,                      // locked program cap when sticky (~15-25 MB saved)
+    HEAP_STICKY_VC_BUDGET_MB_P21 = 32,                    // locked vcache cap when sticky (down from 48 MB -> -16 MB)
+    HEAP_STICKY_TEX_BUDGET_MB_P21 = 255,                  // locked texture budget when sticky (335 hp / 355 ov / 290 tgt)
+    HEAP_STICKY_TEX_OVERFLOW_GPU_MEM_MB_P21 = 520,        // sticky overflow VRAM ceiling (> 520 MB)
+    HEAP_TEX_OVERFLOW_GPU_MEM_MB_P21 = 540,               // baseline pre-sticky overflow VRAM ceiling (down from 570 MB)
+    HEAP_SCUDO_PURGE_LOW_MEM_THRESH_MB_P21 = 1050u,       // periodic 45 s Scudo purge when MemAvailable < 1050 MB
+
+    // (2) Tighter <=8 GB pipeline burst slack (+64) & burst slice cap (64/frame):
+    HEAP_PIPE_BURST_SLACK_TIGHT_P21 = 64,
+    HEAP_PIPE_EVICT_BURST_SLICE_MAX_P21 = 64,
+
+    // (3) True loading-screen vs menu frame classifier (loading ~36d/2p vs menus 300-760d/50-180p):
+    HEAP_AREA_LOAD_MAX_FRAME_DRAWS_P21 = 120u,
+    HEAP_AREA_LOAD_MAX_FRAME_PASSES_P21 = 16u,
+    HEAP_AREA_LOAD_TRIM_STREAK_FRAMES_P21 = 75u,
+
+    // (4) Post-world-entry 60-frame (~2 s) transient ring 3-chunk (48 MB) burst cap:
+    HEAP_RING_WORLD_ENTRY_BURST_FRAMES_P21 = 60u,
+    HEAP_RING_MAX_CHUNKS_WORLD_STEADY_P21 = 4,            // steady non-sticky non-WARN gameplay ceiling (64 MB)
+};
+
+// (1) Sticky <=8 GB survival mode state machine (triggered by onTrimMemory(sev>=2) OR MemAvailable < 1050 MB).
+typedef struct {
+    bool active;
+    uint32_t high_since_s;
+} HeapStickySurvivalState;
+
+// Steps sticky survival mode. Returns true ONLY on the rising edge (false -> true) so the caller logs once
+// and performs immediate relief (vcache/ring/snaps/Scudo). Sets *out_reason on rising edge.
+static inline bool heap_sticky_survival_step_p21(HeapStickySurvivalState *st, bool tight_ram_8gb,
+                                                 bool trim_sev2, uint64_t avail_mb, bool in_world,
+                                                 uint64_t frame, uint32_t now_s, const char **out_reason) {
+    if (out_reason) *out_reason = NULL;
+    if (!st || !tight_ram_8gb) return false;
+    if (trim_sev2) {
+        bool entered = !st->active;
+        st->active = true;
+        st->high_since_s = 0u;
+        if (entered && out_reason) *out_reason = "onTrimMemory";
+        return entered;
+    }
+    if (!st->active) {
+        bool in_gameplay = in_world || frame > (uint64_t)HEAP_STICKY_SURVIVAL_MIN_FRAME_P21;
+        if (in_gameplay && avail_mb > 0ull && avail_mb < (uint64_t)HEAP_STICKY_SURVIVAL_ENTER_AVAIL_MB_P21) {
+            st->active = true;
+            st->high_since_s = 0u;
+            if (out_reason) *out_reason = "MemAvailable<1050MB";
+            return true;
+        }
+        return false;
+    }
+    if (avail_mb >= (uint64_t)HEAP_STICKY_SURVIVAL_EXIT_AVAIL_MB_P21) {
+        if (!st->high_since_s) {
+            st->high_since_s = now_s ? now_s : 1u;
+        } else if (now_s >= st->high_since_s &&
+                   (now_s - st->high_since_s) >= (uint32_t)HEAP_STICKY_SURVIVAL_EXIT_HOLD_S_P21) {
+            st->active = false;
+            st->high_since_s = 0u;
+        }
+    } else {
+        st->high_since_s = 0u;
+    }
+    return false;
+}
+
+static inline int heap_sticky_pipe_keep_p21(int base_keep, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || base_keep <= 0) return base_keep;
+    return base_keep > (int)HEAP_STICKY_PIPE_KEEP_P21 ? (int)HEAP_STICKY_PIPE_KEEP_P21 : base_keep;
+}
+
+static inline int heap_sticky_prog_keep_p21(int base_keep, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || base_keep <= 0) return base_keep;
+    return base_keep > (int)HEAP_STICKY_PROG_KEEP_P21 ? (int)HEAP_STICKY_PROG_KEEP_P21 : base_keep;
+}
+
+static inline uint64_t heap_sticky_vc_budget_bytes_p21(uint64_t base_budget, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || !base_budget) return base_budget;
+    uint64_t cap = (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P21 << 20;
+    return base_budget > cap ? cap : base_budget;
+}
+
+// Sticky texture budget: 285 MB -> 255 MB when sticky (yielding 335 MB hp, 355 MB ov, 290 MB stop target!).
+static inline uint64_t heap_sticky_tex_budget_bytes_p21(uint64_t base_budget, bool tight_ram_8gb,
+                                                        bool sticky, int mem_pressure) {
+    if (!base_budget) return 0ull;
+    uint64_t eff_base = base_budget;
+    if (tight_ram_8gb && sticky) {
+        uint64_t cap = (uint64_t)HEAP_STICKY_TEX_BUDGET_MB_P21 << 20;
+        if (eff_base > cap) eff_base = cap;
+    }
+    return heap_tex_effective_budget_bytes_p19(eff_base, mem_pressure);
+}
+
+// p21 overflow VRAM ceiling: 520 MB when sticky, 540 MB baseline (tightened from p20's 570 MB).
+static inline uint64_t heap_tex_overflow_gpu_mem_bytes_p21(bool sticky) {
+    return (uint64_t)(sticky ? HEAP_STICKY_TEX_OVERFLOW_GPU_MEM_MB_P21 : HEAP_TEX_OVERFLOW_GPU_MEM_MB_P21) << 20;
+}
+
+static inline bool heap_tex_overflow_active_p21(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                uint64_t gpu_mem_bytes, int mem_pressure, bool sticky) {
+    if (!budget_bytes) return false;
+    if (eff_live_bytes > heap_tex_overflow_ceiling_bytes_p20(budget_bytes)) return true;
+    uint64_t stop_tgt = heap_tex_high_pressure_target_bytes_p19(budget_bytes);  // 290 MB sticky / 320 MB base
+    if (gpu_mem_bytes > heap_tex_overflow_gpu_mem_bytes_p21(sticky) && eff_live_bytes > stop_tgt)
+        return true;
+    return mem_pressure >= HEAP_MEM_PRESSURE_CRIT && eff_live_bytes > stop_tgt;
+}
+
+static inline bool heap_tex_high_pressure_active_p21(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                     uint64_t gpu_mem_bytes, int mem_pressure, bool sticky) {
+    if (!budget_bytes) return false;
+    if (eff_live_bytes > heap_tex_hard_ceiling_bytes_p19(budget_bytes)) return true;  // 335 MB sticky / 365 MB base
+    if (gpu_mem_bytes > heap_tex_overflow_gpu_mem_bytes_p21(sticky) && eff_live_bytes > budget_bytes)
+        return true;
+    return mem_pressure >= HEAP_MEM_PRESSURE_WARN &&
+           eff_live_bytes > heap_tex_high_pressure_target_bytes_p19(budget_bytes);
+}
+
+// p21 frame slice gate: preserves p20's smooth 60f/32-tex/24MB/15f overflow & 90f/16-tex/16MB/30f high-pressure
+// (never mid-drain backoff!), uses tightened 520 MB (sticky) / 540 MB (base) VRAM trigger, and bypasses stale
+// high-pressure 30f low-yield backoff immediately if we escalate into overflow (fixes 09:16:03 610 MB spike!).
+static inline bool heap_tex_budget_should_evict_slice_p21(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                          uint64_t gpu_mem_bytes, int mem_pressure, bool sticky,
+                                                          uint64_t target_bytes,
+                                                          uint64_t now_frame, uint64_t last_evict_frame,
+                                                          uint64_t last_slice_frame, uint64_t menu_exit_frame,
+                                                          uint32_t low_yield_streak, uint64_t last_hard_cap_frame,
+                                                          uint32_t hard_cap_low_yield_streak, bool prev_was_overflow,
+                                                          bool draining,
+                                                          bool *out_overflow_cap, bool *out_hard_cap,
+                                                          bool *out_emergency, bool *out_continue_drain) {
+    if (out_overflow_cap) *out_overflow_cap = false;
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (out_continue_drain) *out_continue_drain = false;
+    if (!budget_bytes) return false;
+    if (last_slice_frame && now_frame == last_slice_frame) return false;
+    bool overflow = heap_tex_overflow_active_p21(eff_live_bytes, budget_bytes, gpu_mem_bytes, mem_pressure, sticky);
+    uint64_t hp_tgt = heap_tex_high_pressure_target_bytes_p19(budget_bytes);
+    bool high_p = overflow ||
+                  (heap_tex_high_pressure_active_p21(eff_live_bytes, budget_bytes, gpu_mem_bytes, mem_pressure, sticky) &&
+                   eff_live_bytes > hp_tgt);
+    if (high_p) {
+        if (!draining) {
+            bool escalated = overflow && !prev_was_overflow;
+            if (!escalated) {
+                uint64_t hc_cd = heap_tex_hard_cap_backoff_frames_p20(overflow, hard_cap_low_yield_streak);
+                if (hc_cd > 0ull && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+                    now_frame - last_hard_cap_frame < hc_cd)
+                    return false;
+            }
+        }
+        if (out_overflow_cap) *out_overflow_cap = overflow;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        if (out_continue_drain) *out_continue_drain = draining;
+        return true;
+    }
+    return heap_tex_budget_should_evict_slice_v2(eff_live_bytes, budget_bytes, target_bytes, now_frame,
+                                                 last_evict_frame, last_slice_frame, menu_exit_frame,
+                                                 low_yield_streak, draining, out_emergency, out_continue_drain);
+}
+
+static inline bool heap_tex_prealloc_should_evict_p21(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                      uint64_t gpu_mem_bytes, int mem_pressure, bool sticky,
+                                                      uint64_t req_bytes,
+                                                      uint64_t now_frame, uint64_t last_evict_frame,
+                                                      uint64_t last_slice_frame, uint32_t low_yield_streak,
+                                                      uint64_t last_hard_cap_frame, uint32_t hard_cap_low_yield_streak,
+                                                      bool prev_was_overflow,
+                                                      bool *out_overflow_cap, bool *out_hard_cap, bool *out_emergency) {
+    if (out_overflow_cap) *out_overflow_cap = false;
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (!budget_bytes || !req_bytes) return false;
+    uint64_t projected = (UINT64_MAX - eff_live_bytes < req_bytes) ? UINT64_MAX : (eff_live_bytes + req_bytes);
+    bool overflow = heap_tex_overflow_active_p21(projected, budget_bytes, gpu_mem_bytes, mem_pressure, sticky);
+    uint64_t hp_tgt = heap_tex_high_pressure_target_bytes_p19(budget_bytes);
+    bool high_p = overflow ||
+                  (heap_tex_high_pressure_active_p21(projected, budget_bytes, gpu_mem_bytes, mem_pressure, sticky) &&
+                   projected > hp_tgt);
+    if (req_bytes >= (uint64_t)HEAP_TEX_PREALLOC_HARD_MIN_BYTES_P19 && high_p) {
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        bool escalated = overflow && !prev_was_overflow;
+        if (!escalated) {
+            uint64_t hc_cd = heap_tex_hard_cap_backoff_frames_p20(overflow, hard_cap_low_yield_streak);
+            if (hc_cd > 0ull && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+                now_frame - last_hard_cap_frame < hc_cd)
+                return false;
+        }
+        if (out_overflow_cap) *out_overflow_cap = overflow;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        return true;
+    }
+    return heap_tex_prealloc_should_evict_v3(eff_live_bytes, budget_bytes, req_bytes, now_frame,
+                                             last_evict_frame, last_slice_frame, low_yield_streak, out_emergency);
+}
+
+// p21 periodic Scudo purge: runs every 45 s when MemAvailable < 1050 MB (or sticky), every 15 s when < 550 MB.
+static inline bool heap_scudo_periodic_purge_due_p21(uint64_t now_ms, uint64_t last_purge_ms,
+                                                     uint64_t avail_mb, bool sticky) {
+    bool low = sticky || (avail_mb > 0ull && avail_mb < (uint64_t)HEAP_SCUDO_PURGE_LOW_MEM_THRESH_MB_P21);
+    if (!low) return false;
+    uint64_t period = (avail_mb > 0ull && avail_mb < (uint64_t)HEAP_MEM_PRESSURE_WARN_MB)
+                          ? (uint64_t)HEAP_SCUDO_PURGE_PRESSURE_PERIOD_MS_P19
+                          : (uint64_t)HEAP_SCUDO_PURGE_LOW_MEM_PERIOD_MS_P19;
+    if (!last_purge_ms || now_ms < last_purge_ms) return now_ms >= period;
+    return (now_ms - last_purge_ms) >= period;
+}
+
+// (2) Clamped pipeline burst slack (+64 on <=8 GB vs +128 default) & burst slice cap (64/frame during >keep+64 burst).
+static inline int heap_pipe_burst_slack_p21(bool tight_ram_8gb) {
+    return tight_ram_8gb ? (int)HEAP_PIPE_BURST_SLACK_TIGHT_P21 : (int)HEAP_PIPE_BURST_SLACK;
+}
+
+static inline int heap_pipe_evict_slice_cap_p21(bool oom, bool tight_ram_8gb, int live_pipes, int keep_limit) {
+    if (oom) return 0;
+    if (tight_ram_8gb && keep_limit > 0 && live_pipes > keep_limit + (int)HEAP_PIPE_BURST_SLACK_TIGHT_P21)
+        return (int)HEAP_PIPE_EVICT_BURST_SLICE_MAX_P21;
+    return (int)HEAP_PIPE_EVICT_SLICE_MAX;
+}
+
+static inline bool heap_pipe_should_evict_slice_p21(int live_pipes, int keep, bool oom, bool tight_ram_8gb,
+                                                    uint32_t now_s, uint32_t next_s,
+                                                    uint64_t now_frame, uint64_t last_slice_frame, bool draining,
+                                                    int drain_target, bool *out_burst, bool *out_continue_drain) {
+    if (out_burst) *out_burst = false;
+    if (out_continue_drain) *out_continue_drain = false;
+    if (oom) return live_pipes > 0;
+    if (keep <= 0) return false;
+    int slack = heap_pipe_burst_slack_p21(tight_ram_8gb);
+    bool burst = live_pipes > keep + slack;
+    if (out_burst) *out_burst = burst;
+    if (draining) {
+        if (live_pipes <= drain_target && !burst) return false;
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        if (out_continue_drain) *out_continue_drain = true;
+        return true;
+    }
+    if (live_pipes <= keep) return false;
+    if (burst) {
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        return true;
+    }
+    return now_s >= next_s;
+}
+
+// (3) True loading-screen vs menu classifier (real loading ~36 draws / 2 passes vs menus 300-760 draws / 50-180 passes):
+static inline bool heap_frame_is_true_loading_p21(bool in_world, bool on_title, bool in_menu,
+                                                  uint32_t last_frame_draws, uint32_t last_frame_passes) {
+    if (in_world || on_title || in_menu) return false;
+    return last_frame_draws <= (uint32_t)HEAP_AREA_LOAD_MAX_FRAME_DRAWS_P21 &&
+           last_frame_passes <= (uint32_t)HEAP_AREA_LOAD_MAX_FRAME_PASSES_P21;
+}
+
+static inline uint32_t heap_loading_streak_step_p21(uint32_t prev_streak, bool in_world, bool on_title, bool in_menu,
+                                                    uint32_t last_frame_draws, uint32_t last_frame_passes) {
+    if (!heap_frame_is_true_loading_p21(in_world, on_title, in_menu, last_frame_draws, last_frame_passes))
+        return 0u;
+    return prev_streak < 100000u ? (prev_streak + 1u) : 100000u;
+}
+
+// Guarded p21 area-load trim gate: requires >= 75 consecutive true-loading-screen frames (draws<=120, passes<=16)
+// AND >= 2.5 s / >= 75f away from 3D world, stopping false-fires inside inventory/pause menus.
+static inline bool heap_area_load_trim_due_p21(bool in_world, bool on_title, bool in_menu, uint64_t world_since,
+                                               uint64_t now_frame, uint64_t scene_frame, uint64_t away_ns,
+                                               uint32_t last_frame_draws, uint32_t last_frame_passes,
+                                               uint32_t true_loading_streak, bool already_trimmed) {
+    if (!heap_frame_is_true_loading_p21(in_world, on_title, in_menu, last_frame_draws, last_frame_passes))
+        return false;
+    if (true_loading_streak < (uint32_t)HEAP_AREA_LOAD_TRIM_STREAK_FRAMES_P21) return false;
+    return heap_area_load_trim_due(in_world, on_title, in_menu, world_since, now_frame, scene_frame, away_ns,
+                                   already_trimmed);
+}
+
+// (4) Track !in_world -> in_world transition frame & enforce 3-chunk (48 MB) transient ring cap during !in_world,
+//     the 60-frame (~2 s) post-world-entry burst, sticky survival mode, and MemAvailable WARN/CRIT pressure.
+static inline void heap_ring_track_world_entry_p21(bool *prev_in_world, uint64_t *world_enter_frame,
+                                                   bool in_world, uint64_t now_frame) {
+    if (!prev_in_world || !world_enter_frame) return;
+    if (in_world && !*prev_in_world)
+        *world_enter_frame = now_frame ? now_frame : 1ull;
+    *prev_in_world = in_world;
+}
+
+static inline bool heap_ring_in_world_entry_burst_p21(bool in_world, uint64_t now_frame, uint64_t world_enter_frame) {
+    if (!in_world) return true;
+    if (!world_enter_frame || now_frame < world_enter_frame) return false;
+    return (now_frame - world_enter_frame) < (uint64_t)HEAP_RING_WORLD_ENTRY_BURST_FRAMES_P21;
+}
+
+static inline int heap_ring_max_chunks_p21(bool tight_ram, bool in_world, uint64_t now_frame,
+                                           uint64_t world_enter_frame, bool sticky_survival, int mem_pressure,
+                                           long env_max_mb, uint64_t chunk_bytes) {
+    if (env_max_mb > 0 && chunk_bytes > 0ull) {
+        uint64_t c = ((uint64_t)env_max_mb << 20) / chunk_bytes;
+        if (c < 2ull) c = 2ull;
+        if (c > 32ull) c = 32ull;
+        return (int)c;
+    }
+    if (!tight_ram) return 0;
+    if (sticky_survival || mem_pressure >= HEAP_MEM_PRESSURE_WARN ||
+        heap_ring_in_world_entry_burst_p21(in_world, now_frame, world_enter_frame))
+        return (int)HEAP_RING_MAX_CHUNKS_LOAD_TIGHT;  // 3 chunks = 48 MB!
+    return (int)HEAP_RING_MAX_CHUNKS_WORLD_STEADY_P21;
+}

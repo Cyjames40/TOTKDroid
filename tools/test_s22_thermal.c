@@ -3457,8 +3457,153 @@ int main(void) {
             assert(android_adpf_is_permanently_unsupported(16666667LL, 95, 22) == false);
             assert(android_adpf_is_permanently_unsupported(16666667LL, 0, 0) == false);
         }
+
+        // ---- p21 pass: (1) Proactive sticky <=8 GB survival caps (MemAvailable < 1050 MB OR onTrimMemory sev>=2,
+        //                60 s >= 1450 MB release: 1400 pipes, 850 progs, 32 MB vcache, 255 MB tex / 520 MB VRAM /
+        //                290 MB target, 48 MB ring; baseline overflow VRAM 570 -> 540 MB; overflow escalation bypass),
+        //                (2) +64 pipeline burst slack & 64/frame burst slice cap, (3) True loading-screen frame guard
+        //                (<=120 draws, <=16 passes, >=75 consecutive frames) blocking inventory/pause false-trims,
+        //                (4) 60-frame post-world-entry 48 MB (3-chunk) transient ring cap ----
+        {
+            const uint64_t MB21 = 1ull << 20;
+            const uint64_t MS21 = 1000000ull;
+            const uint64_t b285 = 285ull * MB21;
+
+            // (1a) Proactive sticky survival latch on MemAvailable < 1050 MB (gameplay) OR onTrimMemory(sev>=2),
+            //      released ONLY if MemAvailable >= 1450 MB continuously for 60 s:
+            HeapStickySurvivalState st = {0};
+            const char *why = NULL;
+            // 12 GB+ unaffected even at low MemAvailable or onTrimMemory(sev>=2):
+            assert(!heap_sticky_survival_step_p21(&st, false, true, 800ull, true, 500ull, 10u, &why) && !st.active);
+            // Pre-gameplay boot (frame <= 300 && !in_world) does NOT latch on MemAvailable alone:
+            assert(!heap_sticky_survival_step_p21(&st, true, false, 950ull, false, 200ull, 10u, &why) && !st.active);
+            // Gameplay at >= 1050 MB stays normal:
+            assert(!heap_sticky_survival_step_p21(&st, true, false, 1050ull, true, 500ull, 20u, &why) && !st.active);
+            // Gameplay at 926 MB (< 1050 MB, like p20 09:14:45!) latches sticky survival ONCE:
+            assert(heap_sticky_survival_step_p21(&st, true, false, 926ull, true, 500ull, 25u, &why) && st.active);
+            assert(why && strcmp(why, "MemAvailable<1050MB") == 0);
+            // Subsequent ticks while sticky return false (log-once):
+            assert(!heap_sticky_survival_step_p21(&st, true, false, 900ull, true, 510ull, 30u, &why) && st.active);
+            // MemAvailable >= 1450 MB starts 60 s hold timer; dipping below 1450 resets timer; >= 60 s releases!
+            assert(!heap_sticky_survival_step_p21(&st, true, false, 1500ull, true, 600ull, 100u, &why) && st.active);
+            assert(!heap_sticky_survival_step_p21(&st, true, false, 1500ull, true, 700ull, 159u, &why) && st.active);
+            assert(!heap_sticky_survival_step_p21(&st, true, false, 1400ull, true, 710ull, 160u, &why) && st.active); // dip resets!
+            assert(!heap_sticky_survival_step_p21(&st, true, false, 1450ull, true, 720ull, 200u, &why) && st.active);
+            assert(!heap_sticky_survival_step_p21(&st, true, false, 1450ull, true, 800ull, 259u, &why) && st.active);
+            assert(!heap_sticky_survival_step_p21(&st, true, false, 1450ull, true, 810ull, 260u, &why) && !st.active); // 60 s -> released!
+            // Direct onTrimMemory(sev>=2) latches immediately even at high MemAvailable:
+            assert(heap_sticky_survival_step_p21(&st, true, true, 1600ull, false, 100ull, 270u, &why) && st.active);
+            assert(why && strcmp(why, "onTrimMemory") == 0);
+            assert(!heap_sticky_survival_step_p21(&st, true, true, 1600ull, false, 110ull, 275u, &why) && st.active);
+
+            // (1b) Sticky survival caps: 1400 pipes, 850 progs, 32 MB vcache, 255 MB tex / 335 hp / 355 ov / 520 VRAM / 290 tgt:
+            assert(heap_sticky_pipe_keep_p21(1800, true, false) == 1800);
+            assert(heap_sticky_pipe_keep_p21(1800, true, true) == 1400);
+            assert(heap_sticky_pipe_keep_p21(1200, true, true) == 1200);
+            assert(heap_sticky_pipe_keep_p21(1800, false, true) == 1800);
+            assert(heap_sticky_prog_keep_p21(1000, true, false) == 1000);
+            assert(heap_sticky_prog_keep_p21(1000, true, true) == 850);
+            assert(heap_sticky_prog_keep_p21(800, true, true) == 800);
+            assert(heap_sticky_vc_budget_bytes_p21(48ull * MB21, true, false) == 48ull * MB21);
+            assert(heap_sticky_vc_budget_bytes_p21(48ull * MB21, true, true) == 32ull * MB21);
+            assert(heap_sticky_vc_budget_bytes_p21(24ull * MB21, true, true) == 24ull * MB21);
+
+            uint64_t b255 = heap_sticky_tex_budget_bytes_p21(b285, true, true, HEAP_MEM_PRESSURE_NONE);
+            assert(b255 == 255ull * MB21);
+            assert(heap_tex_hard_ceiling_bytes_p19(b255) == 335ull * MB21);
+            assert(heap_tex_overflow_ceiling_bytes_p20(b255) == 355ull * MB21);
+            assert(heap_tex_high_pressure_target_bytes_p19(b255) == 290ull * MB21);
+            assert(heap_tex_overflow_gpu_mem_bytes_p21(false) == 540ull * MB21); // tightened baseline 570 -> 540 MB!
+            assert(heap_tex_overflow_gpu_mem_bytes_p21(true) == 520ull * MB21);  // sticky 520 MB!
+
+            // Baseline >540 MB VRAM triggers overflow even before sticky engages; sticky triggers at >355 MB live OR >520 MB VRAM:
+            assert(!heap_tex_overflow_active_p21(360ull * MB21, b285, 535ull * MB21, HEAP_MEM_PRESSURE_NONE, false));
+            assert(heap_tex_overflow_active_p21(360ull * MB21, b285, 545ull * MB21, HEAP_MEM_PRESSURE_NONE, false));
+            assert(!heap_tex_overflow_active_p21(340ull * MB21, b255, 515ull * MB21, HEAP_MEM_PRESSURE_NONE, true));
+            assert(heap_tex_overflow_active_p21(356ull * MB21, b255, 500ull * MB21, HEAP_MEM_PRESSURE_NONE, true));
+            assert(heap_tex_overflow_active_p21(300ull * MB21, b255, 525ull * MB21, HEAP_MEM_PRESSURE_NONE, true));
+            assert(!heap_tex_overflow_active_p21(285ull * MB21, b255, 525ull * MB21, HEAP_MEM_PRESSURE_NONE, true)); // <= 290 MB target!
+
+            // Escalating from high-pressure (prev_was_overflow=false) into overflow (e.g. 09:16:03 610 MB spike)
+            // immediately bypasses high-pressure's stale 30f backoff; staying inside overflow respects 15f backoff:
+            bool p21_ov = false, p21_hc = false, p21_em = false, p21_cont = false;
+            assert(heap_tex_budget_should_evict_slice_p21(380ull * MB21, b285, 610ull * MB21, HEAP_MEM_PRESSURE_NONE, false,
+                                                          233ull * MB21, 507ull, 500ull, 506ull, 0ull, 2u, 500ull, 1u,
+                                                          false, false, &p21_ov, &p21_hc, &p21_em, &p21_cont) &&
+                   p21_ov && p21_hc && p21_em);
+            assert(!heap_tex_budget_should_evict_slice_p21(380ull * MB21, b285, 610ull * MB21, HEAP_MEM_PRESSURE_NONE, false,
+                                                           233ull * MB21, 507ull, 500ull, 506ull, 0ull, 2u, 500ull, 1u,
+                                                           true, false, &p21_ov, &p21_hc, &p21_em, &p21_cont));
+            assert(heap_tex_budget_should_evict_slice_p21(380ull * MB21, b285, 610ull * MB21, HEAP_MEM_PRESSURE_NONE, false,
+                                                          233ull * MB21, 515ull, 500ull, 514ull, 0ull, 2u, 500ull, 1u,
+                                                          true, false, &p21_ov, &p21_hc, &p21_em, &p21_cont) && p21_ov);
+            assert(heap_tex_prealloc_should_evict_p21(350ull * MB21, b255, 525ull * MB21, HEAP_MEM_PRESSURE_NONE, true,
+                                                      2ull * MB21, 507ull, 500ull, 506ull, 2u, 500ull, 1u, false,
+                                                      &p21_ov, &p21_hc, &p21_em) && p21_ov && p21_hc && p21_em);
+
+            // Periodic Scudo purge runs at < 1050 MB (or while sticky) every 45 s, and every 15 s at < 550 MB:
+            assert(!heap_scudo_periodic_purge_due_p21(60000ull, 0ull, 1100ull, false));
+            assert(heap_scudo_periodic_purge_due_p21(45000ull, 0ull, 926ull, false));
+            assert(heap_scudo_periodic_purge_due_p21(45000ull, 0ull, 1200ull, true));
+            assert(heap_scudo_periodic_purge_due_p21(15000ull, 0ull, 500ull, true));
+
+            // (2) +64 pipeline burst slack & 64/frame burst slice cap on <=8 GB (12 GB+ keeps +128 / 32):
+            assert(heap_pipe_burst_slack_p21(true) == 64);
+            assert(heap_pipe_burst_slack_p21(false) == 128);
+            assert(heap_pipe_evict_slice_cap_p21(false, true, 1464, 1400) == 32);  // at boundary -> 32/frame
+            assert(heap_pipe_evict_slice_cap_p21(false, true, 1465, 1400) == 64);  // > keep+64 burst -> 64/frame!
+            assert(heap_pipe_evict_slice_cap_p21(false, false, 1600, 1400) == 32); // 12 GB+ keeps 32/frame
+            assert(heap_pipe_evict_slice_cap_p21(true, true, 1465, 1400) == 0);    // OOM uncapped
+            bool pb21 = false, pc21 = false;
+            // Sticky keep=1400: 1464 waits for 10 s timer, 1465 fires immediately as burst!
+            assert(!heap_pipe_should_evict_slice_p21(1464, 1400, false, true, 100u, 110u, 500ull, 499ull, false, 0, &pb21, &pc21));
+            assert(heap_pipe_should_evict_slice_p21(1465, 1400, false, true, 100u, 110u, 500ull, 499ull, false, 0, &pb21, &pc21) && pb21 && !pc21);
+            // Same-frame dedup still prevents double-evicting within the same frame; next frame fires immediately:
+            assert(!heap_pipe_should_evict_slice_p21(1500, 1400, false, true, 100u, 110u, 500ull, 500ull, false, 0, &pb21, &pc21));
+            assert(heap_pipe_should_evict_slice_p21(1500, 1400, false, true, 100u, 110u, 501ull, 500ull, true, 1288, &pb21, &pc21) && pb21 && pc21);
+
+            // (3) True loading-screen frame guard (<=120 draws, <=16 passes, >=75 consecutive frames) stops menu false-trims:
+            //     Inventory/pause menu (300d/50p, 578d/180p) rejected; true loading screen (36d/2p) accepted!
+            assert(!heap_frame_is_true_loading_p21(false, false, false, 300u, 50u));  // pause menu rejected!
+            assert(!heap_frame_is_true_loading_p21(false, false, false, 578u, 180u)); // inventory menu rejected!
+            assert(!heap_frame_is_true_loading_p21(false, false, false, 121u, 2u));   // > 120 draws rejected!
+            assert(!heap_frame_is_true_loading_p21(false, false, false, 36u, 17u));   // > 16 passes rejected!
+            assert(!heap_frame_is_true_loading_p21(true, false, false, 36u, 2u));     // in world rejected!
+            assert(heap_frame_is_true_loading_p21(false, false, false, 36u, 2u));     // true loading screen!
+            uint32_t lstk = 0;
+            for (int f = 0; f < 74; f++) lstk = heap_loading_streak_step_p21(lstk, false, false, false, 36u, 2u);
+            assert(lstk == 74u);
+            assert(!heap_area_load_trim_due_p21(false, false, false, 100ull, 500ull, 400ull, 3000 * MS21, 36u, 2u, lstk, false));
+            lstk = heap_loading_streak_step_p21(lstk, false, false, false, 36u, 2u);
+            assert(lstk == 75u);
+            assert(heap_area_load_trim_due_p21(false, false, false, 100ull, 500ull, 400ull, 2500 * MS21, 36u, 2u, lstk, false));
+            // Single menu-like frame (300 draws, 50 passes) resets streak immediately to 0 and blocks area-load trim!
+            lstk = heap_loading_streak_step_p21(lstk, false, false, false, 300u, 50u);
+            assert(lstk == 0u);
+            assert(!heap_area_load_trim_due_p21(false, false, false, 100ull, 500ull, 400ull, 5000 * MS21, 300u, 50u, lstk, false));
+
+            // (4) 60-frame post-world-entry 48 MB (3-chunk) transient ring cap + sticky & WARN/CRIT:
+            bool prev_w = false;
+            uint64_t enter_f = 0;
+            // Loading (!in_world) -> 3 chunks (48 MB):
+            heap_ring_track_world_entry_p21(&prev_w, &enter_f, false, 7000ull);
+            assert(enter_f == 0ull);
+            assert(heap_ring_max_chunks_p21(true, false, 7000ull, enter_f, false, HEAP_MEM_PRESSURE_NONE, 0L, 16ull * MB21) == 3);
+            // Transition !in_world -> in_world at frame 7013 latches world_enter_frame = 7013:
+            heap_ring_track_world_entry_p21(&prev_w, &enter_f, true, 7013ull);
+            assert(enter_f == 7013ull);
+            // Frames 7013..7072 (< 60 frames after world entry) keep strict 3-chunk (48 MB) cap!
+            assert(heap_ring_max_chunks_p21(true, true, 7013ull, enter_f, false, HEAP_MEM_PRESSURE_NONE, 0L, 16ull * MB21) == 3);
+            assert(heap_ring_max_chunks_p21(true, true, 7072ull, enter_f, false, HEAP_MEM_PRESSURE_NONE, 0L, 16ull * MB21) == 3);
+            // Frame 7073 (>= 60 frames after entry): steady non-sticky non-WARN allows 4, while sticky or WARN/CRIT stays locked at 3!
+            assert(heap_ring_max_chunks_p21(true, true, 7073ull, enter_f, false, HEAP_MEM_PRESSURE_NONE, 0L, 16ull * MB21) == 4);
+            assert(heap_ring_max_chunks_p21(true, true, 7073ull, enter_f, true, HEAP_MEM_PRESSURE_NONE, 0L, 16ull * MB21) == 3);
+            assert(heap_ring_max_chunks_p21(true, true, 7073ull, enter_f, false, HEAP_MEM_PRESSURE_WARN, 0L, 16ull * MB21) == 3);
+            assert(heap_ring_max_chunks_p21(true, true, 7073ull, enter_f, false, HEAP_MEM_PRESSURE_CRIT, 0L, 16ull * MB21) == 3);
+            assert(heap_ring_max_chunks_p21(false, true, 7013ull, enter_f, true, HEAP_MEM_PRESSURE_CRIT, 0L, 64ull * MB21) == 0);
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_41.5c_t3 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma2mb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_41.5c_t3 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma2mb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m, snap_large)\n");
     return 0;
 }
