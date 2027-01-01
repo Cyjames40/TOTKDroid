@@ -449,11 +449,13 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
 #endif
         }
 #ifdef __ANDROID__
-        // p19: single post-load Scudo M_PURGE_ALL ~3 s after [synclag] on to reclaim loading-screen slabs for Game Hub.
+        // p19/p22: single post-load Scudo M_PURGE_ALL + romfs page-cache drop ~3 s after [synclag] on for Game Hub.
         if (lag > 0 && world_on_ns && !post_load_purged && now_ns >= world_on_ns &&
             now_ns - world_on_ns >= (uint64_t)ECO_CPU_LOAD_SETTLE_MS * 1000000ull) {
             post_load_purged = true;
             extern void vk_purge_scudo(const char *reason, bool immediate);
+            extern void fs_romfs_drop_page_cache(void);
+            fs_romfs_drop_page_cache();
             vk_purge_scudo("post-load", true);
         }
 #endif
@@ -476,7 +478,9 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
 #ifdef __ANDROID__
                 extern void vk_malloc_purge_request(bool immediate);
                 extern void vk_note_post_load_ring_trim(void);
+                extern void fs_romfs_drop_page_cache(void);
                 vk_note_post_load_ring_trim();
+                fs_romfs_drop_page_cache();
                 plat_adpf_notify_workload(true, true, true, "world-enter");
                 vk_malloc_purge_request(true);
 #endif

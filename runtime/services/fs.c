@@ -13,6 +13,9 @@
 #include "../hle.h"
 #include "../ipc.h"
 #include "../romfs_build.h"
+#ifdef __ANDROID__
+#include "../nvn/vulkan/heap_vb_policy.h"
+#endif
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
@@ -21,6 +24,49 @@
 
 const char *g_save_dir = "save";
 static int romfs_fd = -1;
+
+#ifdef __ANDROID__
+// p22: Drop clean romfs.bin OS page cache on <= 8 GB Android after every >= 32 MB of cumulative reads (>= 2 s gap)
+// and on area-load / post-load / sticky-survival transitions so 576+ MB of redundant compressed archive pages do not
+// flood Linux's file LRU and accelerate Android 16 PSI kills of Samsung Game Hub. Opt-out: LARECOMP_ROMFS_DROP_CACHE=0.
+static int romfs_drop_on = -1;
+static uint64_t romfs_drop_pending_bytes;
+static uint64_t romfs_drop_last_ns;
+static int romfs_drop_logged;
+
+static bool romfs_drop_enabled(void) {
+    int v = __atomic_load_n(&romfs_drop_on, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        extern bool vk_tight_ram_8gb(void);
+        v = heap_romfs_drop_cache_env_on_p22(vk_tight_ram_8gb(), getenv("LARECOMP_ROMFS_DROP_CACHE")) ? 1 : 0;
+        __atomic_store_n(&romfs_drop_on, v, __ATOMIC_RELEASE);
+    }
+    return v != 0;
+}
+
+static void romfs_drop_fd_now(int fd, uint64_t now_ns) {
+    if (fd < 0) return;
+#ifdef POSIX_FADV_DONTNEED
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    __atomic_store_n(&romfs_drop_pending_bytes, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&romfs_drop_last_ns, now_ns ? now_ns : 1ull, __ATOMIC_RELEASE);
+    if (!__atomic_exchange_n(&romfs_drop_logged, 1, __ATOMIC_RELAXED))
+        LOG("[fs] romfs page-cache drop enabled on <=8GB (POSIX_FADV_DONTNEED every 32 MB / load transitions)\n");
+}
+
+void fs_romfs_drop_page_cache(void) {
+    if (!romfs_drop_enabled()) return;
+    int fd = __atomic_load_n(&romfs_fd, __ATOMIC_ACQUIRE);
+    if (fd < 0) return;
+    uint64_t now_ns = plat_now_ns();
+    if (!heap_romfs_drop_due_p22(true, 0ull, now_ns, __atomic_load_n(&romfs_drop_last_ns, __ATOMIC_ACQUIRE), true))
+        return;
+    romfs_drop_fd_now(fd, now_ns);
+}
+#else
+void fs_romfs_drop_page_cache(void) {}
+#endif
 
 // The app's own reads of the game's RomFS (fs_romfs_read: the touch controls' icons, on the thread that draws the
 // overlay) against the game's thread making the index (rom_index, at the first open) or dropping it (a reboot): the
@@ -173,8 +219,12 @@ RT_ON_RESET(fs_reset) {
     image_reset(&img_dlc);
     if (aoc_fd >= 0) close(aoc_fd);
     aoc_fd = -1;
-    if (romfs_fd >= 0) close(romfs_fd);
-    romfs_fd = -1;  // (romfs_virt stays: the same files next boot)
+    int old_fd = __atomic_exchange_n(&romfs_fd, -1, __ATOMIC_ACQ_REL);
+    if (old_fd >= 0) close(old_fd);  // (romfs_virt stays: the same files next boot)
+#ifdef __ANDROID__
+    __atomic_store_n(&romfs_drop_pending_bytes, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&romfs_drop_last_ns, 0ull, __ATOMIC_RELAXED);
+#endif
     g_save_dir = "save";
 }
 
@@ -680,6 +730,20 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         plat_write_prepare(b->addr, size);  // (pread into pages write tracking made read-only: EFAULT)
         ssize_t n = romfs_read(st->fd, (uint8_t *)(uintptr_t)b->addr, size, off);
         if (n < 0) LOG("[fs] storage read failed at %llx: %s\n", off, strerror(errno));
+#ifdef __ANDROID__
+        if (n > 0 && st->fd >= 0 && !st->plain && !R->dlc && romfs_drop_enabled()) {
+            uint64_t pend = __atomic_add_fetch(&romfs_drop_pending_bytes, (uint64_t)n, __ATOMIC_RELAXED);
+            if (pend >= (uint64_t)HEAP_ROMFS_DROP_BYTES_P22) {
+                uint64_t now_ns = plat_now_ns();
+                uint64_t last_ns = __atomic_load_n(&romfs_drop_last_ns, __ATOMIC_ACQUIRE);
+                if (heap_romfs_drop_due_p22(true, pend, now_ns, last_ns, false) &&
+                    __atomic_compare_exchange_n(&romfs_drop_last_ns, &last_ns, now_ns ? now_ns : 1ull,
+                                                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    romfs_drop_fd_now(st->fd, now_ns);
+                }
+            }
+        }
+#endif
         if (st->plain || R->dlc) break;
         {
             const char *path = romfs_file_at(off);
@@ -718,7 +782,7 @@ static Service *open_romfs_storage(void) {
                 romfs_virtual_size(romfs_virt) / 1e9, (unsigned long long)ms);
         }
         pthread_mutex_lock(&rom_ui_lock);
-        romfs_fd = VIRT_FD;
+        __atomic_store_n(&romfs_fd, VIRT_FD, __ATOMIC_RELEASE);
         R = &img_game;
         rom_index(romfs_fd);
         __atomic_store_n(&rom_gen, ++rom_gens, __ATOMIC_RELEASE);
@@ -728,9 +792,10 @@ static Service *open_romfs_storage(void) {
         char path[1024];
         if (link_file) snprintf(path, sizeof path, "%s", g_romfs_link);  // the player's romfs.bin, in place
         else snprintf(path, sizeof path, "%s.bin", g_romfs_dir);  // extracted/romfs.bin
-        romfs_fd = open(path, O_RDONLY);
+        int opened_fd = open(path, O_RDONLY);
         if (link_file) LOG("[fs] game data from %s in place\n", path);
-        if (romfs_fd < 0) FATAL("cannot open %s (set up the game files on the start screen)\n", path);
+        if (opened_fd < 0) FATAL("cannot open %s (set up the game files on the start screen)\n", path);
+        __atomic_store_n(&romfs_fd, opened_fd, __ATOMIC_RELEASE);
         char why[128];
         if (!romfs_image_ok(path, why, sizeof why))  // (else the game's SDK aborts on it with an svcBreak, nothing said)
             FATAL("The game data (romfs.bin) is incomplete or damaged: %s. Set up the game files again (Settings > Files > "

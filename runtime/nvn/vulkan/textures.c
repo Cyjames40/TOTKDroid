@@ -932,30 +932,33 @@ VkFormat vk_view_format(NvnTexture *t, VkFormat vf) {
 static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t rs_group, uint32_t tw, uint32_t th,
                                 uint32_t levels, uint32_t samples) {
     // Low RAM (exec.c vk_low_ram, or LARECOMP_HALF_TEXTURES=1 / 0): skip mip 0 on compressed color textures
-    // (>= LARECOMP_HALF_TEX_MIN_DIM, default 256; 0 disables halving). BC5 / BC4 / RG8 / SNORM normal & terrain
-    // height/splat maps stay at full mip 0 up to 512 px (max(w, h) <= 512) while 1024+ halve cleanly for 1X VRAM headroom.
+    // (>= LARECOMP_HALF_TEX_MIN_DIM, default 256; 0 disables halving). p22: on <= 8 GB tight RAM, BC5 / BC4 / RG8 /
+    // SNORM normal & terrain maps stay full only up to 128 px (512 px on 12 GB+, LARECOMP_HALF_TEX_NRM_MAX_DIM) so
+    // 256/512 normal maps with mip chains halve cleanly (75% normal-map VRAM savings) while <= 128 px normals stay full.
     static int half = -1;
     static uint32_t min_dim = HEAP_HALF_TEX_MIN_DIM_DEFAULT;
+    static uint32_t nrm_max_dim = HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM;
     if (half < 0) {
         extern bool vk_low_ram(void);
         const char *e = getenv("LARECOMP_HALF_TEXTURES");
         half = e ? atoi(e) != 0 : vk_low_ram();
         min_dim = heap_half_tex_min_dim(getenv("LARECOMP_HALF_TEX_MIN_DIM"));
+        nrm_max_dim = heap_half_tex_normal_max_dim_p22(vk_tight_ram_8gb(), getenv("LARECOMP_HALF_TEX_NRM_MAX_DIM"));
         if (half) {
             if (min_dim > 0) {
                 LOG("[vk] textures from their second level (half size): low RAM\n");
                 LOG("[vk] half-size mip skip threshold: >= %u px (normal maps <= %u kept full, LARECOMP_HALF_TEX_MIN_DIM)\n",
-                    min_dim, (unsigned)HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM);
+                    min_dim, nrm_max_dim);
             } else {
                 LOG("[vk] half-size mip skip threshold: >= 0 px (disabled, normal maps <= %u kept full, LARECOMP_HALF_TEX_MIN_DIM)\n",
-                    (unsigned)HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM);
+                    nrm_max_dim);
             }
         }
     }
     bool depthfmt = renderer_format_is_depth(t->format);
     bool compressed = t->layout.fmt && t->layout.fmt->bw > 1;
-    return heap_tex_should_half_skip(half != 0, min_dim, t->format, compressed, depthfmt, rs_group, t->flags,
-                                     type == VK_IMAGE_TYPE_2D, samples, levels, t->layout.levels, tw, th)
+    return heap_tex_should_half_skip_p22(half != 0, min_dim, nrm_max_dim, t->format, compressed, depthfmt, rs_group,
+                                         t->flags, type == VK_IMAGE_TYPE_2D, samples, levels, t->layout.levels, tw, th)
                ? 1
                : 0;
 }
@@ -1891,7 +1894,7 @@ static uint64_t tex_effective_budget(void) {
     uint64_t base = heap_tex_budget_bytes(tight, g_tex_bud_env);
     if (!base) return 0ull;
     int pressure = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight, vk_low_ram());
-    return heap_sticky_tex_budget_bytes_p21(base, tight, vk_os_trim_sticky(), pressure);
+    return heap_sticky_tex_budget_bytes_p22(base, tight, vk_os_trim_sticky(), pressure);
 }
 
 static uint64_t tex_effective_live_bytes(void) {
@@ -2119,13 +2122,13 @@ void vk_textures_evict_prealloc(uint64_t req_bytes) {
     uint64_t gpu_mem = vk_gpu_mem_bytes_cached();
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
     bool overflow_cap = false, hard_cap = false, emerg = false;
-    if (!heap_tex_prealloc_should_evict_p21(tex_effective_live_bytes(), budget, gpu_mem, mem_p, sticky, req_bytes,
+    if (!heap_tex_prealloc_should_evict_p22(tex_effective_live_bytes(), budget, gpu_mem, mem_p, sticky, req_bytes,
                                             vk_frame_counter(), g_tex_evict_last_frame, g_tex_evict_slice_frame,
                                             g_tex_evict_low_yield_streak, g_tex_hard_cap_last_frame,
                                             g_tex_hard_cap_low_yield_streak, g_tex_hard_cap_was_overflow,
                                             &overflow_cap, &hard_cap, &emerg))
         return;
-    uint64_t stop_target = hard_cap ? heap_tex_high_pressure_target_bytes_p19(budget)
+    uint64_t stop_target = hard_cap ? heap_tex_high_pressure_target_bytes_p22(budget, sticky)
                                     : heap_tex_evict_low_water_bytes(budget);
     tex_evict_to_target(budget, stop_target,
                         heap_tex_evict_idle_frames(g_tex_idle_env), overflow_cap, hard_cap, emerg, false,
@@ -2438,7 +2441,8 @@ void vk_textures_evict(void) {
     if (g_nlive <= 0) return;
 
     bool tight = vk_tight_ram_8gb();
-    uint64_t stale_rt_idle = heap_stale_rt_idle_frames(tight, g_tex_stale_rt_env);
+    bool sticky = vk_os_trim_sticky();
+    uint64_t stale_rt_idle = heap_stale_rt_idle_frames_p22(tight, sticky, g_tex_stale_rt_env);
     uint64_t budget = tex_effective_budget();
     uint64_t now = vk_frame_counter();
     uint64_t eff_live = tex_effective_live_bytes();
@@ -2482,8 +2486,10 @@ void vk_textures_evict(void) {
         }
     }
 
-    // Pass 1b: Quiet stale menu/map/scope render-target trimmer (capped to 16 RTs/frame in p13 to avoid Map/Scope exit bursts).
-    if (stale_rt_idle && (!g_stale_rt_last_frame || now < g_stale_rt_last_frame || now - g_stale_rt_last_frame >= 30)) {
+    // Pass 1b: Quiet stale menu/map/scope render-target trimmer (capped to 16 RTs/frame in p13 to avoid Map/Scope exit bursts;
+    // p22: polls every 15f with 30f idle floor while sticky so orphaned 79-95 MB RTs clear twice as fast).
+    uint64_t stale_rt_poll = sticky ? 15ull : 30ull;
+    if (stale_rt_idle && (!g_stale_rt_last_frame || now < g_stale_rt_last_frame || now - g_stale_rt_last_frame >= stale_rt_poll)) {
         g_stale_rt_last_frame = now ? now : 1;
         int evicted_rt = 0;
         uint64_t freed_rt = 0;
@@ -2524,22 +2530,21 @@ void vk_textures_evict(void) {
     }
     bool overflow_cap = false, hard_cap = false, emergency = false, continue_drain = false;
     extern bool vk_low_ram(void);
-    bool sticky = vk_os_trim_sticky();
     uint64_t gpu_mem = vk_gpu_mem_bytes_cached();
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight, vk_low_ram());
     uint64_t menu_exit = __atomic_load_n(&g_tex_menu_exit_frame, __ATOMIC_ACQUIRE);
-    if (heap_tex_budget_should_evict_slice_p21(eff_live, budget, gpu_mem, mem_p, sticky, target, now,
+    if (heap_tex_budget_should_evict_slice_p22(eff_live, budget, gpu_mem, mem_p, sticky, target, now,
                                                g_tex_evict_last_frame, g_tex_evict_slice_frame, menu_exit,
                                                g_tex_evict_low_yield_streak, g_tex_hard_cap_last_frame,
                                                g_tex_hard_cap_low_yield_streak, g_tex_hard_cap_was_overflow,
                                                g_tex_evict_draining, &overflow_cap, &hard_cap, &emergency,
                                                &continue_drain)) {
         g_tex_proactive_draining = false;
-        uint64_t stop_target = hard_cap ? heap_tex_high_pressure_target_bytes_p19(budget) : target;
+        uint64_t stop_target = hard_cap ? heap_tex_high_pressure_target_bytes_p22(budget, sticky) : target;
         tex_evict_to_target(budget, stop_target, heap_tex_evict_idle_frames(g_tex_idle_env), overflow_cap, hard_cap,
                             emergency, false, continue_drain, (uint64_t)HEAP_TEX_OVERFLOW_IDLE_FRAMES_P20,
-                            overflow_cap ? (sticky ? "overflow >+100MB/520MB" : "overflow >+100MB/540MB")
-                            : hard_cap ? (sticky ? "high-pressure >+80MB/520MB" : "high-pressure >+80MB/540MB")
+                            overflow_cap ? (sticky ? "overflow >+100MB/460MB" : "overflow >+100MB/540MB")
+                            : hard_cap ? (sticky ? "high-pressure >+80MB/460MB" : "high-pressure >+80MB/540MB")
                             : emergency ? "emergency >+16MB" : "cooldown");
         return;
     }

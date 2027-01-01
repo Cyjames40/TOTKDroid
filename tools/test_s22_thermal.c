@@ -3602,8 +3602,127 @@ int main(void) {
             assert(heap_ring_max_chunks_p21(true, true, 7073ull, enter_f, false, HEAP_MEM_PRESSURE_CRIT, 0L, 16ull * MB21) == 3);
             assert(heap_ring_max_chunks_p21(false, true, 7013ull, enter_f, true, HEAP_MEM_PRESSURE_CRIT, 0L, 64ull * MB21) == 0);
         }
+
+        // ---- p22 pass: (1) Lower normal-map full-res ceiling 512 -> 128 px on <=8 GB tight RAM (12 GB+ keeps 512,
+        //                LARECOMP_HALF_TEX_NRM_MAX_DIM override; 256/512 normal maps with mip chains halve 75% VRAM while
+        //                <=128 px normals, non-mipmapped, UI/font, and RTs stay full-res),
+        //                (2) Clean romfs.bin OS page-cache drop every >=32 MB / >=2 s and on area-load/post-load/sticky
+        //                (LARECOMP_ROMFS_DROP_CACHE=0 opt-out),
+        //                (3) Tightened sticky <=8 GB survival caps: 1150 pipes (+64 burst slack), 700 progs, 24 MB vcache,
+        //                220 MB tex (300 hp / 320 live or 460 MB VRAM overflow / 250 target, p20 60f/32-tex/24MB/15f),
+        //                and 30f stale RT trim while sticky ----
+        {
+            const uint64_t MB22 = 1ull << 20;
+            const uint64_t S22 = 1000000000ull;
+            const uint64_t b285 = 285ull * MB22;
+
+            // (1) Normal-map full-res ceiling: 128 px on <=8 GB, 512 px on 12 GB+, LARECOMP_HALF_TEX_NRM_MAX_DIM override:
+            assert(heap_half_tex_normal_max_dim_p22(true, NULL) == 128u);
+            assert(heap_half_tex_normal_max_dim_p22(true, "") == 128u);
+            assert(heap_half_tex_normal_max_dim_p22(true, "abc") == 128u);
+            assert(heap_half_tex_normal_max_dim_p22(false, NULL) == 512u);
+            assert(heap_half_tex_normal_max_dim_p22(false, "") == 512u);
+            assert(heap_half_tex_normal_max_dim_p22(true, "512") == 512u);
+            assert(heap_half_tex_normal_max_dim_p22(true, "256") == 256u);
+            assert(heap_half_tex_normal_max_dim_p22(true, "0") == 0u);
+            assert(heap_half_tex_normal_max_dim_p22(true, "99999") == 16384u);
+
+            // On <=8 GB (nrm_max=128): 256x256 and 512x512 BC5/BC4 mipmapped normal maps halve cleanly (75% VRAM cut);
+            // 128x128 normal maps, non-mipmapped (levels=1), render targets (rs_group=1), and uncompressed UI stay full!
+            uint32_t nrm_8gb = heap_half_tex_normal_max_dim_p22(true, NULL);
+            uint32_t nrm_12gb = heap_half_tex_normal_max_dim_p22(false, NULL);
+            assert(heap_tex_should_half_skip_p22(true, 256u, nrm_8gb, 0x4Cu, true, false, 0u, 0u, true, 1u, 6u, 6u, 256u, 256u));   // 256 BC5_SNORM halved!
+            assert(heap_tex_should_half_skip_p22(true, 256u, nrm_8gb, 0x4Bu, true, false, 0u, 0u, true, 1u, 8u, 8u, 512u, 512u));   // 512 BC5_UNORM halved!
+            assert(heap_tex_should_half_skip_p22(true, 256u, nrm_8gb, 0x49u, true, false, 0u, 0u, true, 1u, 8u, 8u, 512u, 512u));   // 512 BC4_UNORM halved!
+            assert(!heap_tex_should_half_skip_p22(true, 256u, nrm_8gb, 0x4Cu, true, false, 0u, 0u, true, 1u, 6u, 6u, 128u, 128u));  // <=128 normal kept full!
+            assert(!heap_tex_should_half_skip_p22(true, 128u, nrm_8gb, 0x4Cu, true, false, 0u, 0u, true, 1u, 6u, 6u, 128u, 128u));  // <=128 normal kept full even if min_dim=128!
+            assert(!heap_tex_should_half_skip_p22(true, 256u, nrm_8gb, 0x4Cu, true, false, 0u, 0u, true, 1u, 1u, 1u, 512u, 512u));  // non-mipmapped untouched!
+            assert(!heap_tex_should_half_skip_p22(true, 256u, nrm_8gb, 0x4Cu, false, false, 0u, 0u, true, 1u, 6u, 6u, 512u, 512u)); // uncompressed UI/font untouched!
+            assert(!heap_tex_should_half_skip_p22(true, 256u, nrm_8gb, 0x4Cu, true, false, 1u, 0u, true, 1u, 6u, 6u, 512u, 512u));  // render target untouched!
+            // On 12 GB+ (nrm_max=512): 256/512 normal maps still stay full, 1024 halves:
+            assert(!heap_tex_should_half_skip_p22(true, 256u, nrm_12gb, 0x4Cu, true, false, 0u, 0u, true, 1u, 8u, 8u, 512u, 512u));
+            assert(heap_tex_should_half_skip_p22(true, 256u, nrm_12gb, 0x4Cu, true, false, 0u, 0u, true, 1u, 9u, 9u, 1024u, 1024u));
+
+            // (2) Clean romfs.bin OS page-cache drop cadence (>= 32 MB cumulative reads & >= 2 s rate limit; force on load/sticky):
+            assert(heap_romfs_drop_cache_env_on_p22(true, NULL));
+            assert(!heap_romfs_drop_cache_env_on_p22(false, NULL));
+            assert(!heap_romfs_drop_cache_env_on_p22(true, "0"));
+            assert(heap_romfs_drop_cache_env_on_p22(false, "1"));
+            assert(!heap_romfs_drop_due_p22(false, 64ull * MB22, 10ull * S22, 0ull, false));
+            assert(!heap_romfs_drop_due_p22(false, 0ull, 10ull * S22, 0ull, true));
+            assert(!heap_romfs_drop_due_p22(true, 31ull * MB22, 10ull * S22, 0ull, false));              // < 32 MB -> wait
+            assert(heap_romfs_drop_due_p22(true, 32ull * MB22, 10ull * S22, 0ull, false));               // >= 32 MB first drop -> fire!
+            assert(!heap_romfs_drop_due_p22(true, 40ull * MB22, 11ull * S22 + 999999999ull, 10ull * S22, false)); // < 2 s gap -> rate-limited!
+            assert(heap_romfs_drop_due_p22(true, 32ull * MB22, 12ull * S22, 10ull * S22, false));        // >= 2 s gap -> fire!
+            assert(heap_romfs_drop_due_p22(true, 0ull, 10ull * S22 + 500000000ull, 10ull * S22, true));  // area-load/post-load/sticky force -> immediate!
+
+            // (3) Tightened sticky <=8 GB survival caps: 1150 pipes (+64 burst), 700 progs, 24 MB vcache,
+            //     220 MB tex (300 hp / 320 live or 460 MB VRAM overflow / 250 target), and 30f stale RT trim:
+            assert(heap_sticky_pipe_keep_p22(1800, true, false) == 1800);
+            assert(heap_sticky_pipe_keep_p22(1800, true, true) == 1150);
+            assert(heap_sticky_pipe_keep_p22(1000, true, true) == 1000);
+            assert(heap_sticky_pipe_keep_p22(1800, false, true) == 1800);
+            assert(heap_pipe_mem_trim_target_p22(1800, 2, true) == 1150);
+            assert(heap_pipe_mem_trim_target_p22(1800, 2, false) == 1400);
+            bool pb22 = false, pc22 = false;
+            // Sticky keep=1150 with +64 burst slack: 1214 waits for 10 s timer, 1215 fires immediately at 64/frame!
+            assert(!heap_pipe_should_evict_slice_p21(1214, 1150, false, true, 100u, 110u, 500ull, 499ull, false, 0, &pb22, &pc22));
+            assert(heap_pipe_should_evict_slice_p21(1215, 1150, false, true, 100u, 110u, 500ull, 499ull, false, 0, &pb22, &pc22) && pb22);
+            assert(heap_pipe_evict_slice_cap_p21(false, true, 1215, 1150) == 64);
+
+            assert(heap_sticky_prog_keep_p22(1000, true, false) == 1000);
+            assert(heap_sticky_prog_keep_p22(1000, true, true) == 700);
+            assert(heap_sticky_prog_keep_p22(650, true, true) == 650);
+            assert(heap_sticky_vc_budget_bytes_p22(48ull * MB22, true, false) == 48ull * MB22);
+            assert(heap_sticky_vc_budget_bytes_p22(48ull * MB22, true, true) == 24ull * MB22);
+            assert(heap_sticky_vc_budget_bytes_p22(16ull * MB22, true, true) == 16ull * MB22);
+
+            uint64_t b220 = heap_sticky_tex_budget_bytes_p22(b285, true, true, HEAP_MEM_PRESSURE_NONE);
+            assert(b220 == 220ull * MB22);
+            assert(heap_tex_hard_ceiling_bytes_p19(b220) == 300ull * MB22);
+            assert(heap_tex_overflow_ceiling_bytes_p20(b220) == 320ull * MB22);
+            assert(heap_tex_high_pressure_target_bytes_p22(b220, true) == 250ull * MB22);
+            assert(heap_tex_high_pressure_target_bytes_p22(b285, false) == 320ull * MB22);
+            assert(heap_tex_overflow_gpu_mem_bytes_p22(false) == 540ull * MB22);
+            assert(heap_tex_overflow_gpu_mem_bytes_p22(true) == 460ull * MB22);
+
+            // Sticky triggers high-pressure >300 MB and overflow >320 MB live OR >460 MB VRAM (stopping at 250 MB):
+            assert(!heap_tex_high_pressure_active_p22(300ull * MB22, b220, 455ull * MB22, HEAP_MEM_PRESSURE_NONE, true));
+            assert(heap_tex_high_pressure_active_p22(301ull * MB22, b220, 455ull * MB22, HEAP_MEM_PRESSURE_NONE, true));
+            assert(!heap_tex_overflow_active_p22(320ull * MB22, b220, 460ull * MB22, HEAP_MEM_PRESSURE_NONE, true));
+            assert(heap_tex_overflow_active_p22(321ull * MB22, b220, 440ull * MB22, HEAP_MEM_PRESSURE_NONE, true));
+            assert(heap_tex_overflow_active_p22(251ull * MB22, b220, 461ull * MB22, HEAP_MEM_PRESSURE_NONE, true));
+            assert(!heap_tex_overflow_active_p22(250ull * MB22, b220, 470ull * MB22, HEAP_MEM_PRESSURE_NONE, true)); // <= 250 MB stop target!
+
+            // Preserves p20's smooth 60f overflow idle / 32-tex / 24 MB slice / 15f backoff + p21 escalation bypass:
+            bool p22_ov = false, p22_hc = false, p22_em = false, p22_cont = false;
+            assert(heap_tex_min_idle_p20(150ull, true, true, true, false, 60ull) == 60ull);
+            int p22_cnt = 0; uint64_t p22_bytes = 0;
+            heap_tex_evict_slice_limits_p20(true, true, true, false, &p22_cnt, &p22_bytes);
+            assert(p22_cnt == 32 && p22_bytes == 24ull * MB22);
+            assert(heap_tex_budget_should_evict_slice_p22(325ull * MB22, b220, 470ull * MB22, HEAP_MEM_PRESSURE_NONE, true,
+                                                          180ull * MB22, 507ull, 500ull, 506ull, 0ull, 2u, 500ull, 1u,
+                                                          false, false, &p22_ov, &p22_hc, &p22_em, &p22_cont) &&
+                   p22_ov && p22_hc && p22_em);
+            assert(!heap_tex_budget_should_evict_slice_p22(325ull * MB22, b220, 470ull * MB22, HEAP_MEM_PRESSURE_NONE, true,
+                                                           180ull * MB22, 514ull, 500ull, 513ull, 0ull, 2u, 500ull, 1u,
+                                                           true, false, &p22_ov, &p22_hc, &p22_em, &p22_cont));
+            assert(heap_tex_budget_should_evict_slice_p22(325ull * MB22, b220, 470ull * MB22, HEAP_MEM_PRESSURE_NONE, true,
+                                                          180ull * MB22, 515ull, 500ull, 514ull, 0ull, 2u, 500ull, 1u,
+                                                          true, false, &p22_ov, &p22_hc, &p22_em, &p22_cont) && p22_ov);
+            assert(heap_tex_prealloc_should_evict_p22(319ull * MB22, b220, 465ull * MB22, HEAP_MEM_PRESSURE_NONE, true,
+                                                      2ull * MB22, 507ull, 500ull, 506ull, 2u, 500ull, 1u, false,
+                                                      &p22_ov, &p22_hc, &p22_em) && p22_ov && p22_hc && p22_em);
+
+            // Stale RT trim drops from 60f -> 30f while sticky on <=8 GB (12 GB+ stays 0; env override wins):
+            assert(heap_stale_rt_idle_frames_p22(true, false, NULL) == 60ull);
+            assert(heap_stale_rt_idle_frames_p22(true, true, NULL) == 30ull);
+            assert(heap_stale_rt_idle_frames_p22(false, true, NULL) == 0ull);
+            assert(heap_stale_rt_idle_frames_p22(true, true, "90") == 90ull);
+            assert(heap_stale_rt_idle_frames_p22(true, true, "0") == 0ull);
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_41.5c_t3 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma2mb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_41.5c_t3 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma2mb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m + p22_nrm128_romfs32m2s_sticky_1150_700_24m_220m_460m_250t_rt30f, snap_large)\n");
     return 0;
 }

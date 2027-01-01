@@ -1744,9 +1744,17 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         vk_textures_reload_trim();
         vk_snaps_trim_idle(done_r, true);
         vc_trim_idle(done_r, renderer_present_count(), 120ull, 0ull);
+#ifdef __ANDROID__
+        extern void fs_romfs_drop_page_cache(void);
+        fs_romfs_drop_page_cache();
+#endif
     } else if (post_load_ring_trim) {
         uint64_t done_p = vk_completed_seq();
         ring_trim_idle(done_p, renderer_present_count() + 1000000ull);  // p19: drop loading ring to steady keep=2 on world entry
+#ifdef __ANDROID__
+        extern void fs_romfs_drop_page_cache(void);
+        fs_romfs_drop_page_cache();
+#endif
     }
     if (mem_trim_sev > 0) {
         uint64_t done_m = vk_completed_seq();
@@ -1757,10 +1765,16 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         vc_trim_idle(done_m, now_m,
                      mem_trim_sev >= 2 ? (uint64_t)HEAP_VC_TRIM_IDLE_CRIT_FRAMES : (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
                      mem_trim_sev >= 2 ? (uint64_t)HEAP_VC_TRIM_CRIT_TARGET_BYTES : (vc_budget() / 2ull));
-        if (mem_trim_sev >= 2)
-            pipe_trim_target_override = (int)HEAP_PIPE_TRIM_TARGET_P20;
+        if (mem_trim_sev >= 2) {
+            if (vk_tight_ram_8gb()) atomic_store_explicit(&g_os_trim_sticky, true, memory_order_release);
+            pipe_trim_target_override = vk_tight_ram_8gb() ? (int)HEAP_STICKY_PIPE_KEEP_P22 : (int)HEAP_PIPE_TRIM_TARGET_P20;
+        }
         bool more_mt = vk_textures_mem_trim(mem_trim_sev);
         atomic_store_explicit(&g_mem_trim_tex_active, more_mt, memory_order_release);
+#ifdef __ANDROID__
+        extern void fs_romfs_drop_page_cache(void);
+        if (mem_trim_sev >= 2) fs_romfs_drop_page_cache();
+#endif
         vk_purge_scudo("trim-memory", true);
     }
     vk_collect_dead();
@@ -1782,7 +1796,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                                                                 g_exec_s, &sticky_reason);
             atomic_store_explicit(&g_os_trim_sticky, g_sticky_state.active, memory_order_release);
             if (sticky_entered) {
-                LOG("[vk] sticky <=8GB survival caps engaged (reason=%s, MemAvailable=%llu MB): pipes<=1400, progs<=850, vcache<=32MB, tex<=255MB/520MB, ring<=48MB\n",
+                LOG("[vk] sticky <=8GB survival caps engaged (reason=%s, MemAvailable=%llu MB): pipes<=1150, progs<=700, vcache<=24MB, tex<=220MB/460MB, rt30f, ring<=48MB\n",
                     sticky_reason ? sticky_reason : "MemAvailable<1050MB", (unsigned long long)avail_mb_hk);
                 if (!mem_trim_sev) {
                     uint64_t done_s = vk_completed_seq();
@@ -1791,8 +1805,12 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                     ring_trim_idle(done_s, now_s + 1000000ull);
                     vk_snaps_trim_pressure(done_s, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
                     vc_trim_idle(done_s, now_s, (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
-                                 (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P21 << 20);
-                    pipe_trim_target_override = (int)HEAP_STICKY_PIPE_KEEP_P21;
+                                 (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P22 << 20);
+                    pipe_trim_target_override = (int)HEAP_STICKY_PIPE_KEEP_P22;
+#ifdef __ANDROID__
+                    extern void fs_romfs_drop_page_cache(void);
+                    fs_romfs_drop_page_cache();
+#endif
                     vk_purge_scudo("sticky-survival", true);
                 }
             }
@@ -1805,6 +1823,10 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                 ring_trim_idle(done_l, renderer_present_count() + 1000000ull);
                 vk_snaps_trim_idle(done_l, true);
                 vc_trim_idle(done_l, renderer_present_count(), 30ull, 0ull);
+#ifdef __ANDROID__
+                extern void fs_romfs_drop_page_cache(void);
+                fs_romfs_drop_page_cache();
+#endif
             }
             if (!vk_textures_area_load_trim_slice()) {
                 atomic_store_explicit(&g_area_load_trim_active, false, memory_order_release);
@@ -1835,7 +1857,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
             } else if (vk_os_trim_sticky()) {
                 vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
                 vc_trim_idle(done_hk, renderer_present_count(), (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
-                             (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P21 << 20);
+                             (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P22 << 20);
             } else if (vk_snaps_bytes() > (uint64_t)HEAP_SNAP_BYTES_PRESSURE_CAP) {
                 vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
             } else {
@@ -6978,12 +7000,12 @@ static void pipe_evict(void) {
     bool tight8 = vk_tight_ram_8gb();
     bool sticky = vk_os_trim_sticky();
     int keep = pipe_keep();
-    keep = heap_sticky_pipe_keep_p21(keep, tight8, sticky);
+    keep = heap_sticky_pipe_keep_p22(keep, tight8, sticky);
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight8, vk_low_ram());
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     bool mem_trim_pipe = false;
     if (pipe_trim_target_override > 0 && keep > 0) {
-        int t = heap_pipe_mem_trim_target_p20(keep, 2);
+        int t = heap_pipe_mem_trim_target_p22(keep, 2, tight8);
         if (t <= keep) { keep = t; mem_trim_pipe = true; }
     }
     bool oom = atomic_exchange(&pipe_oom, 0) != 0;  // (out of memory: now, uncapped, down to 3/4 of live)
@@ -7212,7 +7234,7 @@ static void prog_evict(void) {
     static uint32_t next;
     bool tight8 = vk_tight_ram_8gb();
     int keep = prog_keep(), live = atomic_load(&live_programs);
-    keep = heap_sticky_prog_keep_p21(keep, tight8, vk_os_trim_sticky());
+    keep = heap_sticky_prog_keep_p22(keep, tight8, vk_os_trim_sticky());
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight8, vk_low_ram());
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     if (keep <= 0 || g_exec_s < next || live <= keep) return;
@@ -12107,7 +12129,7 @@ static uint64_t vc_budget(void) {
                                              e ? atol(e) : 0L);
         LOG("[vk] buffer cache: up to %llu MB on the GPU\n", (unsigned long long)(vc_budget_val >> 20));
     }
-    return heap_sticky_vc_budget_bytes_p21(vc_budget_val, vk_tight_ram_8gb(), vk_os_trim_sticky());
+    return heap_sticky_vc_budget_bytes_p22(vc_budget_val, vk_tight_ram_8gb(), vk_os_trim_sticky());
 }
 #define VC_BUDGET vc_budget()
 // (frame: the presented frame it was last drawn from. An entry drawn from in this frame or the last isn't evicted: with

@@ -5202,3 +5202,229 @@ static inline int heap_ring_max_chunks_p21(bool tight_ram, bool in_world, uint64
         return (int)HEAP_RING_MAX_CHUNKS_LOAD_TIGHT;  // 3 chunks = 48 MB!
     return (int)HEAP_RING_MAX_CHUNKS_WORLD_STEADY_P21;
 }
+
+// ================================================================== p22: Targeted pass for Samsung Game Hub survival
+// endurance on 8 GB S22 (7220 MB, Android 16 API 36, GPU-Mem-On, RAM Plus Off) during Hyrule Field horse-sprinting
+// and autosaves while preserving 26-30 fps frame pacing:
+//   (1) Lower full-res normal-map exemption ceiling from 512 -> 128 px on <= 8 GB tight RAM (overridable via
+//       LARECOMP_HALF_TEX_NRM_MAX_DIM; 12 GB+ keeps 512 px) so 256/512 normal maps with mip chains skip mip 0
+//       (75% normal-map VRAM cut) while keeping <= 128 px normals, non-mipmapped, UI/font, and RTs untouched.
+//   (2) Drop clean romfs.bin OS page cache on <= 8 GB Android via POSIX_FADV_DONTNEED after every >= 32 MB of
+//       cumulative romfs.bin reads (rate-limited to >= 2 s) and on area-load / post-load / sticky-survival entry
+//       (opt-out via LARECOMP_ROMFS_DROP_CACHE=0).
+//   (3) Tighten sticky <= 8 GB survival caps (MemAvailable < 1050 MB or onTrimMemory sev>=2):
+//       pipes <= 1150 (+64 burst slack), progs <= 700, vcache <= 24 MB, tex <= 220 MB (300 MB hp / 320 MB live or
+//       460 MB VRAM overflow / 250 MB stop target; keeping p20's 60f/32-tex/24MB/15f smoothness), stale RT trim 30f.
+enum {
+    // (1) Normal-map half-texture exemption ceiling on <= 8 GB tight RAM:
+    HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM_TIGHT_P22 = 128,
+
+    // (2) Clean romfs.bin OS page-cache drop thresholds on <= 8 GB Android:
+    HEAP_ROMFS_DROP_BYTES_P22 = (32u << 20),              // >= 32 MB cumulative romfs.bin reads per periodic drop
+    HEAP_ROMFS_DROP_MIN_GAP_NS_P22 = 2000000000ull,       // >= 2.0 s minimum gap between periodic drops
+
+    // (3) Tightened sticky <= 8 GB survival caps:
+    HEAP_STICKY_PIPE_KEEP_P22 = 1150,                     // down from 1400 (~30-40 MB Turnip RSS saved; +64 burst slack)
+    HEAP_STICKY_PROG_KEEP_P22 = 700,                      // down from 850 (~15-20 MB saved)
+    HEAP_STICKY_VC_BUDGET_MB_P22 = 24,                    // down from 32 MB (-8 MB VRAM)
+    HEAP_STICKY_TEX_BUDGET_MB_P22 = 220,                  // down from 255 MB (300 hp / 320 ov / 460 VRAM / 250 target)
+    HEAP_STICKY_TEX_TARGET_OVER_MB_P22 = 30,              // sticky stop target: budget + 30 MB = 250 MB
+    HEAP_STICKY_TEX_OVERFLOW_GPU_MEM_MB_P22 = 460,        // sticky overflow VRAM ceiling (down from 520 MB)
+    HEAP_STICKY_STALE_RT_IDLE_FRAMES_P22 = 30,            // stale RT idle threshold while sticky (down from 60f)
+};
+
+// (1) Normal-map full-res protection ceiling (LARECOMP_HALF_TEX_NRM_MAX_DIM):
+//     - Unset/empty/invalid: 128 px on <= 8 GB tight RAM, 512 px on 12 GB+.
+//     - "0" (or <= 0): 0 (no normal-map exemption).
+//     - Positive integer: clamped to <= 16384 px.
+static inline uint32_t heap_half_tex_normal_max_dim_p22(bool tight_ram_8gb, const char *env_val) {
+    uint32_t def = tight_ram_8gb ? (uint32_t)HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM_TIGHT_P22
+                                 : (uint32_t)HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM;
+    if (!env_val || !*env_val) return def;
+    char *end = NULL;
+    long v = strtol(env_val, &end, 10);
+    if (end == env_val) return def;
+    if (v <= 0) return 0u;
+    if (v > HEAP_HALF_TEX_MIN_DIM_CEIL) v = HEAP_HALF_TEX_MIN_DIM_CEIL;
+    return (uint32_t)v;
+}
+
+static inline bool heap_tex_should_half_skip_p22(bool half_enabled, uint32_t min_dim, uint32_t nrm_max_dim,
+                                                 uint32_t nvn_fmt, bool compressed, bool is_depth, uint8_t rs_group,
+                                                 uint32_t flags, bool is_2d, uint32_t samples, uint32_t levels,
+                                                 uint32_t layout_levels, uint32_t tw, uint32_t th) {
+    if (!half_enabled || min_dim == 0u || !compressed || is_depth || rs_group != 0u) return false;
+    if ((flags & (8u | 0x50u)) != 0u || !is_2d || samples != 1u || levels < 2u || layout_levels < 2u) return false;
+    if (tw < 128u || th < 128u) return false;
+    uint32_t max_dim = tw > th ? tw : th;
+    if (max_dim < min_dim) return false;
+    if (heap_tex_is_normal_or_terrain_fmt(nvn_fmt) && max_dim <= nrm_max_dim) return false;
+    return true;
+}
+
+// (2) Clean romfs.bin OS page-cache drop policy (LARECOMP_ROMFS_DROP_CACHE=0 opts out; default ON on <= 8 GB Android).
+static inline bool heap_romfs_drop_cache_env_on_p22(bool tight_ram_8gb, const char *env_val) {
+    if (env_val && *env_val) return atoi(env_val) != 0;
+    return tight_ram_8gb;
+}
+
+static inline bool heap_romfs_drop_due_p22(bool enabled, uint64_t pending_bytes, uint64_t now_ns,
+                                           uint64_t last_drop_ns, bool force) {
+    if (!enabled) return false;
+    if (force) return true;
+    if (pending_bytes < (uint64_t)HEAP_ROMFS_DROP_BYTES_P22) return false;
+    if (!last_drop_ns || now_ns < last_drop_ns) return true;
+    return (now_ns - last_drop_ns) >= (uint64_t)HEAP_ROMFS_DROP_MIN_GAP_NS_P22;
+}
+
+// (3) Tightened sticky <= 8 GB survival caps (1150 pipes, 700 progs, 24 MB vcache, 220 MB tex / 460 MB VRAM / 250 MB tgt, 30f RT):
+static inline int heap_sticky_pipe_keep_p22(int base_keep, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || base_keep <= 0) return base_keep;
+    return base_keep > (int)HEAP_STICKY_PIPE_KEEP_P22 ? (int)HEAP_STICKY_PIPE_KEEP_P22 : base_keep;
+}
+
+static inline int heap_sticky_prog_keep_p22(int base_keep, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || base_keep <= 0) return base_keep;
+    return base_keep > (int)HEAP_STICKY_PROG_KEEP_P22 ? (int)HEAP_STICKY_PROG_KEEP_P22 : base_keep;
+}
+
+static inline uint64_t heap_sticky_vc_budget_bytes_p22(uint64_t base_budget, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || !base_budget) return base_budget;
+    uint64_t cap = (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P22 << 20;
+    return base_budget > cap ? cap : base_budget;
+}
+
+// Sticky texture budget: 285 MB -> 220 MB when sticky (yielding 300 MB hp, 320 MB ov, 460 MB VRAM ov, 250 MB target).
+static inline uint64_t heap_sticky_tex_budget_bytes_p22(uint64_t base_budget, bool tight_ram_8gb,
+                                                        bool sticky, int mem_pressure) {
+    if (!base_budget) return 0ull;
+    uint64_t eff_base = base_budget;
+    if (tight_ram_8gb && sticky) {
+        uint64_t cap = (uint64_t)HEAP_STICKY_TEX_BUDGET_MB_P22 << 20;
+        if (eff_base > cap) eff_base = cap;
+    }
+    return heap_tex_effective_budget_bytes_p19(eff_base, mem_pressure);
+}
+
+static inline uint64_t heap_tex_high_pressure_target_bytes_p22(uint64_t budget_bytes, bool sticky) {
+    if (!budget_bytes) return 0ull;
+    uint64_t over = sticky ? (uint64_t)HEAP_STICKY_TEX_TARGET_OVER_MB_P22
+                           : (uint64_t)HEAP_TEX_HIGH_PRESSURE_TARGET_OVER_MB_P19;
+    return budget_bytes + (over << 20);
+}
+
+static inline uint64_t heap_tex_overflow_gpu_mem_bytes_p22(bool sticky) {
+    return (uint64_t)(sticky ? HEAP_STICKY_TEX_OVERFLOW_GPU_MEM_MB_P22 : HEAP_TEX_OVERFLOW_GPU_MEM_MB_P21) << 20;
+}
+
+static inline bool heap_tex_overflow_active_p22(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                uint64_t gpu_mem_bytes, int mem_pressure, bool sticky) {
+    if (!budget_bytes) return false;
+    if (eff_live_bytes > heap_tex_overflow_ceiling_bytes_p20(budget_bytes)) return true;  // 320 MB sticky / 385 MB base
+    uint64_t stop_tgt = heap_tex_high_pressure_target_bytes_p22(budget_bytes, sticky);    // 250 MB sticky / 320 MB base
+    if (gpu_mem_bytes > heap_tex_overflow_gpu_mem_bytes_p22(sticky) && eff_live_bytes > stop_tgt)
+        return true;
+    return mem_pressure >= HEAP_MEM_PRESSURE_CRIT && eff_live_bytes > stop_tgt;
+}
+
+static inline bool heap_tex_high_pressure_active_p22(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                     uint64_t gpu_mem_bytes, int mem_pressure, bool sticky) {
+    if (!budget_bytes) return false;
+    if (eff_live_bytes > heap_tex_hard_ceiling_bytes_p19(budget_bytes)) return true;      // 300 MB sticky / 365 MB base
+    if (gpu_mem_bytes > heap_tex_overflow_gpu_mem_bytes_p22(sticky) && eff_live_bytes > budget_bytes)
+        return true;
+    return mem_pressure >= HEAP_MEM_PRESSURE_WARN &&
+           eff_live_bytes > heap_tex_high_pressure_target_bytes_p22(budget_bytes, sticky);
+}
+
+static inline bool heap_tex_budget_should_evict_slice_p22(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                          uint64_t gpu_mem_bytes, int mem_pressure, bool sticky,
+                                                          uint64_t target_bytes,
+                                                          uint64_t now_frame, uint64_t last_evict_frame,
+                                                          uint64_t last_slice_frame, uint64_t menu_exit_frame,
+                                                          uint32_t low_yield_streak, uint64_t last_hard_cap_frame,
+                                                          uint32_t hard_cap_low_yield_streak, bool prev_was_overflow,
+                                                          bool draining,
+                                                          bool *out_overflow_cap, bool *out_hard_cap,
+                                                          bool *out_emergency, bool *out_continue_drain) {
+    if (out_overflow_cap) *out_overflow_cap = false;
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (out_continue_drain) *out_continue_drain = false;
+    if (!budget_bytes) return false;
+    if (last_slice_frame && now_frame == last_slice_frame) return false;
+    bool overflow = heap_tex_overflow_active_p22(eff_live_bytes, budget_bytes, gpu_mem_bytes, mem_pressure, sticky);
+    uint64_t hp_tgt = heap_tex_high_pressure_target_bytes_p22(budget_bytes, sticky);
+    bool high_p = overflow ||
+                  (heap_tex_high_pressure_active_p22(eff_live_bytes, budget_bytes, gpu_mem_bytes, mem_pressure, sticky) &&
+                   eff_live_bytes > hp_tgt);
+    if (high_p) {
+        if (!draining) {
+            bool escalated = overflow && !prev_was_overflow;
+            if (!escalated) {
+                uint64_t hc_cd = heap_tex_hard_cap_backoff_frames_p20(overflow, hard_cap_low_yield_streak);
+                if (hc_cd > 0ull && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+                    now_frame - last_hard_cap_frame < hc_cd)
+                    return false;
+            }
+        }
+        if (out_overflow_cap) *out_overflow_cap = overflow;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        if (out_continue_drain) *out_continue_drain = draining;
+        return true;
+    }
+    return heap_tex_budget_should_evict_slice_v2(eff_live_bytes, budget_bytes, target_bytes, now_frame,
+                                                 last_evict_frame, last_slice_frame, menu_exit_frame,
+                                                 low_yield_streak, draining, out_emergency, out_continue_drain);
+}
+
+static inline bool heap_tex_prealloc_should_evict_p22(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                      uint64_t gpu_mem_bytes, int mem_pressure, bool sticky,
+                                                      uint64_t req_bytes,
+                                                      uint64_t now_frame, uint64_t last_evict_frame,
+                                                      uint64_t last_slice_frame, uint32_t low_yield_streak,
+                                                      uint64_t last_hard_cap_frame, uint32_t hard_cap_low_yield_streak,
+                                                      bool prev_was_overflow,
+                                                      bool *out_overflow_cap, bool *out_hard_cap, bool *out_emergency) {
+    if (out_overflow_cap) *out_overflow_cap = false;
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (!budget_bytes || !req_bytes) return false;
+    uint64_t projected = (UINT64_MAX - eff_live_bytes < req_bytes) ? UINT64_MAX : (eff_live_bytes + req_bytes);
+    bool overflow = heap_tex_overflow_active_p22(projected, budget_bytes, gpu_mem_bytes, mem_pressure, sticky);
+    uint64_t hp_tgt = heap_tex_high_pressure_target_bytes_p22(budget_bytes, sticky);
+    bool high_p = overflow ||
+                  (heap_tex_high_pressure_active_p22(projected, budget_bytes, gpu_mem_bytes, mem_pressure, sticky) &&
+                   projected > hp_tgt);
+    if (req_bytes >= (uint64_t)HEAP_TEX_PREALLOC_HARD_MIN_BYTES_P19 && high_p) {
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        bool escalated = overflow && !prev_was_overflow;
+        if (!escalated) {
+            uint64_t hc_cd = heap_tex_hard_cap_backoff_frames_p20(overflow, hard_cap_low_yield_streak);
+            if (hc_cd > 0ull && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+                now_frame - last_hard_cap_frame < hc_cd)
+                return false;
+        }
+        if (out_overflow_cap) *out_overflow_cap = overflow;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        return true;
+    }
+    return heap_tex_prealloc_should_evict_v3(eff_live_bytes, budget_bytes, req_bytes, now_frame,
+                                             last_evict_frame, last_slice_frame, low_yield_streak, out_emergency);
+}
+
+// Stale RT idle threshold: 30f while sticky survival is active on <= 8 GB (down from 60f); env override respected.
+static inline uint64_t heap_stale_rt_idle_frames_p22(bool tight_ram_8gb, bool sticky, const char *env_val) {
+    if (env_val && *env_val) return heap_stale_rt_idle_frames(tight_ram_8gb, env_val);
+    if (tight_ram_8gb && sticky) return (uint64_t)HEAP_STICKY_STALE_RT_IDLE_FRAMES_P22;
+    return heap_stale_rt_idle_frames(tight_ram_8gb, env_val);
+}
+
+// Upgraded onTrimMemory(level >= 15) pipeline target on <= 8 GB (trim toward 1150 on severity >= 2).
+static inline int heap_pipe_mem_trim_target_p22(int keep, int severity, bool tight_ram_8gb) {
+    if (keep <= 0 || severity < 2) return keep;
+    int cap = tight_ram_8gb ? (int)HEAP_STICKY_PIPE_KEEP_P22 : (int)HEAP_PIPE_TRIM_TARGET_P20;
+    return keep > cap ? cap : keep;
+}
