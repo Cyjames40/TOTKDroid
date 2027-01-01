@@ -7251,14 +7251,14 @@ static void prog_evict(void) {
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     uint32_t interval_s = 10u, min_age_s = 120u;
     int max_free = 32;
-    bool sticky_burst = heap_prog_evict_policy_p24(live, keep, tight8, sticky, mem_p,
+    bool sticky_burst = heap_prog_evict_policy_p25(live, keep, tight8, sticky, mem_p,
                                                    &interval_s, &max_free, &min_age_s);
     if (keep <= 0 || live <= keep) return;
     if (last_s && g_exec_s >= last_s && g_exec_s - last_s < interval_s) return;
     last_s = g_exec_s ? g_exec_s : 1u;
     uint64_t done = vk_completed_seq();
     int target = heap_prog_evict_target_count(keep), freed = 0, fpipes = 0;
-    int prog_slice_budget = max_free;  // p23: 64 during sticky burst (>keep+32), 32 normal
+    int prog_slice_budget = max_free;  // p23/p25: 64 during sticky burst (>keep+32), 32 normal
     int pipe_slice_budget = max_free > HEAP_PIPE_EVICT_SLICE_MAX ? max_free : HEAP_PIPE_EVICT_SLICE_MAX;
     uint32_t ages[5];
     int npasses = 0;
@@ -7271,8 +7271,8 @@ static void prog_evict(void) {
         ages[0] = ages[1] = (uint32_t)env_age;
         npasses = 2;
     } else {
-        // 10 min -> 3 min down to 90% of keep; then 2 min -> 60 s (sticky burst min age) down to keep
-        // (protects active/recent < 60 s town/castle programs from premature eviction and synchronous rebuilds).
+        // 10 min -> 3 min down to 90% of keep; then 2 min -> 60 s (733..800 sticky) -> 45 s (>800 sticky high drift)
+        // down to keep (never frees active < 45 s shaders).
         ages[0] = 600u;
         ages[1] = 180u;
         ages[2] = 120u;
@@ -7634,9 +7634,10 @@ static bool pipe_probe_enabled(uint64_t *out_budget_ns) {
         bool def_drv = false;
 #endif
         on = vk_pipe_probe_ok && (e && *e ? atoi(e) != 0 : def_drv);
-        budget_ns = (us && atol(us) > 0 ? (uint64_t)atol(us) : 3000ull) * 1000ull;
-        LOG("[vk] pipelines the driver has cached made at once: %s\n",
-            on ? "on" : vk_pipe_probe_ok ? "off" : "off (the driver has no cache control)");
+        budget_ns = heap_pipe_probe_budget_us_p25(us) * 1000ull;
+        LOG("[vk] pipelines the driver has cached made at once: %s (%llu us/frame)\n",
+            on ? "on" : vk_pipe_probe_ok ? "off" : "off (the driver has no cache control)",
+            (unsigned long long)(budget_ns / 1000ull));
     }
     if (out_budget_ns) *out_budget_ns = budget_ns;
     int ab = vk_pipe_probe_ok ? AB("probe") : -1;
@@ -16490,6 +16491,11 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     bc_write_note(t, b, "buffer copy");
     renderer_mark_gpu_owned(t);
     if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) return;
+    if (b->skip) {
+        if ((uint32_t)level < b->skip) return;  // p25: skipped mip not resident in image
+        level -= (int)b->skip;
+    }
+    if ((uint32_t)level >= b->levels) return;
     if (b->astc_bw) {  // (blocks would need the CPU decode: not seen in the game yet)
         static int nlog;
         if (nlog++ < 5) LOG("[vk] buffer -> ASTC texture copy skipped (%ux%u)\n", t->width, t->height);
@@ -16681,6 +16687,21 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     uint32_t dlv = dst->has_view && (dst->view.setmask & 1) ? dst->view.base_level : 0;
     uint32_t sly = src->has_view && (src->view.setmask & 2) ? src->view.min_layer : 0;
     uint32_t dly = dst->has_view && (dst->view.setmask & 2) ? dst->view.min_layer : 0;
+    if (d->skip) {
+        if (dlv < d->skip) return;  // p25: destination mip dropped by mip-skip
+        dlv -= d->skip;
+    }
+    if (s->skip) {
+        if (slv < s->skip) {
+            uint32_t shf = s->skip - slv;
+            slv = 0;
+            sx0 >>= shf; sy0 >>= shf;
+            if (sr[3]) { sw >>= shf; if (sw < 1) sw = 1; }
+            if (sr[4]) { sh >>= shf; if (sh < 1) sh = 1; }
+        } else {
+            slv -= s->skip;
+        }
+    }
     if (slv >= s->levels || dlv >= d->levels || sly >= s->layers || dly >= d->layers) return;
     {   // whole-image regions are the level's extent, and every region stays inside its level: scaled allocations
         // (internal resolution below 1x) round guest regions past the edge, and out-of-bounds copies / blits are

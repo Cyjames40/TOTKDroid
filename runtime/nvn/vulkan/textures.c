@@ -960,22 +960,33 @@ static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t r
                                 uint32_t levels, uint32_t samples) {
     // Low RAM (exec.c vk_low_ram, or LARECOMP_HALF_TEXTURES=1 / 0): skip mip 0 on compressed color textures
     // (>= LARECOMP_HALF_TEX_MIN_DIM, default 256; 0 disables halving). p22: on <= 8 GB tight RAM, BC5 / BC4 / RG8 /
-    // SNORM normal & terrain maps stay full only up to 128 px (512 px on 12 GB+, LARECOMP_HALF_TEX_NRM_MAX_DIM) so
-    // 256/512 normal maps with mip chains halve cleanly (75% normal-map VRAM savings) while <= 128 px normals stay full.
+    // SNORM normal & terrain maps stay full only up to 128 px (512 px on 12 GB+, LARECOMP_HALF_TEX_NRM_MAX_DIM).
+    // p25: on <= 8 GB tight RAM, >= 1024 px compressed 2D diffuse textures with levels >= 3 and w,h >= 256 skip
+    // mip 0 and mip 1 (skip=2: 1024->256, 2048->512; overridable via LARECOMP_HALF_TEX_BIG_MIN_DIM, 0 disables),
+    // while normal/terrain maps (including 5120x5120 fmt 0x49) and 256-512 px diffuse textures stay at skip=1.
     static int half = -1;
+    static bool tight_8gb = false;
     static uint32_t min_dim = HEAP_HALF_TEX_MIN_DIM_DEFAULT;
     static uint32_t nrm_max_dim = HEAP_HALF_TEX_NORMAL_PROTECT_MAX_DIM;
+    static uint32_t big_min_dim = 0u;
     if (half < 0) {
         extern bool vk_low_ram(void);
         const char *e = getenv("LARECOMP_HALF_TEXTURES");
         half = e ? atoi(e) != 0 : vk_low_ram();
+        tight_8gb = vk_tight_ram_8gb();
         min_dim = heap_half_tex_min_dim(getenv("LARECOMP_HALF_TEX_MIN_DIM"));
-        nrm_max_dim = heap_half_tex_normal_max_dim_p22(vk_tight_ram_8gb(), getenv("LARECOMP_HALF_TEX_NRM_MAX_DIM"));
+        nrm_max_dim = heap_half_tex_normal_max_dim_p22(tight_8gb, getenv("LARECOMP_HALF_TEX_NRM_MAX_DIM"));
+        big_min_dim = heap_half_tex_big_min_dim_p25(tight_8gb, getenv("LARECOMP_HALF_TEX_BIG_MIN_DIM"));
         if (half) {
             if (min_dim > 0) {
                 LOG("[vk] textures from their second level (half size): low RAM\n");
-                LOG("[vk] half-size mip skip threshold: >= %u px (normal maps <= %u kept full, LARECOMP_HALF_TEX_MIN_DIM)\n",
-                    min_dim, nrm_max_dim);
+                if (tight_8gb && big_min_dim > 0u) {
+                    LOG("[vk] half-size mip skip threshold: >= %u px (normal maps <= %u kept full, >= %u px diffuse skip=2 on <=8GB)\n",
+                        min_dim, nrm_max_dim, big_min_dim);
+                } else {
+                    LOG("[vk] half-size mip skip threshold: >= %u px (normal maps <= %u kept full, LARECOMP_HALF_TEX_MIN_DIM)\n",
+                        min_dim, nrm_max_dim);
+                }
             } else {
                 LOG("[vk] half-size mip skip threshold: >= 0 px (disabled, normal maps <= %u kept full, LARECOMP_HALF_TEX_MIN_DIM)\n",
                     nrm_max_dim);
@@ -984,10 +995,9 @@ static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t r
     }
     bool depthfmt = renderer_format_is_depth(t->format);
     bool compressed = t->layout.fmt && t->layout.fmt->bw > 1;
-    return heap_tex_should_half_skip_p22(half != 0, min_dim, nrm_max_dim, t->format, compressed, depthfmt, rs_group,
-                                         t->flags, type == VK_IMAGE_TYPE_2D, samples, levels, t->layout.levels, tw, th)
-               ? 1
-               : 0;
+    return heap_tex_half_skip_levels_p25(half != 0, tight_8gb, min_dim, nrm_max_dim, big_min_dim,
+                                         t->format, compressed, depthfmt, rs_group, t->flags,
+                                         type == VK_IMAGE_TYPE_2D, samples, levels, t->layout.levels, tw, th);
 }
 
 static uint64_t tex_est_image_bytes(const NvnTexture *t, uint32_t tw, uint32_t th, uint32_t depth,
@@ -1150,7 +1160,12 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     if (type == VK_IMAGE_TYPE_3D && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
         flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;  // (its slices rendered to through 2D views: vk_view)
     b->skip = tex_compute_skip(t, type, b->rs_group, tw, th, levels, samples);
-    if (b->skip) { tw >>= 1, th >>= 1, levels--; }
+    if (b->skip >= levels) b->skip = levels > 1u ? (uint8_t)(levels - 1u) : 0u;
+    if (b->skip) {
+        tw = (tw >> b->skip) ? (tw >> b->skip) : 1u;
+        th = (th >> b->skip) ? (th >> b->skip) : 1u;
+        levels -= b->skip;
+    }
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = flags, .imageType = type, .format = vf,
                             .extent = {tw, th, depth}, .mipLevels = levels, .arrayLayers = layers,
                             .samples = (VkSampleCountFlagBits)samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage,
@@ -4730,22 +4745,25 @@ static bool upload_texels_written_try(NvnTexture *t, TexBackend *b) {
                  b->aspect != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
                  !(b->scalable && (b->width != t->width || b->height != t->height));
     if (plain && linear && t->layout.levels > 1) plain = false;
-    if (plain && cw == 1 && (lv < b->skip || lv >= t->layout.levels)) plain = false;
+    if (plain && cw == 1 && lv >= t->layout.levels) plain = false;
     if (plain && cw == 3) {
         for (uint32_t m = 0; m < CW_MAX_LEVELS; m++) {
-            if ((dl.mask & (uint16_t)(1u << m)) && (m < b->skip || m >= t->layout.levels)) {
+            if ((dl.mask & (uint16_t)(1u << m)) && m >= t->layout.levels) {
                 plain = false;
                 break;
             }
         }
     }
     if (!plain) return false;
-    VkCommandBuffer cb = vk_upload_cmd();
     if (cw == 1) {
+        if (lv < b->skip) return true;  // p25: skipped mip not resident in image
+        VkCommandBuffer cb = vk_upload_cmd();
         upload_texels_written_region(t, b, cb, fi, linear, lv, l0, l1, x0, y0, x1, y1);
     } else {
-        for (uint32_t m = 0; m < CW_MAX_LEVELS; m++) {
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        for (uint32_t m = b->skip; m < CW_MAX_LEVELS; m++) {
             if (!(dl.mask & (uint16_t)(1u << m))) continue;
+            if (!cb) cb = vk_upload_cmd();
             upload_texels_written_region(t, b, cb, fi, linear, m, dl.lv[m].l0, dl.lv[m].l1,
                                          dl.lv[m].x0, dl.lv[m].y0, dl.lv[m].x1, dl.lv[m].y1);
         }

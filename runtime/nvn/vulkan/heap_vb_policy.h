@@ -5609,3 +5609,101 @@ static inline bool heap_pcache_autosave_allow_p24(bool tight_ram_8gb, bool stick
     if (force_bg_or_exit || !in_world) return true;
     return !(tight_ram_8gb && sticky);
 }
+
+// ================================================================== p25: Targeted pass cutting 80-120 MB from the
+// ACTIVE, un-evictable Lookout Landing texture working set on 8 GB Galaxy S22 (7220 MB, API 36, GPU-Mem-On,
+// 0.75X SGSR 1, RAM Plus Off) to drop below Samsung SLMK's ~4.5 GB Game Booster kill wall and stop SLMK direct
+// reclaim FPS drops, while preserving ALL p17-p24 wins:
+//   (1) Quarter-size (skip=2) ONLY >= 1024 px compressed 2D world diffuse textures on <= 8 GB tight RAM
+//       (LARECOMP_HALF_TEX_BIG_MIN_DIM, default 1024 on <= 8 GB / 0 on 12 GB+; requires levels >= 3, layout_levels >= 3,
+//       tw >= 256 && th >= 256 so post-skip stays >= 64 px, and !heap_tex_is_normal_or_terrain_fmt so terrain
+//       height/splat/normal maps and 5120x5120 fmt 0x49 partial uploads stay at skip=1).
+//   (2) Two-tier sticky prog_evict() minimum idle age: 60 s for moderate drift (keep+32 < live <= keep+100, e.g.
+//       733..800), tightening to 45 s (never < 45 s) when live > keep+100 (> 800) with 3 s cadence / 64 max free.
+//   (3) Raise default pipe_probe frame budget from 3 ms -> 5 ms (5000 us, overridable via LARECOMP_PIPE_PROBE_US)
+//       on Turnip so world-entry / menu bursts clear more cached pipelines inline without worker queue overflow.
+enum {
+    // (1) Quarter-size (skip=2) diffuse texture thresholds on <= 8 GB tight RAM:
+    HEAP_HALF_TEX_BIG_MIN_DIM_TIGHT_P25 = 1024,          // >= 1024 px compressed 2D diffuse -> skip=2 on <= 8 GB
+    HEAP_HALF_TEX_BIG_MIN_SIDE_P25 = 256,                // both tw and th >= 256 so >> 2 stays >= 64 px (>> 4x4 BC)
+    HEAP_HALF_TEX_BIG_MIN_DIM_FLOOR_P25 = 256,           // minimum positive LARECOMP_HALF_TEX_BIG_MIN_DIM override
+
+    // (2) Two-tier sticky prog_evict() burst thresholds (keeps 60 s for 733..800, 45 s for > 800):
+    HEAP_PROG_STICKY_HIGH_BURST_SLACK_P25 = 100,         // live > keep + 100 (> 800) tightens min_age 60 s -> 45 s
+    HEAP_PROG_STICKY_HIGH_MIN_AGE_S_P25 = 45u,           // >= 45 s idle floor during high drift (never < 45 s)
+
+    // (3) Default pipe_probe per-frame budget (us):
+    HEAP_PIPE_PROBE_BUDGET_US_DEFAULT_P25 = 5000u,       // 5 ms default (up from 3 ms; LARECOMP_PIPE_PROBE_US overrides)
+};
+
+// (1) Quarter-size (skip=2) threshold parser (LARECOMP_HALF_TEX_BIG_MIN_DIM):
+//     - Unset/empty/invalid: 1024 px on <= 8 GB tight RAM, 0 (disabled) on 12 GB+.
+//     - "0" (or <= 0): 0 (disables skip=2).
+//     - Positive integer: clamped to 256..16384 px.
+static inline uint32_t heap_half_tex_big_min_dim_p25(bool tight_ram_8gb, const char *env_val) {
+    uint32_t def = tight_ram_8gb ? (uint32_t)HEAP_HALF_TEX_BIG_MIN_DIM_TIGHT_P25 : 0u;
+    if (!env_val || !*env_val) return def;
+    char *end = NULL;
+    long v = strtol(env_val, &end, 10);
+    if (end == env_val) return def;
+    if (v <= 0) return 0u;
+    if (v < HEAP_HALF_TEX_BIG_MIN_DIM_FLOOR_P25) v = HEAP_HALF_TEX_BIG_MIN_DIM_FLOOR_P25;
+    if (v > HEAP_HALF_TEX_MIN_DIM_CEIL) v = HEAP_HALF_TEX_MIN_DIM_CEIL;
+    return (uint32_t)v;
+}
+
+// (1) Returns guest mip-level skip count (0, 1, or 2):
+//     - First enforces exact p22 eligibility (heap_tex_should_half_skip_p22); ineligible textures return 0.
+//     - On <= 8 GB tight RAM, eligible >= big_min_dim (default 1024 px) compressed 2D diffuse textures with
+//       tw >= 256 && th >= 256, levels >= 3 && layout_levels >= 3, and !heap_tex_is_normal_or_terrain_fmt
+//       return 2 (skipping mip 0 and mip 1: 1024 -> 256, 2048 -> 512).
+//     - All other eligible textures (256-512 px diffuse, normal/terrain formats including 5120x5120 fmt 0x49,
+//       levels == 2, narrow strips < 256 on one side, or 12 GB+) return 1.
+static inline uint8_t heap_tex_half_skip_levels_p25(bool half_enabled, bool tight_ram_8gb,
+                                                    uint32_t min_dim, uint32_t nrm_max_dim, uint32_t big_min_dim,
+                                                    uint32_t nvn_fmt, bool compressed, bool is_depth, uint8_t rs_group,
+                                                    uint32_t flags, bool is_2d, uint32_t samples, uint32_t levels,
+                                                    uint32_t layout_levels, uint32_t tw, uint32_t th) {
+    if (!heap_tex_should_half_skip_p22(half_enabled, min_dim, nrm_max_dim, nvn_fmt, compressed, is_depth, rs_group,
+                                       flags, is_2d, samples, levels, layout_levels, tw, th))
+        return 0u;
+    if (tight_ram_8gb && big_min_dim > 0u && levels >= 3u && layout_levels >= 3u &&
+        tw >= (uint32_t)HEAP_HALF_TEX_BIG_MIN_SIDE_P25 && th >= (uint32_t)HEAP_HALF_TEX_BIG_MIN_SIDE_P25 &&
+        !heap_tex_is_normal_or_terrain_fmt(nvn_fmt)) {
+        uint32_t max_dim = tw > th ? tw : th;
+        if (max_dim >= big_min_dim) return 2u;
+    }
+    return 1u;
+}
+
+// (2) Two-tier sticky prog_evict() policy:
+//     - tight_ram_8gb && sticky && keep > 0 && live > keep + 100 (> 800): 3 s cadence, 64 max free, 45 s min age.
+//     - tight_ram_8gb && sticky && keep > 0 && live > keep + 32 (733..800): 3 s cadence, 64 max free, 60 s min age.
+//     - Outside sticky burst: gentle 5 s (WARN/CRIT) / 10 s normal cadence, 32 max free, 60 s / 120 s min age.
+static inline bool heap_prog_evict_policy_p25(int live, int keep, bool tight_ram_8gb, bool sticky, int mem_p,
+                                              uint32_t *out_interval_s, int *out_max_free, uint32_t *out_min_age_s) {
+    bool sticky_burst = tight_ram_8gb && sticky && keep > 0 &&
+                        live > keep + (int)HEAP_PROG_STICKY_BURST_SLACK_P23;
+    if (sticky_burst) {
+        bool high_drift = live > keep + (int)HEAP_PROG_STICKY_HIGH_BURST_SLACK_P25;
+        if (out_interval_s) *out_interval_s = (uint32_t)HEAP_PROG_STICKY_BURST_INTERVAL_S_P23;
+        if (out_max_free) *out_max_free = (int)HEAP_PROG_STICKY_BURST_MAX_FREE_P23;
+        if (out_min_age_s)
+            *out_min_age_s = high_drift ? (uint32_t)HEAP_PROG_STICKY_HIGH_MIN_AGE_S_P25
+                                        : (uint32_t)HEAP_PROG_STICKY_BURST_MIN_AGE_S_P24;
+        return true;
+    }
+    if (out_interval_s) *out_interval_s = (mem_p >= HEAP_MEM_PRESSURE_WARN) ? 5u : 10u;
+    if (out_max_free) *out_max_free = 32;
+    if (out_min_age_s) *out_min_age_s = (mem_p > HEAP_MEM_PRESSURE_NONE || (keep > 0 && live > keep + 64)) ? 60u : 120u;
+    return false;
+}
+
+// (3) pipe_probe per-frame budget in microseconds (default 5000 us = 5 ms; LARECOMP_PIPE_PROBE_US > 0 overrides).
+static inline uint64_t heap_pipe_probe_budget_us_p25(const char *env_val) {
+    if (env_val && *env_val) {
+        long v = atol(env_val);
+        if (v > 0) return (uint64_t)v;
+    }
+    return (uint64_t)HEAP_PIPE_PROBE_BUDGET_US_DEFAULT_P25;
+}

@@ -3877,8 +3877,106 @@ int main(void) {
             assert(heap_pcache_autosave_allow_p24(true, false, true, false) == true);   // non-sticky gameplay -> allowed
             assert(heap_pcache_autosave_allow_p24(false, true, true, false) == true);   // 12 GB+ -> allowed
         }
+
+        // ---- p25 pass: (1) Quarter-size (skip=2) ONLY >= 1024 px compressed 2D world diffuse textures on <= 8 GB
+        //                (levels >= 3, tw >= 256 && th >= 256, !normal/terrain; LARECOMP_HALF_TEX_BIG_MIN_DIM override),
+        //                (2) Two-tier sticky prog_evict() min age (60 s for 733..800, 45 s for > 800, 3 s / 64 max),
+        //                (3) pipe_probe default frame budget raised 3 ms -> 5 ms (5000 us, LARECOMP_PIPE_PROBE_US) ----
+        {
+            // (1) LARECOMP_HALF_TEX_BIG_MIN_DIM parser: 1024 on <= 8 GB, 0 on 12 GB+, 0 disables, clamped 256..16384:
+            assert(HEAP_HALF_TEX_BIG_MIN_DIM_TIGHT_P25 == 1024);
+            assert(HEAP_HALF_TEX_BIG_MIN_SIDE_P25 == 256);
+            assert(heap_half_tex_big_min_dim_p25(true, NULL) == 1024u);
+            assert(heap_half_tex_big_min_dim_p25(true, "") == 1024u);
+            assert(heap_half_tex_big_min_dim_p25(true, "abc") == 1024u);
+            assert(heap_half_tex_big_min_dim_p25(false, NULL) == 0u);
+            assert(heap_half_tex_big_min_dim_p25(true, "0") == 0u);
+            assert(heap_half_tex_big_min_dim_p25(true, "-1") == 0u);
+            assert(heap_half_tex_big_min_dim_p25(true, "2048") == 2048u);
+            assert(heap_half_tex_big_min_dim_p25(true, "128") == 256u);     // floor clamp 256
+            assert(heap_half_tex_big_min_dim_p25(true, "99999") == 16384u); // ceiling clamp 16384
+            assert(heap_half_tex_big_min_dim_p25(false, "1024") == 1024u);
+
+            // skip=2 on >= 1024 px compressed 2D diffuse (BC1 0x46, BC3 0x48, BC7 0x4E, ASTC 0x8E) with levels>=3 & w,h>=256:
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x46, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == 2u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 2u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x48, true, false, 0, 0, true, 1, 10, 10, 1024, 512) == 2u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x8E, true, false, 0, 0, true, 1, 3, 3, 1024, 256) == 2u);
+
+            // skip=1 on 512 px / 256 px diffuse textures:
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 0, 0, true, 1, 9, 9, 512, 512) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x46, true, false, 0, 0, true, 1, 8, 8, 256, 256) == 1u);
+
+            // skip=1 on >= 1024 px normal maps (BC5 0x4B/0x4C) & terrain/height formats (5120x5120 BC4 0x49!):
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4B, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4C, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x49, true, false, 0, 0, true, 1, 6, 6, 5120, 5120) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4A, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4C, true, false, 0, 0, true, 1, 7, 7, 128, 128) == 0u);
+
+            // skip=1 when levels == 2, layout_levels == 2, narrow side < 256 (1024x128), big_min_dim == 0, or 12 GB+ (!tight_ram_8gb):
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 0, 0, true, 1, 2, 10, 1024, 1024) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 0, 0, true, 1, 10, 2, 1024, 1024) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 0, 0, true, 1, 10, 10, 1024, 128) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 0, 0, true, 1, 10, 10, 128, 1024) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 0, 0x4E, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, false, 256, 512, 1024, 0x4E, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 2048, 0x4E, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == 1u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 2048, 0x4E, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 2u);
+
+            // skip=0 when ineligible (half off, uncompressed, depth, RT/RS_SCENE, linear, non-2D, MSAA, non-mipmapped UI):
+            assert(heap_tex_half_skip_levels_p25(false, true, 256, 128, 1024, 0x4E, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 0u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x25, false, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 0u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, true, 0, 0, true, 1, 11, 11, 2048, 2048) == 0u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 1, 0, true, 1, 11, 11, 2048, 2048) == 0u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 0, 8, true, 1, 11, 11, 2048, 2048) == 0u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 0, 0x10, true, 1, 11, 11, 2048, 2048) == 0u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 0, 0, false, 1, 11, 11, 2048, 2048) == 0u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 0, 0, true, 4, 11, 11, 2048, 2048) == 0u);
+            assert(heap_tex_half_skip_levels_p25(true, true, 256, 128, 1024, 0x4E, true, false, 0, 0, true, 1, 1, 1, 2048, 2048) == 0u);
+
+            // (2) Two-tier sticky prog_evict(): 60 s for 733..800 (keep+32 < live <= keep+100), 45 s for > 800 (> keep+100):
+            assert(HEAP_PROG_STICKY_HIGH_BURST_SLACK_P25 == 100);
+            assert(HEAP_PROG_STICKY_HIGH_MIN_AGE_S_P25 == 45u);
+            uint32_t p25_int = 0u, p25_age = 0u;
+            int p25_max = 0;
+            // Below sticky burst (<= 732): gentle normal cadence:
+            assert(heap_prog_evict_policy_p25(732, 700, true, true, HEAP_MEM_PRESSURE_NONE,
+                                              &p25_int, &p25_max, &p25_age) == false);
+            assert(p25_int == 10u && p25_max == 32 && p25_age == 120u);
+            // Moderate sticky burst (733..800): 3 s / 64 max / 60 s min age:
+            assert(heap_prog_evict_policy_p25(733, 700, true, true, HEAP_MEM_PRESSURE_NONE,
+                                              &p25_int, &p25_max, &p25_age) == true);
+            assert(p25_int == 3u && p25_max == 64 && p25_age == 60u);
+            assert(heap_prog_evict_policy_p25(800, 700, true, true, HEAP_MEM_PRESSURE_WARN,
+                                              &p25_int, &p25_max, &p25_age) == true);
+            assert(p25_int == 3u && p25_max == 64 && p25_age == 60u);
+            // High sticky drift (> 800, e.g. 801 / 843 / 902): 3 s / 64 max / 45 s min age (never < 45 s):
+            assert(heap_prog_evict_policy_p25(801, 700, true, true, HEAP_MEM_PRESSURE_NONE,
+                                              &p25_int, &p25_max, &p25_age) == true);
+            assert(p25_int == 3u && p25_max == 64 && p25_age == 45u);
+            assert(heap_prog_evict_policy_p25(902, 700, true, true, HEAP_MEM_PRESSURE_CRIT,
+                                              &p25_int, &p25_max, &p25_age) == true);
+            assert(p25_int == 3u && p25_max == 64 && p25_age == 45u);
+            // Non-sticky or 12 GB+ stays on gentle path:
+            assert(heap_prog_evict_policy_p25(902, 700, true, false, HEAP_MEM_PRESSURE_NONE,
+                                              &p25_int, &p25_max, &p25_age) == false);
+            assert(p25_int == 10u && p25_max == 32 && p25_age == 60u);
+            assert(heap_prog_evict_policy_p25(902, 700, false, true, HEAP_MEM_PRESSURE_WARN,
+                                              &p25_int, &p25_max, &p25_age) == false);
+            assert(p25_int == 5u && p25_max == 32 && p25_age == 60u);
+
+            // (3) pipe_probe default frame budget raised 3000 -> 5000 us (LARECOMP_PIPE_PROBE_US overrides):
+            assert(HEAP_PIPE_PROBE_BUDGET_US_DEFAULT_P25 == 5000u);
+            assert(heap_pipe_probe_budget_us_p25(NULL) == 5000ull);
+            assert(heap_pipe_probe_budget_us_p25("") == 5000ull);
+            assert(heap_pipe_probe_budget_us_p25("0") == 5000ull);
+            assert(heap_pipe_probe_budget_us_p25("-100") == 5000ull);
+            assert(heap_pipe_probe_budget_us_p25("3000") == 3000ull);
+            assert(heap_pipe_probe_budget_us_p25("8000") == 8000ull);
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_42.0c_t4 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma1mb_8gb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m + p22_nrm128_romfs32m2s_sticky_1150_700_24m_220m_460m_250t_rt30f + p23_vc40m_vma1mb_tex256k_progevict3s64_45s_ovfps2s_24_60f + p24_pipeprobe_vc48m_pipeburst30f_progevict60s_prime42c_t4_pcache_bg_sticky_defer, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_42.0c_t4 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma1mb_8gb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m + p22_nrm128_romfs32m2s_sticky_1150_700_24m_220m_460m_250t_rt30f + p23_vc40m_vma1mb_tex256k_progevict3s64_45s_ovfps2s_24_60f + p24_pipeprobe_vc48m_pipeburst30f_progevict60s_prime42c_t4_pcache_bg_sticky_defer + p25_skip2_1024diffuse_prog_60s45s_pipeprobe5ms, snap_large)\n");
     return 0;
 }
