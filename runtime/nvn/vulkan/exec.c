@@ -64,6 +64,7 @@ static uint64_t hash_words(uint64_t h, const void *p, size_t n);
 
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static uint64_t stat_dchained;  // (dispatches with no barrier before them: dchain)
+static uint64_t probe_hits, probe_misses, probe_over, probe_ns, probe_max_ns;  // (pipe_probe: this interval, render thread)
 static uint64_t stat_feedback_reads;  // (attachments sampled as they are: only read, resolve_feedback)
 static uint64_t stat_inplace_breaks;  // (passes ended so a draw reads a target the pass wrote: resolve_feedback)
 // LARECOMP_BREAK_TRACE=1 (diagnostic): those pass ends by fragment shader and target read (depth, or colour target k),
@@ -1796,7 +1797,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                                                                 g_exec_s, &sticky_reason);
             atomic_store_explicit(&g_os_trim_sticky, g_sticky_state.active, memory_order_release);
             if (sticky_entered) {
-                LOG("[vk] sticky <=8GB survival caps engaged (reason=%s, MemAvailable=%llu MB): pipes<=1150, progs<=700, vcache<=40MB, tex<=220MB/460MB, rt30f, ring<=48MB\n",
+                LOG("[vk] sticky <=8GB survival caps engaged (reason=%s, MemAvailable=%llu MB): pipes<=1150, progs<=700, vcache<=48MB, tex<=220MB/460MB, rt30f, ring<=48MB\n",
                     sticky_reason ? sticky_reason : "MemAvailable<1050MB", (unsigned long long)avail_mb_hk);
                 if (!mem_trim_sev) {
                     uint64_t done_s = vk_completed_seq();
@@ -1805,7 +1806,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                     ring_trim_idle(done_s, now_s + 1000000ull);
                     vk_snaps_trim_pressure(done_s, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
                     vc_trim_idle(done_s, now_s, (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
-                                 (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P23 << 20);
+                                 (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P24 << 20);
                     pipe_trim_target_override = (int)HEAP_STICKY_PIPE_KEEP_P22;
 #ifdef __ANDROID__
                     extern void fs_romfs_drop_page_cache(void);
@@ -1857,7 +1858,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
             } else if (vk_os_trim_sticky()) {
                 vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
                 vc_trim_idle(done_hk, renderer_present_count(), (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
-                             (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P23 << 20);
+                             (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P24 << 20);
             } else if (vk_snaps_bytes() > (uint64_t)HEAP_SNAP_BYTES_PRESSURE_CAP) {
                 vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
             } else {
@@ -4011,6 +4012,11 @@ const char *renderer_stats(void) {
                 (unsigned long long)atomic_load_explicit(&stat_meta_hits_all, memory_order_relaxed),
                 (unsigned long long)atomic_load_explicit(&stat_meta_misses_all, memory_order_relaxed));
         }
+    }
+    if (probe_hits || probe_misses || probe_over) {
+        LOG("[vk] pipelines from the driver's cache at once: %llu, to the queue %llu (+%llu past the frame's time), %.1f ms, longest %.2f ms\n",
+            (unsigned long long)probe_hits, (unsigned long long)probe_misses, (unsigned long long)probe_over, probe_ns / 1e6, probe_max_ns / 1e6);
+        probe_hits = probe_misses = probe_over = probe_ns = probe_max_ns = 0;
     }
     if (getenv("LARECOMP_LOG_CBUF_BYTES")) {
         LOG("[cbuf] fixed %llu x %.1f KB, dynamic %llu x %.1f KB; copied %.1f MB; in place, patched %llu\n",
@@ -6995,6 +7001,7 @@ static int pipe_evict_drain_gone;
 static int pipe_evict_drain_slices;
 static int pipe_evict_drain_max_slice;
 static uint64_t pipe_evict_slice_frame;
+static uint64_t pipe_evict_burst_backoff_until;
 
 static void pipe_evict(void) {
     bool tight8 = vk_tight_ram_8gb();
@@ -7016,9 +7023,10 @@ static void pipe_evict(void) {
         mem_trim_pipe = false;
     }
     bool burst = false, cont = false;
-    if (!heap_pipe_should_evict_slice_p21(approx, keep, oom, tight8, g_exec_s, mem_trim_pipe ? 0u : pipe_evict_next_s,
-                                          now_frame, pipe_evict_slice_frame, pipe_evict_draining, pipe_evict_target,
-                                          &burst, &cont)) {
+    if (!heap_pipe_should_evict_slice_p24(approx, keep, oom, tight8, g_exec_s, mem_trim_pipe ? 0u : pipe_evict_next_s,
+                                          now_frame, pipe_evict_slice_frame,
+                                          mem_trim_pipe ? 0ull : pipe_evict_burst_backoff_until,
+                                          pipe_evict_draining, pipe_evict_target, &burst, &cont)) {
         if (pipe_evict_draining && !oom && approx <= pipe_evict_target) {
             pipe_evict_draining = false;
             pipe_trim_target_override = 0;
@@ -7043,6 +7051,7 @@ static void pipe_evict(void) {
         pipe_evict_drain_gone = 0;
         pipe_evict_drain_slices = 0;
         pipe_evict_drain_max_slice = 0;
+        pipe_evict_burst_backoff_until = 0;
         pipe_evict_target = live * 3 / 4;
         pipe_evict_drain_burst = false;
     } else if (!cont) {
@@ -7103,6 +7112,8 @@ static void pipe_evict(void) {
             if (gone > pipe_evict_drain_max_slice) pipe_evict_drain_max_slice = gone;
         }
         if (slice_cap && gone >= slice_cap && live > target) return;  // continue next frame
+        uint64_t ly_backoff = heap_pipe_burst_low_yield_backoff_p24(false, pipe_evict_drain_burst, pipe_evict_drain_gone);
+        pipe_evict_burst_backoff_until = ly_backoff ? (now_frame + ly_backoff) : 0ull;
         pipe_evict_draining = false;
         pipe_trim_target_override = 0;
         pipe_evict_next_s = g_exec_s + 10;
@@ -7240,7 +7251,7 @@ static void prog_evict(void) {
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     uint32_t interval_s = 10u, min_age_s = 120u;
     int max_free = 32;
-    bool sticky_burst = heap_prog_evict_policy_p23(live, keep, tight8, sticky, mem_p,
+    bool sticky_burst = heap_prog_evict_policy_p24(live, keep, tight8, sticky, mem_p,
                                                    &interval_s, &max_free, &min_age_s);
     if (keep <= 0 || live <= keep) return;
     if (last_s && g_exec_s >= last_s && g_exec_s - last_s < interval_s) return;
@@ -7260,8 +7271,8 @@ static void prog_evict(void) {
         ages[0] = ages[1] = (uint32_t)env_age;
         npasses = 2;
     } else {
-        // 10 min -> 3 min down to 90% of keep; then 2 min -> 60 s -> 45 s (sticky burst only) down to keep
-        // (protects active/recent < 45 s programs from premature eviction and synchronous rebuilds).
+        // 10 min -> 3 min down to 90% of keep; then 2 min -> 60 s (sticky burst min age) down to keep
+        // (protects active/recent < 60 s town/castle programs from premature eviction and synchronous rebuilds).
         ages[0] = 600u;
         ages[1] = 180u;
         ages[2] = 120u;
@@ -7375,9 +7386,13 @@ static void test_build_hang(Pipe *pp) {
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
 }
 
+bool vk_pipe_probe_ok;  // (device.c: the driver has pipelineCreationCacheControl)
+static __thread bool g_probe_only, g_probe_missed;  // (pipe_probe, below: this thread's build must not compile / would have had to)
+
 static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
+    bool probe = cache_only || g_probe_only;
     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&pp->state, 2); return false; }  // (jobs_drain)
-    if (!cache_only) test_build_hang(pp);
+    if (!probe) test_build_hang(pp);
     PipeKey *k = &pp->k;
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = k->prog->vs, .pName = "main"},
@@ -7468,10 +7483,10 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
         VkRenderPass crp = vk_rp_compat_ex(k->ncolor, k->color, k->depth, k->stencil, ms.rasterizationSamples, true);
         if (crp) pi.pNext = ri.pNext, pi.renderPass = crp;
     }
+    if (probe) pi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 #ifdef __ANDROID__
-    if (cache_only) pi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-    if (g_vk.exec_stats && !cache_only) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
-    if (!cache_only) {  // LARECOMP_LOG_PIPE=1: each pipeline's shaders before the driver compiles them (a crash in its compiler: the
+    if (g_vk.exec_stats && !probe) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+    if (!probe) {  // LARECOMP_LOG_PIPE=1: each pipeline's shaders before the driver compiles them (a crash in its compiler: the
         // last line names the pair; their sources with LARECOMP_SAVE_MSL, build/glsl/<address>_vs|fs.glsl)
         static int logp = -1;
         if (logp < 0) logp = getenv("LARECOMP_LOG_PIPE") != NULL;
@@ -7482,13 +7497,15 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pipe);
     vk_fp_put(fp);
-    if (cache_only && r != VK_SUCCESS) {
+    if (probe && r != VK_SUCCESS) {
         if (pipe != VK_NULL_HANDLE) vkDestroyPipeline(g_vk.dev, pipe, NULL);
+        pp->pipe = VK_NULL_HANDLE;
+        if (g_probe_only) g_probe_missed = true;
         return false;
     }
     if (r == VK_SUCCESS) pp->pipe = pipe;
     else if (pipe != VK_NULL_HANDLE) vkDestroyPipeline(g_vk.dev, pipe, NULL);
-    if (!cache_only) {  // LARECOMP_PIPE_FAIL_OOM=<n>: the n-th to (n+19)-th pipelines built fail once as out of device memory (a test of
+    if (!probe) {  // LARECOMP_PIPE_FAIL_OOM=<n>: the n-th to (n+19)-th pipelines built fail once as out of device memory (a test of
         // the retry, BOTWRecomp 2d825023, #520; twenty, so some of them are drawn again)
         static long fail_at = -1;
         static _Atomic long built;
@@ -7505,7 +7522,7 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
         if (n++ < 10) LOG("[vk] pipeline creation failed: %d\n", r);
     }
 #ifdef __ANDROID__
-    if (r == VK_SUCCESS && g_vk.exec_stats && !cache_only) {  // (LARECOMP_SHADER_STATS) one line per compiled stage
+    if (r == VK_SUCCESS && g_vk.exec_stats && !probe) {  // (LARECOMP_SHADER_STATS) one line per compiled stage
         uint64_t fsh = hmix(1469598103934665603ull, (const void *)(uintptr_t)(k->prog->code[1] + 0x30), 0x200);
         VkPipelineInfoKHR pinfo = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = pp->pipe};
         VkPipelineExecutablePropertiesKHR props[4];
@@ -7601,6 +7618,50 @@ static void prog_bump(Prog *p) {
     if (!bump_queue(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, p))
         bump_queue(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, p);
 }
+// Upstream b2a426d cached-pipeline fast probe: a pipeline already in the driver's cache is created immediately
+// with VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT (capped at LARECOMP_PIPE_PROBE_US, default 3000 us
+// per frame) instead of queuing behind throttled background compiler workers. Default ON on Turnip and RADV;
+// LARECOMP_PIPE_PROBE=1/0 overrides; LARECOMP_AB=<frames>:probe alternates.
+static bool pipe_probe_enabled(uint64_t *out_budget_ns) {
+    static int on = -1;
+    static uint64_t budget_ns;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_PIPE_PROBE"), *us = getenv("LARECOMP_PIPE_PROBE_US");
+#ifdef __ANDROID__
+        extern bool vk_driver_is_turnip(void), vk_driver_is_radv(void);
+        bool def_drv = vk_driver_is_turnip() || vk_driver_is_radv();
+#else
+        bool def_drv = false;
+#endif
+        on = vk_pipe_probe_ok && (e && *e ? atoi(e) != 0 : def_drv);
+        budget_ns = (us && atol(us) > 0 ? (uint64_t)atol(us) : 3000ull) * 1000ull;
+        LOG("[vk] pipelines the driver has cached made at once: %s\n",
+            on ? "on" : vk_pipe_probe_ok ? "off" : "off (the driver has no cache control)");
+    }
+    if (out_budget_ns) *out_budget_ns = budget_ns;
+    int ab = vk_pipe_probe_ok ? AB("probe") : -1;
+    return (ab >= 0 ? ab == 1 : on != 0) && !sync_shaders();
+}
+
+static bool pipe_probe(Pipe *pp) {
+    static uint64_t frame = ~0ull, spent;
+    uint64_t budget_ns = 0;
+    if (!pipe_probe_enabled(&budget_ns)) return false;
+    uint64_t f = renderer_present_count();
+    if (f != frame) frame = f, spent = 0;
+    if (spent >= budget_ns) { probe_over++; return false; }
+    uint64_t t0 = plat_now_ns();
+    g_probe_only = true, g_probe_missed = false;
+    build_pipeline(pp);
+    g_probe_only = false;
+    uint64_t dt = plat_now_ns() - t0;
+    spent += dt, probe_ns += dt;
+    if (dt > probe_max_ns) probe_max_ns = dt;
+    if (g_probe_missed) probe_misses++;
+    else probe_hits++;
+    return !g_probe_missed;
+}
+
 // A pipeline a draw is about to wait for (keep): built right here, no queue, no gate (from BOTWRecomp e8fac0f).
 static void schedule_pipeline_build(Pipe *pp, bool keep) {
     pp->waited = keep;
@@ -7614,6 +7675,8 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
         else if (!build_helper_start(build_pipeline, pp)) run_job(build_pipeline, pp);
         return;
     }
+    const bool here = keep && !sync_shaders() && urgent_builds_on() && inline_builds_ok();  // (built by this thread anyway)
+    if (!here && pipe_probe(pp)) return;
     if (keep && !sync_shaders() && urgent_builds_on()) {
         if (!inline_builds_ok()) {  // (#193: on a helper thread, waited for under the ceiling - wait_built_job)
             if (!build_helper_start(build_pipeline, pp)) run_job_ex(build_pipeline, pp, true);
@@ -7633,7 +7696,7 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
         return;
     }
 #ifdef __ANDROID__
-    if (g_vk.pipe_cache_ctrl && g_vk.pcache && !g_vk.exec_stats && !g_inline_steal) {
+    if (g_vk.pipe_cache_ctrl && g_vk.pcache && !g_vk.exec_stats && !g_inline_steal && !pipe_probe_enabled(NULL)) {
         uint64_t frame = renderer_present_count();
         warm_inline_budget_refresh(frame);
         if (vk_warm_budget_allow(&warm_budget, frame)) {
@@ -12140,7 +12203,7 @@ static uint64_t vc_budget(void) {
                                              e ? atol(e) : 0L);
         LOG("[vk] buffer cache: up to %llu MB on the GPU\n", (unsigned long long)(vc_budget_val >> 20));
     }
-    return heap_sticky_vc_budget_bytes_p23(vc_budget_val, vk_tight_ram_8gb(), vk_os_trim_sticky());
+    return heap_sticky_vc_budget_bytes_p24(vc_budget_val, vk_tight_ram_8gb(), vk_os_trim_sticky());
 }
 #define VC_BUDGET vc_budget()
 // (frame: the presented frame it was last drawn from. An entry drawn from in this frame or the last isn't evicted: with
@@ -12854,6 +12917,7 @@ void vk_exec_reset(void) {
     pipe_evict_drain_slices = 0;
     pipe_evict_drain_max_slice = 0;
     pipe_evict_slice_frame = 0;
+    pipe_evict_burst_backoff_until = 0;
     memset(g_evicted_prog_ring, 0, sizeof g_evicted_prog_ring);
     g_evicted_prog_wr = 0;
     pthread_mutex_lock(&gcopy_wb_lock);

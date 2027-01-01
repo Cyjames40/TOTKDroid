@@ -18,9 +18,9 @@ enum {
     ECO_CPU_THERM_STATUS_DROP = 4,       // Android PowerManager THERMAL_STATUS_CRITICAL (4); S22 reports SEVERE (3) at ~38 C
     ECO_CPU_HEADROOM_DROP_MILLI = 900,   // fallback headroom trip when PowerManager thermal status is unavailable
     ECO_CPU_HEADROOM_COOL_MILLI = 800,   // hysteresis cool-down for thermal headroom (<= 0.80)
-    ECO_CPU_SHED_PRIME_TEMP_MC = 41500,  // p19: shed Prime core on render thread (0xF0 -> 0x70) ONLY at >= 41.5 C battery
-    ECO_CPU_SHED_PRIME_COOL_MC = 40500,  // p19: 1.0 C cool-down hysteresis before restoring Prime core (<= 40.5 C)
-    ECO_CPU_SHED_PRIME_STATUS = 3,       // p19: Android PowerManager THERMAL_STATUS_SEVERE (3) sheds Prime; < 3 & <= 40.5 C restores
+    ECO_CPU_SHED_PRIME_TEMP_MC = 42000,  // p24: shed Prime core on render thread (0xF0 -> 0x70) ONLY at >= 42.0 C battery
+    ECO_CPU_SHED_PRIME_COOL_MC = 40500,  // p24: 1.5 C cool-down hysteresis before restoring Prime core (<= 40.5 C)
+    ECO_CPU_SHED_PRIME_STATUS = 4,       // p24: Android PowerManager THERMAL_STATUS_CRITICAL (4) sheds Prime; <= 3 & <= 40.5 C restores
     ECO_CPU_DRS_WARM_TEMP_MC = 38500,    // legacy single-threshold warm DRS trigger (>= 38.5 C)
     ECO_CPU_DRS_COOL_TEMP_MC = 37500,    // legacy 1 C cool-down hysteresis (<= 37.5 C)
     ECO_CPU_DRS_MID_TEMP_MC = 39000,     // p11 stepped DRS ceiling: 1.00x -> 0.90x at >= 39.0 C battery
@@ -43,7 +43,7 @@ static inline bool eco_cpu_env_on(const char *env_val) {
 }
 
 // LARECOMP_ECO_SHED_PRIME (default 1): under LARECOMP_ECO_CPU=1, dynamically sheds the Prime core from the render
-// thread (0xF0 -> 0x70 on S22) ONLY once battery >= 41.5 C or thermal >= 3, restoring 0xF0 at <= 40.5 C and thermal < 3.
+// thread (0xF0 -> 0x70 on S22) ONLY once battery >= 42.0 C or thermal >= 4, restoring 0xF0 at <= 40.5 C and thermal <= 3.
 static inline bool eco_cpu_shed_prime_env_on(const char *env_val) {
     if (!env_val || !*env_val) return true;
     return atoi(env_val) != 0;
@@ -139,10 +139,10 @@ static inline bool eco_cpu_big_only_mask(const long *max_freq_khz, int n, uint64
     return true;
 }
 
-// Hysteresis state machine for thermal Prime-core shedding on the render thread:
-//   - Cool (< 41.5 C and thermal < 3): returns false -> keep Big+Prime (0xF0) for full Cortex-X2 stability.
-//   - Warm/Hot (batt >= 41.5 C or thermal >= 3): transitions to true -> shed Prime, use Big-only (0x70).
-//   - Recovery: returns to false (0xF0) once batt <= 40.5 C (or unavailable) AND thermal < 3 (or unavailable).
+// Hysteresis state machine for thermal Prime-core shedding on the render thread (p24):
+//   - Cool / S22 thermal 3 below 42.0 C (< 42.0 C and thermal <= 3): returns false -> keep Big+Prime (0xF0).
+//   - Hot (batt >= 42.0 C or thermal >= 4): transitions to true -> shed Prime, use Big-only (0x70).
+//   - Recovery: returns to false (0xF0) once batt <= 40.5 C (or unavailable) AND thermal <= 3 (or unavailable).
 static inline bool eco_cpu_shed_prime_step(int batt_temp_mc, int therm_status, bool *shed_active) {
     bool shed = shed_active ? *shed_active : false;
     bool hit_temp = batt_temp_mc >= ECO_CPU_SHED_PRIME_TEMP_MC;

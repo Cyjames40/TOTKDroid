@@ -263,29 +263,31 @@ int main(void) {
     assert(eco_cpu_shed_prime_env_on("0") == false);
     {
         bool shed = false;
-        // p19: Cool (< 41.5 C and thermal < 3) — including 38.6 C / thermal 1 and 41.4 C / thermal 2 — holds Big+Prime (0xF0).
+        // p24: Cool & S22 thermal 3 below 42.0 C (including 38.6 C/t1, 40.1 C/t3, 41.9 C/t3) holds Big+Prime (0xF0).
         assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 38600, 1, &shed) == 0xF0ull && !shed);
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 41400, 2, &shed) == 0xF0ull && !shed);
-        // Battery hits 41.5 C -> sheds Prime to 3 Big cores only (0x70).
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 41500, 2, &shed) == 0x70ull && shed);
-        // 1.0 C cool-down hysteresis holds 0x70 at 41.0 C and 40.6 C.
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 41000, 2, &shed) == 0x70ull && shed);
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 40600, 2, &shed) == 0x70ull && shed);
-        // Cooled to <= 40.5 C with thermal < 3 -> restores Big+Prime (0xF0).
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 40500, 2, &shed) == 0xF0ull && !shed);
-        // PowerManager thermal >= 3 (SEVERE) sheds Prime even when battery is cool.
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 38500, 3, &shed) == 0x70ull && shed);
-        // Stays on 0x70 while thermal == 3 even at 40.5 C.
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 40500, 3, &shed) == 0x70ull && shed);
-        // Thermal drops to < 3 while batt <= 40.5 C -> restores 0xF0.
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 40500, 2, &shed) == 0xF0ull && !shed);
-        // Unavailable battery (-1) + thermal 3 sheds, thermal 2 restores; unavailable thermal (-1) + 41.5 C sheds.
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, -1, 3, &shed) == 0x70ull && shed);
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, -1, 2, &shed) == 0xF0ull && !shed);
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 41500, -1, &shed) == 0x70ull && shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 40100, 3, &shed) == 0xF0ull && !shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 41900, 3, &shed) == 0xF0ull && !shed);
+        // Battery hits 42.0 C -> sheds Prime to 3 Big cores only (0x70).
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 42000, 3, &shed) == 0x70ull && shed);
+        // 1.5 C cool-down hysteresis holds 0x70 at 41.5 C, 41.0 C, and 40.6 C.
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 41500, 3, &shed) == 0x70ull && shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 41000, 3, &shed) == 0x70ull && shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 40600, 3, &shed) == 0x70ull && shed);
+        // Cooled to <= 40.5 C with thermal <= 3 -> restores Big+Prime (0xF0).
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 40500, 3, &shed) == 0xF0ull && !shed);
+        // PowerManager thermal >= 4 (CRITICAL) sheds Prime even when battery is cool.
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 38500, 4, &shed) == 0x70ull && shed);
+        // Stays on 0x70 while thermal == 4 even at 40.5 C.
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 40500, 4, &shed) == 0x70ull && shed);
+        // Thermal drops to <= 3 while batt <= 40.5 C -> restores 0xF0.
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 40500, 3, &shed) == 0xF0ull && !shed);
+        // Unavailable battery (-1) + thermal 4 sheds, thermal 3 restores; unavailable thermal (-1) + 42.0 C sheds.
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, -1, 4, &shed) == 0x70ull && shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, -1, 3, &shed) == 0xF0ull && !shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 42000, -1, &shed) == 0x70ull && shed);
         assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, true, 40500, -1, &shed) == 0xF0ull && !shed);
         // LARECOMP_ECO_SHED_PRIME=0 disables shedding and keeps 0xF0 even when hot.
-        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, false, 42000, 3, &shed) == 0xF0ull && !shed);
+        assert(eco_cpu_active_render_mask(0xF0ull, 0x70ull, false, 42500, 4, &shed) == 0xF0ull && !shed);
     }
 
     // 4-cluster SoC (e.g. Snapdragon 8 Gen 3: 2x little + 2x mid-low + 3x mid-high + 1x prime):
@@ -3796,8 +3798,87 @@ int main(void) {
             assert(heap_tex_min_idle_p23(150ull, true, true, true, true, 12ull, 300u) == 12ull);   // hard_oom -> oom_min_idle
             assert(heap_tex_min_idle_p23(20ull, true, true, true, false, 12ull, 300u) == 20ull);   // capped to normal_idle
         }
+
+        // ---- p24 pass: (1) Sticky <=8 GB vcache raised 40 MB -> 48 MB (stops Castle Ruins 468-540 MB/2s ring spill),
+        //                (2) pipe_evict 30-frame low-yield backoff when non-OOM burst frees < 8 pipelines,
+        //                (3) Sticky prog_evict min idle age raised 45 s -> 60 s (keeping 3 s / 64 max free),
+        //                (4) Prime shed delayed to >= 42.0 C / thermal >= 4 with <= 40.5 C / thermal <= 3 restore,
+        //                (5) vk_pipelines.bin autosave deferred during sticky+in_world yet allowed on !in_world or bg/exit ----
+        {
+            const uint64_t MB24 = 1ull << 20;
+
+            // (1) Sticky <=8 GB vcache budget raised 40 MB -> 48 MB:
+            assert(HEAP_STICKY_VC_BUDGET_MB_P24 == 48);
+            assert(heap_sticky_vc_budget_bytes_p24(48ull * MB24, true, false) == 48ull * MB24);
+            assert(heap_sticky_vc_budget_bytes_p24(48ull * MB24, true, true) == 48ull * MB24);
+            assert(heap_sticky_vc_budget_bytes_p24(64ull * MB24, true, true) == 48ull * MB24);
+            assert(heap_sticky_vc_budget_bytes_p24(32ull * MB24, true, true) == 32ull * MB24);
+            assert(heap_sticky_vc_budget_bytes_p24(64ull * MB24, false, true) == 64ull * MB24);
+            assert(heap_sticky_vc_budget_bytes_p24(0ull, true, true) == 0ull);
+
+            // (2) pipe_evict 30-frame low-yield backoff when non-OOM burst finishes with < 8 pipelines freed:
+            assert(HEAP_PIPE_BURST_LOW_YIELD_MIN_FREED_P24 == 8);
+            assert(HEAP_PIPE_BURST_LOW_YIELD_BACKOFF_FRAMES_P24 == 30);
+            assert(heap_pipe_burst_low_yield_backoff_p24(false, true, 0) == 30ull);
+            assert(heap_pipe_burst_low_yield_backoff_p24(false, true, 1) == 30ull);
+            assert(heap_pipe_burst_low_yield_backoff_p24(false, true, 7) == 30ull);
+            assert(heap_pipe_burst_low_yield_backoff_p24(false, true, 8) == 0ull);
+            assert(heap_pipe_burst_low_yield_backoff_p24(false, true, 64) == 0ull);
+            assert(heap_pipe_burst_low_yield_backoff_p24(false, false, 2) == 0ull);  // non-burst -> no burst backoff
+            assert(heap_pipe_burst_low_yield_backoff_p24(true, true, 1) == 0ull);   // OOM -> never backed off
+
+            bool p24_b = false, p24_c = false;
+            // After low-yield burst at frame 1000, backoff until 1030 blocks frames 1001..1029, allows frame 1030:
+            assert(!heap_pipe_should_evict_slice_p24(1220, 1150, false, true, 50u, 60u, 1001ull, 1000ull, 1030ull,
+                                                     false, 1058, &p24_b, &p24_c) && p24_b && !p24_c);
+            assert(!heap_pipe_should_evict_slice_p24(1220, 1150, false, true, 50u, 60u, 1029ull, 1000ull, 1030ull,
+                                                     false, 1058, &p24_b, &p24_c) && p24_b && !p24_c);
+            assert(heap_pipe_should_evict_slice_p24(1220, 1150, false, true, 51u, 60u, 1030ull, 1000ull, 1030ull,
+                                                    false, 1058, &p24_b, &p24_c) && p24_b && !p24_c);
+            // Active multi-frame drain (draining=true) and OOM always bypass burst backoff:
+            assert(heap_pipe_should_evict_slice_p24(1220, 1150, false, true, 50u, 60u, 1001ull, 1000ull, 1030ull,
+                                                    true, 1058, &p24_b, &p24_c) && p24_c);
+            assert(heap_pipe_should_evict_slice_p24(1220, 1150, true, true, 50u, 60u, 1001ull, 1000ull, 1030ull,
+                                                    false, 1058, &p24_b, &p24_c));
+
+            // (3) Sticky burst prog_evict policy: 3 s cadence / 64 max free / 60 s min idle age (up from 45 s):
+            assert(HEAP_PROG_STICKY_BURST_MIN_AGE_S_P24 == 60u);
+            uint32_t p24_int = 0u, p24_age = 0u;
+            int p24_max = 0;
+            assert(heap_prog_evict_policy_p24(733, 700, true, true, HEAP_MEM_PRESSURE_NONE,
+                                              &p24_int, &p24_max, &p24_age) == true);
+            assert(p24_int == 3u && p24_max == 64 && p24_age == 60u);
+            assert(heap_prog_evict_policy_p24(921, 700, true, true, HEAP_MEM_PRESSURE_WARN,
+                                              &p24_int, &p24_max, &p24_age) == true);
+            assert(p24_int == 3u && p24_max == 64 && p24_age == 60u);
+            assert(heap_prog_evict_policy_p24(732, 700, true, true, HEAP_MEM_PRESSURE_NONE,
+                                              &p24_int, &p24_max, &p24_age) == false);
+            assert(p24_int == 10u && p24_max == 32 && p24_age == 120u);
+
+            // (4) Prime shed policy aligned with compiler throttle (>= 42.0 C || thermal >= 4, restore <= 40.5 C && thermal <= 3):
+            assert(ECO_CPU_SHED_PRIME_TEMP_MC == 42000);
+            assert(ECO_CPU_SHED_PRIME_COOL_MC == 40500);
+            assert(ECO_CPU_SHED_PRIME_STATUS == 4);
+            bool p24_shed = false;
+            assert(eco_cpu_shed_prime_step(40100, 3, &p24_shed) == false && !p24_shed);
+            assert(eco_cpu_shed_prime_step(41900, 3, &p24_shed) == false && !p24_shed);
+            assert(eco_cpu_shed_prime_step(42000, 3, &p24_shed) == true && p24_shed);
+            assert(eco_cpu_shed_prime_step(40600, 3, &p24_shed) == true && p24_shed);
+            assert(eco_cpu_shed_prime_step(40500, 3, &p24_shed) == false && !p24_shed);
+            assert(eco_cpu_shed_prime_step(39500, 4, &p24_shed) == true && p24_shed);
+            assert(eco_cpu_shed_prime_step(40500, 4, &p24_shed) == true && p24_shed);
+            assert(eco_cpu_shed_prime_step(40500, 3, &p24_shed) == false && !p24_shed);
+
+            // (5) pcache autosave deferral during sticky+in_world gameplay (always allowed on !in_world or bg/exit):
+            assert(heap_pcache_autosave_allow_p24(true, true, true, false) == false);   // sticky + in_world -> deferred!
+            assert(heap_pcache_autosave_allow_p24(true, true, false, false) == true);   // loading/menu (!in_world) -> allowed
+            assert(heap_pcache_autosave_allow_p24(true, true, true, true) == true);     // background/exit -> allowed
+            assert(heap_pcache_autosave_allow_p24(true, true, false, true) == true);    // background/exit + !in_world -> allowed
+            assert(heap_pcache_autosave_allow_p24(true, false, true, false) == true);   // non-sticky gameplay -> allowed
+            assert(heap_pcache_autosave_allow_p24(false, true, true, false) == true);   // 12 GB+ -> allowed
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_41.5c_t3 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma1mb_8gb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m + p22_nrm128_romfs32m2s_sticky_1150_700_24m_220m_460m_250t_rt30f + p23_vc40m_vma1mb_tex256k_progevict3s64_45s_ovfps2s_24_60f, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_42.0c_t4 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma1mb_8gb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m + p22_nrm128_romfs32m2s_sticky_1150_700_24m_220m_460m_250t_rt30f + p23_vc40m_vma1mb_tex256k_progevict3s64_45s_ovfps2s_24_60f + p24_pipeprobe_vc48m_pipeburst30f_progevict60s_prime42c_t4_pcache_bg_sticky_defer, snap_large)\n");
     return 0;
 }

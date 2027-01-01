@@ -5517,3 +5517,95 @@ static inline uint64_t heap_tex_min_idle_p23(uint64_t normal_idle, bool overflow
     }
     return cap < normal_idle ? cap : normal_idle;
 }
+
+// ================================================================== p24: Targeted Lookout Landing & Hyrule Castle Town
+// Ruins FPS / frame-time + Game Booster survival pass on 8 GB S22 (7220 MB, API 36, Turnip R4, 0.75X SGSR 1):
+//   (1) Sticky <=8 GB vcache raised 40 MB -> 48 MB (keeps full 48 MB vcache even while sticky, eliminating 468-540 MB/2s
+//       transient ring spills in Hyrule Castle Town Ruins).
+//   (2) 30-frame (~1 s) low-yield backoff in pipe_evict() whenever a non-OOM burst pass finishes having freed < 8
+//       pipelines (stops 1, 2, 2, 5, 1, 1 per-frame burst scan thrash when live sits just above 1150 + 64).
+//   (3) Sticky burst prog_evict() minimum idle age raised 45 s -> 60 s (keeps 3 s cadence & 64 max free so active
+//       town/castle shaders stay warm while stale shrine/field shaders still clear promptly).
+//   (4) Defer mid-gameplay vk_pipelines.bin autosave while tight_ram_8gb && sticky && in_world (always allow on
+//       loading screens / menus [!in_world] and on background/exit [force_bg_or_exit]) to prevent 46 MB RSS spikes
+//       that trigger Samsung SLMK kills of Game Booster.
+enum {
+    HEAP_STICKY_VC_BUDGET_MB_P24 = 48,                    // p24: full 48 MB vcache kept even when sticky
+    HEAP_PIPE_BURST_LOW_YIELD_MIN_FREED_P24 = 8,          // < 8 pipelines freed in a non-OOM burst pass -> backoff
+    HEAP_PIPE_BURST_LOW_YIELD_BACKOFF_FRAMES_P24 = 30,    // 30-frame (~1 s) backoff after low-yield pipe burst scan
+    HEAP_PROG_STICKY_BURST_MIN_AGE_S_P24 = 60u,           // >= 60 s idle floor during sticky prog_evict burst
+};
+
+// (1) Sticky <=8 GB vcache budget: keeps full 48 MB even while sticky (up from p23's 40 MB).
+static inline uint64_t heap_sticky_vc_budget_bytes_p24(uint64_t base_budget, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || !base_budget) return base_budget;
+    uint64_t cap = (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P24 << 20;
+    return base_budget > cap ? cap : base_budget;
+}
+
+// (2) Low-yield burst backoff for pipe_evict(): returns 30 frames when a non-OOM burst pass finishes having freed
+//     fewer than 8 pipelines; 0 otherwise (OOM, non-burst, or >= 8 freed).
+static inline uint64_t heap_pipe_burst_low_yield_backoff_p24(bool oom, bool burst, int freed_total) {
+    if (oom || !burst) return 0ull;
+    return freed_total < (int)HEAP_PIPE_BURST_LOW_YIELD_MIN_FREED_P24
+               ? (uint64_t)HEAP_PIPE_BURST_LOW_YIELD_BACKOFF_FRAMES_P24
+               : 0ull;
+}
+
+// p24 slice gate for pipe_evict(): enforces burst_backoff_until_frame on new non-OOM burst starts while keeping
+// active multi-frame drains, OOM passes, and periodic 10 s checks responsive.
+static inline bool heap_pipe_should_evict_slice_p24(int live_pipes, int keep, bool oom, bool tight_ram_8gb,
+                                                    uint32_t now_s, uint32_t next_s,
+                                                    uint64_t now_frame, uint64_t last_slice_frame,
+                                                    uint64_t burst_backoff_until_frame,
+                                                    bool draining, int drain_target,
+                                                    bool *out_burst, bool *out_continue_drain) {
+    if (out_burst) *out_burst = false;
+    if (out_continue_drain) *out_continue_drain = false;
+    if (oom) return live_pipes > 0;
+    if (keep <= 0) return false;
+    int slack = heap_pipe_burst_slack_p21(tight_ram_8gb);
+    bool burst = live_pipes > keep + slack;
+    if (out_burst) *out_burst = burst;
+    if (draining) {
+        if (live_pipes <= drain_target && !burst) return false;
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        if (out_continue_drain) *out_continue_drain = true;
+        return true;
+    }
+    if (live_pipes <= keep) return false;
+    if (burst) {
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        if (burst_backoff_until_frame && now_frame < burst_backoff_until_frame &&
+            (burst_backoff_until_frame - now_frame) <= (uint64_t)HEAP_PIPE_BURST_LOW_YIELD_BACKOFF_FRAMES_P24)
+            return false;
+        return true;
+    }
+    return now_s >= next_s;
+}
+
+// (3) Sticky prog_evict() policy: 3 s cadence, 64 max free, >= 60 s idle floor during sticky burst (up from 45 s).
+static inline bool heap_prog_evict_policy_p24(int live, int keep, bool tight_ram_8gb, bool sticky, int mem_p,
+                                              uint32_t *out_interval_s, int *out_max_free, uint32_t *out_min_age_s) {
+    bool sticky_burst = tight_ram_8gb && sticky && keep > 0 &&
+                        live > keep + (int)HEAP_PROG_STICKY_BURST_SLACK_P23;
+    if (sticky_burst) {
+        if (out_interval_s) *out_interval_s = (uint32_t)HEAP_PROG_STICKY_BURST_INTERVAL_S_P23;
+        if (out_max_free) *out_max_free = (int)HEAP_PROG_STICKY_BURST_MAX_FREE_P23;
+        if (out_min_age_s) *out_min_age_s = (uint32_t)HEAP_PROG_STICKY_BURST_MIN_AGE_S_P24;
+        return true;
+    }
+    if (out_interval_s) *out_interval_s = (mem_p >= HEAP_MEM_PRESSURE_WARN) ? 5u : 10u;
+    if (out_max_free) *out_max_free = 32;
+    if (out_min_age_s) *out_min_age_s = (mem_p > HEAP_MEM_PRESSURE_NONE || (keep > 0 && live > keep + 64)) ? 60u : 120u;
+    return false;
+}
+
+// (4) Defer mid-gameplay vk_pipelines.bin autosave while tight_ram_8gb && sticky && in_world:
+//     - Always returns true on backgrounding/exit (force_bg_or_exit) OR outside 3D gameplay (!in_world: loading/menus).
+//     - Returns false during active 3D gameplay (in_world) when tight_ram_8gb && sticky is active.
+static inline bool heap_pcache_autosave_allow_p24(bool tight_ram_8gb, bool sticky,
+                                                  bool in_world, bool force_bg_or_exit) {
+    if (force_bg_or_exit || !in_world) return true;
+    return !(tight_ram_8gb && sticky);
+}

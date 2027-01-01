@@ -1,6 +1,7 @@
 // Vulkan device, window, swapchain and presentation (counterpart of the window/present half of metal.m).
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -1157,6 +1158,8 @@ static void create_device(void) {
 #endif
     // Enable Vulkan 1.3 pipelineCreationCacheControl on verified Mali r49+ and RADV drivers so warm cache hits
     // resolve inline without skipping frames (LARECOMP_VK_CACHE_CTRL=1/0 overrides, LARECOMP_VK_NO_CACHE_CTRL=1: off).
+    // p24 (b2a426d): enable f13.pipelineCreationCacheControl whenever Vulkan 1.3 exposes it so Turnip/RADV can use
+    // pipe_probe() (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) for cached pipelines without queuing.
     const char *pcc_env = getenv("LARECOMP_VK_CACHE_CTRL");
     bool no_pcc = env_on("LARECOMP_VK_NO_CACHE_CTRL");
     bool no_pcache = getenv("LARECOMP_VK_NO_PIPELINE_CACHE") != NULL;
@@ -1165,9 +1168,15 @@ static void create_device(void) {
     g_vk.pipe_cache_ctrl = vk_pipe_cache_ctrl_select(
         g_vk.api, h13.pipelineCreationCacheControl, (uint32_t)driver.driverID, driver.driverInfo,
         driver_props, pcc_env, no_pcc, no_pcache, &pcc_enable_v13, &pcc_why);
-    if (g_vk.api >= VK_API_VERSION_1_3)
-        f13.pipelineCreationCacheControl = pcc_enable_v13;
-    LOG("[vk-cap] pipeline cache control: %s (%s)\n", g_vk.pipe_cache_ctrl ? "on" : "off", pcc_why);
+    bool pcc_probe_on = false;
+    if (g_vk.api >= VK_API_VERSION_1_3) {
+        extern bool vk_pipe_probe_ok;  // (exec.c pipe_probe: a pipeline only if the driver needn't compile it)
+        vk_pipe_probe_ok = h13.pipelineCreationCacheControl;
+        f13.pipelineCreationCacheControl = h13.pipelineCreationCacheControl;
+        pcc_probe_on = h13.pipelineCreationCacheControl != VK_FALSE;
+    }
+    LOG("[vk-cap] pipeline cache control: %s (%s)\n", (g_vk.pipe_cache_ctrl || pcc_probe_on) ? "on" : "off",
+        g_vk.pipe_cache_ctrl ? pcc_why : pcc_probe_on ? "vk1.3 pipe_probe" : pcc_why);
 #endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
@@ -1334,36 +1343,54 @@ static bool vk_pipeline_cache_save_ex(bool check_mem, bool request_purge, size_t
 #else
     (void)check_mem;
 #endif
+    // (5d0a96c: room for pipelines compiled between the two calls so the driver doesn't return VK_INCOMPLETE)
+    size_t alloc_sz = sz + (sz >> 4);
+#ifdef __ANDROID__
+    if (alloc_sz > max_bytes) alloc_sz = max_bytes;
+#else
+    if (alloc_sz > VK_BACKEND_PIPELINE_CACHE_MAX) alloc_sz = VK_BACKEND_PIPELINE_CACHE_MAX;
+#endif
     void *data = NULL;
 #ifdef __ANDROID__
     bool used_mmap = false;
-    data = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    data = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (data != MAP_FAILED) used_mmap = true;
-    else data = malloc(sz);
+    else data = malloc(alloc_sz);
 #else
-    data = malloc(sz);
+    data = malloc(alloc_sz);
 #endif
     if (!data) {
-        LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", sz);
+        LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", alloc_sz);
         pthread_mutex_unlock(&g_pcache_io_lock);
         return false;
     }
+    size_t read_sz = alloc_sz;
     bool saved_ok = false;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &read_sz, data) == VK_SUCCESS && read_sz) {
         mkdir("cache", 0755);
+        // (5d0a96c: flush + fsync + close before atomic rename so a failed/killed write never corrupts vk_pipelines.bin)
+        errno = 0;
         FILE *f = fopen("cache/vk_pipelines.bin.tmp", "wb");
-        if (f) {
-            bool ok = fwrite(data, 1, sz, f) == sz;
-            fclose(f);
-            if (ok) {
-                remove("cache/vk_pipelines.bin");
-                rename("cache/vk_pipelines.bin.tmp", "cache/vk_pipelines.bin");
-                saved_ok = true;
-            }
+        bool ok = f && fwrite(data, 1, read_sz, f) == read_sz && !fflush(f);
+#ifndef _WIN32
+        ok = ok && !fsync(fileno(f));
+#endif
+        int err = errno;
+        if (f && fclose(f) && ok) ok = false, err = errno;  // (a full storage may only show here)
+#ifdef _WIN32
+        if (ok) remove("cache/vk_pipelines.bin");
+#endif
+        if (ok && rename("cache/vk_pipelines.bin.tmp", "cache/vk_pipelines.bin")) ok = false, err = errno;
+        if (ok) {
+            saved_ok = true;
+            sz = read_sz;
+        } else {
+            LOG("[vk-cache] save failed: %zu KB not written (%s)\n", read_sz >> 10, strerror(err));
+            if (f) remove("cache/vk_pipelines.bin.tmp");
         }
     }
 #ifdef __ANDROID__
-    if (used_mmap) munmap(data, sz);
+    if (used_mmap) munmap(data, alloc_sz);
     else free(data);
 #else
     free(data);
@@ -2876,10 +2903,14 @@ void nvn_background(bool on);
 // game goes on, so the time away is never one of its frames)
 static _Atomic unsigned g_background_count;
 unsigned vk_background_count(void) { return g_background_count; }
+static void pcache_request_background_save(void);  // (defined below with the async saver thread)
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
     extern void vk_gpu_turbo_background(bool bg);  // (gpu_floor.c: the device's GPU clock given back meanwhile)
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true), vk_gpu_turbo_background(true);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+        g_background_count++, nvn_background(true), vk_gpu_turbo_background(true);
+        pcache_request_background_save();  // (5d0a96c: SDL delivers background events to watches only, not the main loop)
+    }
     else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND)
         g_background_count++, nvn_background(false), vk_gpu_turbo_background(false);
     return true;
@@ -3253,6 +3284,7 @@ static uint32_t pcs_pipe_head, pcs_pipe_tail;
 static uint32_t pcs_pipes_destroyed_since_purge;
 static size_t pcs_saved;      // (the cache's size at the last read or save)
 static uint64_t pcs_saved_ms, pcs_last_purge_ms, pcs_last_cold_purged;
+static _Atomic bool pcs_deferred_sticky;  // (p24: true when autosave was deferred during sticky gameplay)
 static unsigned pcs_big_mb(void) {
     extern bool vk_low_ram(void), vk_tight_ram_8gb(void);
     return heap_pcache_big_mb(vk_low_ram(), vk_tight_ram_8gb(), getenv("LARECOMP_PCACHE_BIG_MB"));
@@ -3263,6 +3295,17 @@ static uint64_t pcs_big_wait_ms(void) {
 }
 static void pcs_save_if_grown(bool bg_urgent) {
     if (!g_vk.dev || !g_vk.pcache || getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return;
+    extern bool vk_tight_ram_8gb(void);
+    if (!heap_pcache_autosave_allow_p24(vk_tight_ram_8gb(), vk_os_trim_sticky(), vk_in_world(), bg_urgent)) {
+        atomic_store_explicit(&pcs_deferred_sticky, true, memory_order_relaxed);
+        static bool told_sticky_defer;
+        if (!told_sticky_defer) {
+            told_sticky_defer = true;
+            LOG("[vk-cache] autosave deferred during sticky gameplay (will save on loading screen / background)\n");
+        }
+        return;
+    }
+    atomic_store_explicit(&pcs_deferred_sticky, false, memory_order_relaxed);
     uint64_t t0 = SDL_GetTicks();
     size_t sz = 0;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
@@ -3439,8 +3482,10 @@ static void pcache_autosave_poll(void) {
     static uint64_t last_save_poll, last_mem_poll;
     uint64_t now = SDL_GetTicks();
     if (!g_vk.dev) return;
-    if (g_vk.pcache && now - last_save_poll > 30000 && !getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) {
+    bool deferred_flush = atomic_load_explicit(&pcs_deferred_sticky, memory_order_relaxed) && !vk_in_world();
+    if (g_vk.pcache && (deferred_flush || now - last_save_poll > 30000) && !getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) {
         last_save_poll = now;
+        if (deferred_flush) atomic_store_explicit(&pcs_deferred_sticky, false, memory_order_relaxed);
         if (pcache_saver_ensure_thread()) {
             pthread_mutex_lock(&pcs_lock);
             pcs_req = true;
@@ -3492,9 +3537,6 @@ int ui_run(void) {
         while (SDL_PollEvent(&e)) {
 #else
         while (SDL_WaitEventTimeout(&e, 16)) {
-#endif
-#ifdef __ANDROID__
-            if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) pcache_request_background_save();  // (non-blocking dirty save + Scudo purge before lmkd)
 #endif
             if (e.type == SDL_EVENT_QUIT) rt_window_closed();
             extern bool input_user_blocked(const SDL_Event *e);
