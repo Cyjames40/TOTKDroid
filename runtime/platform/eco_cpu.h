@@ -495,3 +495,33 @@ static inline bool eco_cpu_guest_worker_should_pin(bool env_on, bool eco_cpu_on,
     if (!total_ram_bytes || total_ram_bytes >= ((uint64_t)ECO_CPU_GUEST_WORKER_MAX_RAM_GB << 30)) return false;
     return guest_prio >= ECO_CPU_GUEST_WORKER_MIN_PRIO;
 }
+
+// p26: Uncapped CPU clock-cap drop logging (replaces hard nlog < 40 cutoff that went silent after ~100 s):
+//   - First 24 logs fire on every cap change.
+//   - After 24 logs, rate-limited to at most once every 5 s whenever any cluster cap drops below 2000 MHz
+//     OR changes significantly (>= 200 MHz delta from last logged cap).
+enum {
+    ECO_CPU_CLK_LOG_BURST_CAP_P26 = 24,
+    ECO_CPU_CLK_LOG_RATE_LIMIT_NS_P26 = 5000000000ull,
+    ECO_CPU_CLK_LOG_DROP_KHZ_P26 = 2000000L,
+    ECO_CPU_CLK_LOG_SIG_DELTA_KHZ_P26 = 200000L,
+};
+
+static inline bool eco_cpu_clock_cap_should_log_p26(long low_khz, long best_khz,
+                                                    long last_logged_low_khz, long last_logged_best_khz,
+                                                    int nlog, uint64_t now_ns, uint64_t last_log_ns) {
+    if (low_khz == last_logged_low_khz && best_khz == last_logged_best_khz) return false;
+    if (nlog < (int)ECO_CPU_CLK_LOG_BURST_CAP_P26) return true;
+    if (last_log_ns && now_ns >= last_log_ns &&
+        (now_ns - last_log_ns) < (uint64_t)ECO_CPU_CLK_LOG_RATE_LIMIT_NS_P26)
+        return false;
+    bool below_2ghz = (best_khz > 0 && best_khz < (long)ECO_CPU_CLK_LOG_DROP_KHZ_P26) ||
+                      (low_khz > 0 && low_khz < (long)ECO_CPU_CLK_LOG_DROP_KHZ_P26);
+    long db = best_khz - last_logged_best_khz;
+    if (db < 0) db = -db;
+    long dl = low_khz - last_logged_low_khz;
+    if (dl < 0) dl = -dl;
+    bool sig_change = db >= (long)ECO_CPU_CLK_LOG_SIG_DELTA_KHZ_P26 ||
+                      dl >= (long)ECO_CPU_CLK_LOG_SIG_DELTA_KHZ_P26;
+    return below_2ghz || sig_change;
+}

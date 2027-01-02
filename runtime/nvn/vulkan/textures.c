@@ -961,9 +961,10 @@ static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t r
     // Low RAM (exec.c vk_low_ram, or LARECOMP_HALF_TEXTURES=1 / 0): skip mip 0 on compressed color textures
     // (>= LARECOMP_HALF_TEX_MIN_DIM, default 256; 0 disables halving). p22: on <= 8 GB tight RAM, BC5 / BC4 / RG8 /
     // SNORM normal & terrain maps stay full only up to 128 px (512 px on 12 GB+, LARECOMP_HALF_TEX_NRM_MAX_DIM).
-    // p25: on <= 8 GB tight RAM, >= 1024 px compressed 2D diffuse textures with levels >= 3 and w,h >= 256 skip
-    // mip 0 and mip 1 (skip=2: 1024->256, 2048->512; overridable via LARECOMP_HALF_TEX_BIG_MIN_DIM, 0 disables),
-    // while normal/terrain maps (including 5120x5120 fmt 0x49) and 256-512 px diffuse textures stay at skip=1.
+    // p25/p26: on <= 8 GB tight RAM, >= 1024 px compressed 2D diffuse & BC5 normal (0x4B/0x4C) textures with
+    // levels >= 3 and w,h >= 256 skip mip 0 and mip 1 (skip=2: 1024->256, 2048->512; overridable via
+    // LARECOMP_HALF_TEX_BIG_MIN_DIM, 0 disables), while BC4 terrain heightmaps (0x49/0x4A, e.g. 5120x5120) and
+    // <= 512 px BC5 normal / 256-512 px diffuse textures stay at skip=1 (<= 128 px normals at skip=0).
     static int half = -1;
     static bool tight_8gb = false;
     static uint32_t min_dim = HEAP_HALF_TEX_MIN_DIM_DEFAULT;
@@ -981,7 +982,7 @@ static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t r
             if (min_dim > 0) {
                 LOG("[vk] textures from their second level (half size): low RAM\n");
                 if (tight_8gb && big_min_dim > 0u) {
-                    LOG("[vk] half-size mip skip threshold: >= %u px (normal maps <= %u kept full, >= %u px diffuse skip=2 on <=8GB)\n",
+                    LOG("[vk] half-size mip skip threshold: >= %u px (normal maps <= %u kept full, >= %u px diffuse+BC5 skip=2 on <=8GB)\n",
                         min_dim, nrm_max_dim, big_min_dim);
                 } else {
                     LOG("[vk] half-size mip skip threshold: >= %u px (normal maps <= %u kept full, LARECOMP_HALF_TEX_MIN_DIM)\n",
@@ -995,7 +996,7 @@ static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t r
     }
     bool depthfmt = renderer_format_is_depth(t->format);
     bool compressed = t->layout.fmt && t->layout.fmt->bw > 1;
-    return heap_tex_half_skip_levels_p25(half != 0, tight_8gb, min_dim, nrm_max_dim, big_min_dim,
+    return heap_tex_half_skip_levels_p26(half != 0, tight_8gb, min_dim, nrm_max_dim, big_min_dim,
                                          t->format, compressed, depthfmt, rs_group, t->flags,
                                          type == VK_IMAGE_TYPE_2D, samples, levels, t->layout.levels, tw, th);
 }
@@ -2299,7 +2300,7 @@ bool vk_textures_area_load_trim_slice(void) {
         freed_rt += evict_texture_entry(b);
         evicted_rt_a++;
     }
-    uint64_t target = heap_area_load_trim_target_bytes(tex_effective_budget());
+    uint64_t target = heap_area_load_trim_target_bytes_p26(tex_effective_budget(), vk_tight_ram_8gb());
     int evicted = 0;
     uint64_t freed_tex = 0;
     bool more = (evicted_rt_a >= max_rt);
@@ -2396,7 +2397,7 @@ void vk_textures_reload_trim(void) {
             __atomic_load_n(&g_tex_resident, __ATOMIC_RELAXED));
     }
     uint64_t budget = tex_effective_budget();
-    uint64_t target = heap_area_load_trim_target_bytes(budget);
+    uint64_t target = heap_area_load_trim_target_bytes_p26(budget, vk_tight_ram_8gb());
     if (budget && tex_effective_live_bytes() > target) {
         tex_evict_to_target(budget, target,
                             heap_tex_evict_idle_frames(g_tex_idle_env), true, true, true, true, false,

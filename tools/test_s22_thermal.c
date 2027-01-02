@@ -391,8 +391,9 @@ int main(void) {
     assert(heap_placed_tight_ram(false, 7400ull << 20) == false);     // 8 GB phone without placed heap
     assert(heap_placed_tight_ram(true, 0) == false);                  // unknown RAM
 
-    // Chunk size: 16 MB on low_ram or <10 GB placed-heap; 64 MB on 12 GB placed or 8 GB non-placed; env overrides & clamps.
-    assert(heap_ring_chunk_size_bytes(false, true, 0) == (16ull << 20));
+    // Chunk size: 8 MB on <=8 GB tight RAM (p26), 16 MB on non-8GB low_ram, 64 MB on 12 GB+; env overrides & clamps.
+    assert(heap_ring_chunk_size_bytes(false, true, 0) == (8ull << 20));
+    assert(heap_ring_chunk_size_bytes(true, true, 0) == (8ull << 20));
     assert(heap_ring_chunk_size_bytes(true, false, 0) == (16ull << 20));
     assert(heap_ring_chunk_size_bytes(false, false, 0) == (64ull << 20));
     assert(heap_ring_chunk_size_bytes(false, true, 32) == (32ull << 20));
@@ -456,20 +457,20 @@ int main(void) {
     }
 
     // End-to-end simulation of a Purah Pad map / inventory / pause menu burst on 8 GB placed heap:
-    // 5 chunks active during burst (4 x 16 MB + 1 x 32 MB oversized = 96 MB peak, vs 256+ MB legacy),
-    // retiring cleanly back to 2 x 16 MB = 32 MB (0 permanent retention) after closing the menu.
+    // 5 chunks active during burst (4 x 8 MB + 1 x 16 MB oversized = 48 MB peak, vs 256+ MB legacy),
+    // retiring cleanly back to 2 x 8 MB = 16 MB (0 permanent retention) after closing the menu.
     {
         uint64_t csize = heap_ring_chunk_size_bytes(false, true, 0);
         int keep = heap_ring_keep_count(false, true, 0);
         uint64_t idle = heap_ring_idle_frames(false, true, 0);
-        assert(csize == 16 * MB && keep == 2 && idle == 150);
+        assert(csize == 8 * MB && keep == 2 && idle == 150);
         struct { uint64_t size, seq, frame; } sim[8] = {
-            {16 * MB, 100, 1000}, {32 * MB, 101, 1001}, {16 * MB, 102, 1002},
-            {16 * MB, 103, 1003}, {16 * MB, 104, 1004},
+            {8 * MB, 100, 1000}, {16 * MB, 101, 1001}, {8 * MB, 102, 1002},
+            {8 * MB, 103, 1003}, {8 * MB, 104, 1004},
         };
         int n = 5, act = 0;
         // 150 frames later (menu closed, GPU caught up to seq 104): chunks 2,3,4 (>keep) and chunk 1 (oversized) retire,
-        // leaving 2 normal chunks once a second 16 MB chunk is used (or 1 active + 1 kept = 32 MB max).
+        // leaving 2 normal chunks once a second 8 MB chunk is used (or 1 active + 1 kept = 16 MB max).
         uint64_t now = 1200, done = 104;
         for (int i = n - 1; i >= 0; i--) {
             if (!heap_ring_should_retire_chunk(n, keep, sim[i].size, csize, i == act, sim[i].seq, done, sim[i].frame, now, idle))
@@ -477,8 +478,8 @@ int main(void) {
             sim[i] = sim[--n];
             if (act == n) act = i;
         }
-        // Only active chunk 0 (16 MB) remains because chunks 2..4 were >keep and chunk 1 was oversized (32 MB > 16 MB).
-        assert(n == 1 && sim[0].size == 16 * MB);
+        // Only active chunk 0 (8 MB) remains because chunks 2..4 were >keep and chunk 1 was oversized (16 MB > 8 MB).
+        assert(n == 1 && sim[0].size == 8 * MB);
     }
 
     // --- 4c. Placed-heap 8 GB alias guest texture pageout (LARECOMP_ALIAS_TEX_PAGEOUT) ---
@@ -3975,8 +3976,132 @@ int main(void) {
             assert(heap_pipe_probe_budget_us_p25("3000") == 3000ull);
             assert(heap_pipe_probe_budget_us_p25("8000") == 8000ull);
         }
+
+        // ---- p26 pass: (1) Deeper area-load trim on <=8 GB (96 MB tex target, 400 pipes >=5 s, 250 progs >=10 s),
+        //                (2) 8 MB transient ring chunks on <=8 GB (16 MB keep=2 steady, 24 MB 3-chunk burst cap),
+        //                (3) Sticky <=8 GB caps lowered to 850 pipes / 550 progs + 5 s severe burst pipe age floor (> keep+128),
+        //                (4) skip=2 extended to >=1024 px BC5 0x4B/0x4C normal maps while strictly protecting BC4 0x49/0x4A
+        //                    terrain heightmaps & <=512 px normals at skip<=1,
+        //                (5) Uncapped CPU clock-cap drop logging (24 initial + 5 s rate-limited <2000 MHz / >=200 MHz) ----
+        {
+            const uint64_t MB26 = 1ull << 20;
+            const uint64_t S26 = 1000000000ull;
+
+            // (1) Area-load trim: 96 MB texture target + 400 pipes (>=5 s) / 250 progs (>=10 s) on <=8 GB:
+            assert(HEAP_AREA_LOAD_TRIM_TARGET_TIGHT_8GB_MB_P26 == 96);
+            assert(HEAP_AREA_LOAD_PIPE_KEEP_P26 == 400);
+            assert(HEAP_AREA_LOAD_PIPE_MIN_AGE_S_P26 == 5u);
+            assert(HEAP_AREA_LOAD_PROG_KEEP_P26 == 250);
+            assert(HEAP_AREA_LOAD_PROG_MIN_AGE_S_P26 == 10u);
+            assert(heap_area_load_trim_target_bytes_p26(285ull * MB26, true) == 96ull * MB26);
+            assert(heap_area_load_trim_target_bytes_p26(220ull * MB26, true) == 96ull * MB26);
+            assert(heap_area_load_trim_target_bytes_p26(80ull * MB26, true) == 80ull * MB26);  // capped to budget if lower
+            assert(heap_area_load_trim_target_bytes_p26(0ull, true) == 96ull * MB26);
+            assert(heap_area_load_trim_target_bytes_p26(285ull * MB26, false) == 160ull * MB26); // 12 GB+ stays 160 MB
+            assert(heap_area_load_pipe_keep_p26(1800, true) == 400);
+            assert(heap_area_load_pipe_keep_p26(300, true) == 300);
+            assert(heap_area_load_pipe_keep_p26(0, true) == 0);
+            assert(heap_area_load_pipe_keep_p26(1800, false) == 1800);
+            assert(heap_area_load_prog_keep_p26(1000, true) == 250);
+            assert(heap_area_load_prog_keep_p26(200, true) == 200);
+            assert(heap_area_load_prog_keep_p26(0, true) == 0);
+            assert(heap_area_load_prog_keep_p26(1000, false) == 1000);
+
+            // (2) 8 MB transient ring chunk size on <=8 GB (16 MB keep=2 steady, 24 MB 3-chunk burst cap):
+            assert(HEAP_RING_CHUNK_TIGHT_8GB_MB_P26 == 8);
+            uint64_t c8 = heap_ring_chunk_size_bytes(false, true, 0L);
+            int k2 = heap_ring_keep_count(false, true, 0L);
+            int max3 = heap_ring_max_chunks_p21(true, true, 7013ull, 7013ull, true, HEAP_MEM_PRESSURE_NONE, 0L, c8);
+            assert(c8 == 8ull * MB26 && k2 == 2 && (uint64_t)k2 * c8 == 16ull * MB26);
+            assert(max3 == 3 && (uint64_t)max3 * c8 == 24ull * MB26);
+            assert(heap_ring_chunk_size_bytes(true, true, 0L) == 8ull * MB26);
+            assert(heap_ring_chunk_size_bytes(true, false, 0L) == 16ull * MB26);  // non-8GB low-RAM keeps 16 MB
+            assert(heap_ring_chunk_size_bytes(false, false, 0L) == 64ull * MB26); // 12 GB+ keeps 64 MB
+            assert(heap_ring_chunk_size_bytes(false, true, 16L) == 16ull * MB26); // LARECOMP_RING_CHUNK_MB overrides
+            assert(heap_ring_chunk_size_bytes(false, true, 4L) == 4ull * MB26);
+
+            // (3) Sticky <=8 GB caps: 850 pipes / 550 progs + 5 s severe burst pipe age floor (> keep+128):
+            assert(HEAP_STICKY_PIPE_KEEP_P26 == 850);
+            assert(HEAP_STICKY_PROG_KEEP_P26 == 550);
+            assert(HEAP_PIPE_SEVERE_BURST_SLACK_P26 == 128);
+            assert(HEAP_PIPE_SEVERE_BURST_MIN_AGE_S_P26 == 5u);
+            assert(heap_sticky_pipe_keep_p26(1800, true, false) == 1800);
+            assert(heap_sticky_pipe_keep_p26(1800, true, true) == 850);
+            assert(heap_sticky_pipe_keep_p26(700, true, true) == 700);
+            assert(heap_sticky_pipe_keep_p26(1800, false, true) == 1800);
+            assert(heap_pipe_mem_trim_target_p26(1800, 2, true) == 850);
+            assert(heap_pipe_mem_trim_target_p26(1800, 2, false) == 1400);
+            assert(heap_pipe_mem_trim_target_p26(1800, 1, true) == 1800);
+            assert(heap_sticky_prog_keep_p26(1000, true, false) == 1000);
+            assert(heap_sticky_prog_keep_p26(1000, true, true) == 550);
+            assert(heap_sticky_prog_keep_p26(500, true, true) == 500);
+            assert(heap_sticky_prog_keep_p26(1000, false, true) == 1000);
+
+            // Two-tier sticky prog_evict at keep=550: 60 s for 583..650, 45 s for > 650:
+            uint32_t p26_int = 0u, p26_age = 0u;
+            int p26_max = 0;
+            assert(!heap_prog_evict_policy_p25(582, 550, true, true, HEAP_MEM_PRESSURE_NONE, &p26_int, &p26_max, &p26_age));
+            assert(heap_prog_evict_policy_p25(583, 550, true, true, HEAP_MEM_PRESSURE_NONE, &p26_int, &p26_max, &p26_age) &&
+                   p26_int == 3u && p26_max == 64 && p26_age == 60u);
+            assert(heap_prog_evict_policy_p25(650, 550, true, true, HEAP_MEM_PRESSURE_WARN, &p26_int, &p26_max, &p26_age) &&
+                   p26_int == 3u && p26_max == 64 && p26_age == 60u);
+            assert(heap_prog_evict_policy_p25(651, 550, true, true, HEAP_MEM_PRESSURE_NONE, &p26_int, &p26_max, &p26_age) &&
+                   p26_int == 3u && p26_max == 64 && p26_age == 45u);
+
+            // Severe burst 5 s pipe pass ONLY when !oom && tight8 && sticky && live > keep+128 (> 978 at keep=850):
+            assert(!heap_pipe_severe_burst_5s_allow_p26(false, true, true, 978, 850));  // at boundary -> 15 s floor
+            assert(heap_pipe_severe_burst_5s_allow_p26(false, true, true, 979, 850));   // > keep+128 -> 5 s pass!
+            assert(heap_pipe_severe_burst_5s_allow_p26(false, true, true, 1419, 850));  // Lookout Landing overhang -> 5 s pass!
+            assert(!heap_pipe_severe_burst_5s_allow_p26(false, true, false, 1419, 850)); // non-sticky -> blocked
+            assert(!heap_pipe_severe_burst_5s_allow_p26(false, false, true, 1419, 850)); // 12 GB+ -> blocked
+            assert(!heap_pipe_severe_burst_5s_allow_p26(true, true, true, 1419, 850));   // OOM uses OOM path
+            assert(heap_pipe_evict_pass_count_p26(false, false) == 4);
+            assert(heap_pipe_evict_pass_count_p26(false, true) == 5);
+            assert(heap_pipe_evict_pass_count_p26(true, false) == 5);
+            assert(heap_pipe_evict_pass_age_s_p26(3, false, true) == 15u);
+            assert(heap_pipe_evict_pass_age_s_p26(4, false, true) == 5u);
+            assert(heap_pipe_evict_pass_age_s_p26(4, true, false) == 0u);  // OOM pass 4 stays 0 s (with 32-sub seq guard)
+
+            // (4) skip=2 on >=1024 px BC5 0x4B/0x4C normal maps while keeping BC4 0x49/0x4A heightmaps & <=512 px normals at skip=1:
+            assert(heap_tex_is_terrain_height_fmt_p26(0x49u) == true);
+            assert(heap_tex_is_terrain_height_fmt_p26(0x4Au) == true);
+            assert(heap_tex_is_terrain_height_fmt_p26(0x4Bu) == false);
+            assert(heap_tex_is_terrain_height_fmt_p26(0x4Cu) == false);
+            assert(heap_tex_is_terrain_height_fmt_p26(0x4Eu) == false);
+            // >= 1024 px BC5 normal maps (0x4B/0x4C) -> skip=2 on <=8 GB:
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x4B, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == 2u);
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x4C, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 2u);
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x4C, true, false, 0, 0, true, 1, 10, 10, 1024, 512) == 2u);
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x4B, true, false, 0, 0, true, 1, 3, 3, 1024, 256) == 2u);
+            // >= 1024 px compressed diffuse still gets skip=2:
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x4E, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 2u);
+            // BC4 0x49 / 0x4A terrain heightmaps (including 5120x5120 partial upload) strictly stay at skip=1!
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x49, true, false, 0, 0, true, 1, 6, 6, 5120, 5120) == 1u);
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x49, true, false, 0, 0, true, 1, 10, 10, 1024, 1024) == 1u);
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x4A, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 1u);
+            // <= 512 px BC5 normal maps stay at skip=1 (even if big_min_dim=512!), <= 128 px normals stay at skip=0:
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x4B, true, false, 0, 0, true, 1, 9, 9, 512, 512) == 1u);
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x4C, true, false, 0, 0, true, 1, 8, 8, 256, 256) == 1u);
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 512, 0x4C, true, false, 0, 0, true, 1, 9, 9, 512, 512) == 1u);
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x4C, true, false, 0, 0, true, 1, 7, 7, 128, 128) == 0u);
+            // Edge guards: levels==2, side < 256, big_min_dim==0 (LARECOMP_HALF_TEX_BIG_MIN_DIM=0), 12 GB+ (!tight8) -> skip=1:
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x4C, true, false, 0, 0, true, 1, 2, 10, 1024, 1024) == 1u);
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 1024, 0x4C, true, false, 0, 0, true, 1, 10, 10, 1024, 128) == 1u);
+            assert(heap_tex_half_skip_levels_p26(true, true, 256, 128, 0, 0x4C, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 1u);
+            assert(heap_tex_half_skip_levels_p26(true, false, 256, 512, 1024, 0x4C, true, false, 0, 0, true, 1, 11, 11, 2048, 2048) == 1u);
+
+            // (5) Uncapped CPU clock-cap drop logging (first 24 unconditional, then 5 s rate-limited for <2000 MHz or >=200 MHz change):
+            assert(!eco_cpu_clock_cap_should_log_p26(2496000, 2995200, 2496000, 2995200, 0, 10 * S26, 0));
+            assert(eco_cpu_clock_cap_should_log_p26(2496000, 2800000, 2496000, 2995200, 23, 10 * S26, 9 * S26)); // < 24 logs immediately
+            // After 24 logs: drop below 2000 MHz rate-limited to 5 s (never permanently silenced!):
+            assert(!eco_cpu_clock_cap_should_log_p26(1785600, 1824000, 2496000, 2995200, 50, 14 * S26, 10 * S26)); // 4 s < 5 s
+            assert(eco_cpu_clock_cap_should_log_p26(1785600, 1824000, 2496000, 2995200, 50, 15 * S26, 10 * S26));  // 5 s -> logs!
+            // Minor jitter >= 2000 MHz (< 200 MHz delta) stays quiet after 24 logs; >= 200 MHz jump logs after 5 s:
+            assert(!eco_cpu_clock_cap_should_log_p26(2400000, 2900000, 2496000, 2995200, 50, 20 * S26, 10 * S26));
+            assert(eco_cpu_clock_cap_should_log_p26(2200000, 2995200, 2496000, 2995200, 50, 20 * S26, 10 * S26));
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_42.0c_t4 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma1mb_8gb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m + p22_nrm128_romfs32m2s_sticky_1150_700_24m_220m_460m_250t_rt30f + p23_vc40m_vma1mb_tex256k_progevict3s64_45s_ovfps2s_24_60f + p24_pipeprobe_vc48m_pipeburst30f_progevict60s_prime42c_t4_pcache_bg_sticky_defer + p25_skip2_1024diffuse_prog_60s45s_pipeprobe5ms, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_42.0c_t4 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma1mb_8gb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m + p22_nrm128_romfs32m2s_sticky_1150_700_24m_220m_460m_250t_rt30f + p23_vc40m_vma1mb_tex256k_progevict3s64_45s_ovfps2s_24_60f + p24_pipeprobe_vc48m_pipeburst30f_progevict60s_prime42c_t4_pcache_bg_sticky_defer + p25_skip2_1024diffuse_prog_60s45s_pipeprobe5ms + p26_areaload96m_400p_250prog_ring8m24m_sticky850_550_5sburst_bc5skip2_clkcaplog, snap_large)\n");
     return 0;
 }

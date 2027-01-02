@@ -1558,11 +1558,10 @@ void plat_render_follow_clock(void) {
             n = c + 1;
         }
         bool prev_shed = eco_shed_active;
-        int batt_mc = -1, tstat = -1;
+        int batt_mc = plat_batt_temp_mc();
+        int tstat = plat_thermal_status();
         uint64_t want_eco_mask = eco_render_mask;
         if (eco_render_mask) {
-            batt_mc = plat_batt_temp_mc();
-            tstat = plat_thermal_status();
             want_eco_mask = eco_cpu_active_render_mask(eco_render_mask, eco_big_only_mask, eco_shed_on,
                                                        batt_mc, tstat, &eco_shed_active);
         }
@@ -1599,21 +1598,24 @@ void plat_render_follow_clock(void) {
             if (!split) fast = any;
             else k = CPU_COUNT(&fast);
         }
-        static long last_best, last_low;
-        if (best != last_best || low != last_low) {
-            static int nlog;
-            if (nlog++ < 40) {
-                if (use_eco)
-                    LOG("[android] cpu clock caps: %ld..%ld MHz; eco-cpu render mask %#llx (%d cores, %ld..%ld MHz %s)\n",
-                        low / 1000, best / 1000, (unsigned long long)online_render, k,
-                        eco_shed_active ? eco_big_min_mhz : eco_min_mhz,
-                        eco_shed_active ? eco_big_max_mhz : eco_max_mhz,
-                        eco_shed_active ? "big-only" : "big+prime");
-                else
-                    LOG("[android] cpu clock caps: %ld..%ld MHz; render thread on %d cores\n",
-                        low / 1000, best / 1000, CPU_COUNT(&fast));
-            }
-            last_best = best, last_low = low;
+        static long last_logged_best, last_logged_low;
+        static int nlog;
+        static uint64_t last_log_ns;
+        if (eco_cpu_clock_cap_should_log_p26(low, best, last_logged_low, last_logged_best, nlog, now, last_log_ns)) {
+            if (use_eco)
+                LOG("[android] cpu clock caps: %ld..%ld MHz (batt %.1fC, thermal %d); eco-cpu render mask %#llx (%d cores, %ld..%ld MHz %s)\n",
+                    low / 1000, best / 1000, batt_mc >= 0 ? batt_mc / 1000.0 : -1.0, tstat,
+                    (unsigned long long)online_render, k,
+                    eco_shed_active ? eco_big_min_mhz : eco_min_mhz,
+                    eco_shed_active ? eco_big_max_mhz : eco_max_mhz,
+                    eco_shed_active ? "big-only" : "big+prime");
+            else
+                LOG("[android] cpu clock caps: %ld..%ld MHz (batt %.1fC, thermal %d); render thread on %d cores\n",
+                    low / 1000, best / 1000, batt_mc >= 0 ? batt_mc / 1000.0 : -1.0, tstat, CPU_COUNT(&fast));
+            nlog++;
+            last_log_ns = now;
+            last_logged_best = best;
+            last_logged_low = low;
         }
         applied = -1;  // (re-applied below)
     }

@@ -19,7 +19,8 @@ enum {
     HEAP_PROG_KEEP_DEFAULT = 1000,        // unified <=8 GB & low-RAM program cap (1000 in BOTH GPU-Mem-On & Off)
     HEAP_PROG_KEEP_PLACED = 1000,         // p19: unified 1000 program cap on <=8 GB in BOTH GPU-Mem-On & Off
     HEAP_RING_CHUNK_DEFAULT_MB = 64,      // normal transient ring chunk size
-    HEAP_RING_CHUNK_TIGHT_MB = 16,        // transient ring chunk size on low-RAM or <=8 GB (avoids +192 MB bursts)
+    HEAP_RING_CHUNK_TIGHT_MB = 16,        // transient ring chunk size on non-8GB low-RAM (avoids +192 MB bursts)
+    HEAP_RING_CHUNK_TIGHT_8GB_MB_P26 = 8, // p26: 8 MB transient ring chunks on <=8 GB (16 MB keep=2 / 24 MB max=3)
     HEAP_RING_KEEP_DEFAULT = 4,           // normal transient ring kept chunk count
     HEAP_RING_KEEP_TIGHT = 2,             // kept chunk count on low-RAM or <=8 GB (32 MB steady state vs 256 MB)
     HEAP_RING_IDLE_FRAMES_DEFAULT = 300,  // ~10 s at 30 fps
@@ -379,14 +380,15 @@ static inline int heap_prog_evict_target_count(int keep) {
 }
 
 // Transient ring chunk size (LARECOMP_RING_CHUNK_MB overrides when > 0, clamped to 4..256 MB).
-// On low-RAM (<= 4 GB) or < 10 GB RAM with GPU-placed guest heap, use 16 MB chunks instead of 64 MB so menu/map
-// texture bursts do not spike GPU memory by +192 MB (3 x 64 MB).
+// p26: On <= 8 GB tight RAM (placed_tight_ram), use 8 MB chunks (16 MB steady keep=2, 24 MB burst max=3);
+// on non-8GB low-RAM (<= 4 GB), keep 16 MB; on 12 GB+, keep 64 MB.
 static inline uint64_t heap_ring_chunk_size_bytes(bool low_ram, bool placed_tight_ram, long env_chunk_mb) {
     if (env_chunk_mb > 0) {
         long mb = env_chunk_mb < 4 ? 4 : (env_chunk_mb > 256 ? 256 : env_chunk_mb);
         return (uint64_t)mb << 20;
     }
-    return (uint64_t)((low_ram || placed_tight_ram) ? HEAP_RING_CHUNK_TIGHT_MB : HEAP_RING_CHUNK_DEFAULT_MB) << 20;
+    if (placed_tight_ram) return (uint64_t)HEAP_RING_CHUNK_TIGHT_8GB_MB_P26 << 20;
+    return (uint64_t)(low_ram ? HEAP_RING_CHUNK_TIGHT_MB : HEAP_RING_CHUNK_DEFAULT_MB) << 20;
 }
 
 // Transient ring kept chunk count (LARECOMP_RING_KEEP overrides when > 0, clamped to 1..16).
@@ -5706,4 +5708,128 @@ static inline uint64_t heap_pipe_probe_budget_us_p25(const char *env_val) {
         if (v > 0) return (uint64_t)v;
     }
     return (uint64_t)HEAP_PIPE_PROBE_BUDGET_US_DEFAULT_P25;
+}
+
+// ================================================================== p26: Reclaim another 100-160 MB of RAM during
+// shrine exits and Lookout Landing gameplay on 8 GB Galaxy S22 (7220 MB, API 36, GPU-Mem-On, 0.75X SGSR 1,
+// RAM Plus Off) so Samsung SLMK stops killing Game Booster (com.samsung.android.game.gametools), while preserving
+// p25's 25-30 fps Lookout Landing performance:
+//   (1) Deeper area-load trim on <= 8 GB true loading screens (75f <=120d/<=16p guard): textures <= 96 MB (down from
+//       160 MB), plus one-shot loading-screen prune of unused pipelines -> 400 (>= 5 s age) and programs -> 250
+//       (>= 10 s age), followed by vk_purge_scudo("area-load", true) once drained.
+//   (2) Shrink transient ring chunks 16 MB -> 8 MB on <= 8 GB (keep=2 -> 16 MB steady, max=3 -> 24 MB burst).
+//   (3) Lower sticky <= 8 GB caps to 850 pipelines / 550 programs (pipe_probe rebuilds in ~0.08 ms), and fix the
+//       10-second pipeline overhang by adding a 5 s severe-burst pass when tight8 && sticky && live > keep + 128.
+//   (4) Extend skip=2 to >= 1024 px BC5 normal maps (0x4B/0x4C) on <= 8 GB while strictly keeping BC4 0x49/0x4A
+//       terrain heightmaps (e.g. 5120x5120) and <= 512 px BC5 normals at skip <= 1 (<= 128 px normals at skip=0).
+enum {
+    // (1) Deeper area-load loading-screen trim caps on <= 8 GB tight RAM:
+    HEAP_AREA_LOAD_TRIM_TARGET_TIGHT_8GB_MB_P26 = 96,   // <= 96 MB live textures on <= 8 GB loading screens
+    HEAP_AREA_LOAD_PIPE_KEEP_P26 = 400,                 // one-shot loading-screen prune of unused pipelines to 400
+    HEAP_AREA_LOAD_PIPE_MIN_AGE_S_P26 = 5u,             // >= 5 s idle age floor on loading screens
+    HEAP_AREA_LOAD_PROG_KEEP_P26 = 250,                 // one-shot loading-screen prune of unused programs to 250
+    HEAP_AREA_LOAD_PROG_MIN_AGE_S_P26 = 10u,            // >= 10 s idle age floor on loading screens
+    HEAP_AREA_LOAD_PIPE_SLICE_MAX_P26 = 128,            // sliced at <= 128 pipelines/frame during loading screens
+    HEAP_AREA_LOAD_PROG_SLICE_MAX_P26 = 128,            // sliced at <= 128 programs/frame during loading screens
+
+    // (3) Tightened sticky <= 8 GB pipeline/program caps & severe burst 5 s pass:
+    HEAP_STICKY_PIPE_KEEP_P26 = 850,                    // down from 1150 (pipe_probe resolves cached Turnip pipes ~0.08 ms)
+    HEAP_STICKY_PROG_KEEP_P26 = 550,                    // down from 700 (keeps two-tier 60 s / 45 s burst policy)
+    HEAP_PIPE_SEVERE_BURST_SLACK_P26 = 128,             // live > keep + 128 while tight8 && sticky unlocks 5 s burst pass
+    HEAP_PIPE_SEVERE_BURST_MIN_AGE_S_P26 = 5u,          // >= 5 s idle age floor during severe sticky burst (never < 5 s!)
+};
+
+// (1) Area-load transition texture target: <= 96 MB on <= 8 GB tight RAM, <= 160 MB on 12 GB+ (capped to budget if lower).
+static inline uint64_t heap_area_load_trim_target_bytes_p26(uint64_t budget_bytes, bool tight_ram_8gb) {
+    uint64_t cap = (uint64_t)(tight_ram_8gb ? HEAP_AREA_LOAD_TRIM_TARGET_TIGHT_8GB_MB_P26
+                                            : HEAP_AREA_LOAD_TRIM_TARGET_MB) << 20;
+    return (budget_bytes && budget_bytes < cap) ? budget_bytes : cap;
+}
+
+// (1) One-shot loading-screen pipeline & program targets on <= 8 GB tight RAM (respects base_keep == 0 opt-out).
+static inline int heap_area_load_pipe_keep_p26(int base_keep, bool tight_ram_8gb) {
+    if (!tight_ram_8gb || base_keep <= 0) return base_keep;
+    return base_keep > (int)HEAP_AREA_LOAD_PIPE_KEEP_P26 ? (int)HEAP_AREA_LOAD_PIPE_KEEP_P26 : base_keep;
+}
+
+static inline int heap_area_load_prog_keep_p26(int base_keep, bool tight_ram_8gb) {
+    if (!tight_ram_8gb || base_keep <= 0) return base_keep;
+    return base_keep > (int)HEAP_AREA_LOAD_PROG_KEEP_P26 ? (int)HEAP_AREA_LOAD_PROG_KEEP_P26 : base_keep;
+}
+
+// (3) Tightened sticky <= 8 GB pipeline/program caps (850 pipes / 550 progs) & onTrimMemory target:
+static inline int heap_sticky_pipe_keep_p26(int base_keep, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || base_keep <= 0) return base_keep;
+    return base_keep > (int)HEAP_STICKY_PIPE_KEEP_P26 ? (int)HEAP_STICKY_PIPE_KEEP_P26 : base_keep;
+}
+
+static inline int heap_sticky_prog_keep_p26(int base_keep, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || base_keep <= 0) return base_keep;
+    return base_keep > (int)HEAP_STICKY_PROG_KEEP_P26 ? (int)HEAP_STICKY_PROG_KEEP_P26 : base_keep;
+}
+
+static inline int heap_pipe_mem_trim_target_p26(int keep, int severity, bool tight_ram_8gb) {
+    if (keep <= 0 || severity < 2) return keep;
+    int cap = tight_ram_8gb ? (int)HEAP_STICKY_PIPE_KEEP_P26 : (int)HEAP_PIPE_TRIM_TARGET_P20;
+    return keep > cap ? cap : keep;
+}
+
+// (3) Severe sticky burst overshoot (tight8 && sticky && live > keep + 128) allows a final 5 s idle-age burst pass
+//     (still NEVER evicting < 5 s active/in-flight pipelines, and always respecting done/pend GPU fence safety).
+static inline bool heap_pipe_severe_burst_5s_allow_p26(bool oom, bool tight_ram_8gb, bool sticky,
+                                                       int live_pipes, int keep) {
+    return !oom && tight_ram_8gb && sticky && keep > 0 &&
+           live_pipes > keep + (int)HEAP_PIPE_SEVERE_BURST_SLACK_P26;
+}
+
+static inline int heap_pipe_evict_pass_count_p26(bool oom, bool severe_burst_5s) {
+    if (oom) return HEAP_PIPE_EVICT_OOM_PASSES;
+    return severe_burst_5s ? (HEAP_PIPE_EVICT_NON_OOM_PASSES + 1) : HEAP_PIPE_EVICT_NON_OOM_PASSES;
+}
+
+static inline uint32_t heap_pipe_evict_pass_age_s_p26(int pass, bool oom, bool severe_burst_5s) {
+    if (!oom && severe_burst_5s && pass == HEAP_PIPE_EVICT_NON_OOM_PASSES)
+        return (uint32_t)HEAP_PIPE_SEVERE_BURST_MIN_AGE_S_P26;
+    return heap_pipe_evict_pass_age_s(pass);
+}
+
+// (4) Identifies BC4 terrain/heightmap formats (0x49 BC4_UNORM, 0x4A BC4_SNORM) which MUST stay at skip <= 1
+//     (protects 5120x5120 fmt 0x49 partial terrain heightmap uploads from over-downsampling).
+static inline bool heap_tex_is_terrain_height_fmt_p26(uint32_t nvn_fmt) {
+    return nvn_fmt == 0x49u || nvn_fmt == 0x4Au;
+}
+
+static inline bool heap_tex_is_bc5_normal_fmt_p26(uint32_t nvn_fmt) {
+    return nvn_fmt == 0x4Bu || nvn_fmt == 0x4Cu;
+}
+
+// (4) Extended mip-level skip count (0, 1, or 2):
+//     - Enforces p22 eligibility first (ineligible textures, uncompressed, UI/font, RTs, <= 128 px normals -> 0).
+//     - On <= 8 GB tight RAM with big_min_dim > 0, levels >= 3, layout_levels >= 3, tw >= 256, th >= 256:
+//         * Non-normal/non-terrain compressed diffuse >= big_min_dim (default 1024 px) -> skip=2.
+//         * BC5 normal maps (0x4B / 0x4C) >= max(big_min_dim, 1024) -> skip=2 (1024->256, 2048->512),
+//           keeping <= 512 px BC5 normals at skip=1 and <= 128 px normals at skip=0.
+//         * BC4 terrain heightmaps (0x49 / 0x4A) ALWAYS stay strictly at skip <= 1.
+static inline uint8_t heap_tex_half_skip_levels_p26(bool half_enabled, bool tight_ram_8gb,
+                                                    uint32_t min_dim, uint32_t nrm_max_dim, uint32_t big_min_dim,
+                                                    uint32_t nvn_fmt, bool compressed, bool is_depth, uint8_t rs_group,
+                                                    uint32_t flags, bool is_2d, uint32_t samples, uint32_t levels,
+                                                    uint32_t layout_levels, uint32_t tw, uint32_t th) {
+    if (!heap_tex_should_half_skip_p22(half_enabled, min_dim, nrm_max_dim, nvn_fmt, compressed, is_depth, rs_group,
+                                       flags, is_2d, samples, levels, layout_levels, tw, th))
+        return 0u;
+    if (tight_ram_8gb && big_min_dim > 0u && levels >= 3u && layout_levels >= 3u &&
+        tw >= (uint32_t)HEAP_HALF_TEX_BIG_MIN_SIDE_P25 && th >= (uint32_t)HEAP_HALF_TEX_BIG_MIN_SIDE_P25) {
+        uint32_t max_dim = tw > th ? tw : th;
+        if (!heap_tex_is_normal_or_terrain_fmt(nvn_fmt)) {
+            if (max_dim >= big_min_dim) return 2u;
+        } else if (!heap_tex_is_terrain_height_fmt_p26(nvn_fmt) &&
+                   heap_tex_is_bc5_normal_fmt_p26(nvn_fmt)) {
+            uint32_t nrm_big_min = big_min_dim >= (uint32_t)HEAP_HALF_TEX_BIG_MIN_DIM_TIGHT_P25
+                                       ? big_min_dim
+                                       : (uint32_t)HEAP_HALF_TEX_BIG_MIN_DIM_TIGHT_P25;
+            if (max_dim >= nrm_big_min) return 2u;
+        }
+    }
+    return 1u;
 }
