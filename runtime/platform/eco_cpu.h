@@ -249,6 +249,36 @@ static inline int eco_cpu_compile_slots(int slots, int batt_temp_mc, int therm_s
     return slots;
 }
 
+// p28: Keep 2 background compiler workers through 42.1-42.9 C (thermal 3) while render-thread Prime shed
+// stays strictly at >= 42.0 C / thermal >= 4, dropping compiler workers 2 -> 1 only at >= 43.0 C battery,
+// Android PowerManager CRITICAL (>= 4), or fallback headroom >= 0.90 when thermal status is unavailable (< 0)
+// (with 1 C cool-down hysteresis back to 2 workers at <= 42.0 C and thermal < 4).
+enum {
+    ECO_CPU_COMP_THERM_DROP_MC_P28 = 43000,
+    ECO_CPU_COMP_THERM_COOL_MC_P28 = 42000,
+};
+
+static inline int eco_cpu_compile_slots_p28(int slots, int batt_temp_mc, int therm_status, int headroom_milli,
+                                            bool *therm_throttled) {
+    if (slots > ECO_CPU_MAX_COMPILE_WORKERS) slots = ECO_CPU_MAX_COMPILE_WORKERS;
+    bool hot = therm_throttled ? *therm_throttled : false;
+    bool hit_temp = batt_temp_mc >= ECO_CPU_COMP_THERM_DROP_MC_P28;
+    bool hit_pm = therm_status >= ECO_CPU_THERM_STATUS_DROP ||
+                  (therm_status < 0 && headroom_milli >= ECO_CPU_HEADROOM_DROP_MILLI);
+    if (!hot) {
+        if (hit_temp || hit_pm) hot = true;
+    } else {
+        bool cool_temp = batt_temp_mc < 0 || batt_temp_mc <= ECO_CPU_COMP_THERM_COOL_MC_P28;
+        bool cool_pm = therm_status >= 0 ? (therm_status < ECO_CPU_THERM_STATUS_DROP)
+                                         : (headroom_milli < 0 || headroom_milli <= ECO_CPU_HEADROOM_COOL_MILLI);
+        if (cool_temp && cool_pm) hot = false;
+    }
+    if (therm_throttled) *therm_throttled = hot;
+    if (hot && slots > 1) slots = 1;
+    if (slots < 1) slots = 1;
+    return slots;
+}
+
 // LARECOMP_THERMAL_DRS (default 0, opt-in):
 //   - While cool (batt < 38.5 C and thermal <= 2): holds 1.00x of the user's 75% resolution (960x538) for full sharpness.
 //   - When warm (batt >= 38.5 C or thermal >= 3): unlocks TotK's built-in 0.90x / 0.80x DRS tiers (yielding ~68%-60%

@@ -4191,8 +4191,123 @@ int main(void) {
             assert(heap_tex_dedicated_alloc_p27(false, false, false, 8ull * MB27) == false);
             assert(heap_tex_dedicated_alloc_p27(false, false, true, 8ull * MB27) == false);
         }
+
+        // ---- p28 pass: (1) Keep 2 background compiler workers through 42.1-42.9 C / thermal 3 (dropping to 1 only at
+        //                    >= 43.0 C, thermal >= 4, or MemAvailable < 700 MB; Prime shed strictly stays at 42.0 C),
+        //                (2) <= 8 GB dedicated non-RT texture threshold lowered 64 KB -> 32 KB (keeps < 32 KB pooled,
+        //                    RTs > 2 MB dedicated, non-8GB low-RAM at 256 KB, 12 GB+ suballocated),
+        //                (3) Both base and sticky <= 8 GB vcache caps raised 48 MB -> 56 MB (env override & 12 GB+ intact),
+        //                (4) Overflow texture-eviction low-yield backoff lengthened 15f -> 45f (emergency 90f unchanged) ----
+        {
+            const uint64_t KB28 = 1024ull;
+            const uint64_t MB28 = 1ull << 20;
+
+            // (1) Background compiler workers stay 2 through 42.1-42.9 C / thermal 3; drop to 1 at >= 43.0 C, thermal >= 4,
+            //     or MemAvailable < 700 MB; render-thread Prime shed stays strictly at >= 42.0 C / thermal >= 4:
+            assert(ECO_CPU_COMP_THERM_DROP_MC_P28 == 43000);
+            assert(ECO_CPU_COMP_THERM_COOL_MC_P28 == 42000);
+            assert(ECO_CPU_SHED_PRIME_TEMP_MC == 42000);
+            assert(ECO_CPU_SHED_PRIME_STATUS == 4);
+            bool hot28 = false;
+            assert(eco_cpu_compile_slots_p28(4, 42100, 3, 950, &hot28) == 2 && !hot28);  // 42.1 C / thermal 3 -> stays 2!
+            assert(eco_cpu_compile_slots_p28(2, 42500, 3, 950, &hot28) == 2 && !hot28);  // 42.5 C / thermal 3 -> stays 2!
+            assert(eco_cpu_compile_slots_p28(2, 42900, 3, 950, &hot28) == 2 && !hot28);  // 42.9 C / thermal 3 -> stays 2!
+            assert(eco_cpu_compile_slots_p28(2, 43000, 3, 700, &hot28) == 1 && hot28);   // >= 43.0 C -> drops to 1
+            assert(eco_cpu_compile_slots_p28(2, 42500, 3, 700, &hot28) == 1 && hot28);   // 1 C cool-down hysteresis holds 1
+            assert(eco_cpu_compile_slots_p28(2, 42000, 3, 950, &hot28) == 2 && !hot28);  // <= 42.0 C & thermal < 4 -> back to 2
+            assert(eco_cpu_compile_slots_p28(2, 40000, 4, 700, &hot28) == 1 && hot28);   // thermal >= 4 -> drops to 1
+            assert(eco_cpu_compile_slots_p28(2, 40000, 3, 950, &hot28) == 2 && !hot28);  // thermal < 4 & <= 42.0 C -> back to 2
+            assert(eco_cpu_compile_slots_p28(2, 36400, -1, 900, &hot28) == 1 && hot28);  // fallback headroom >= 0.90 -> 1
+            assert(eco_cpu_compile_slots_p28(2, 36400, -1, 800, &hot28) == 2 && !hot28); // fallback headroom <= 0.80 -> 2
+            // MemAvailable < 700 MB still drops Turnip eco-cpu workers to 1:
+            assert(eco_cpu_gate_mem_slots_ex(2, 700, false, true, 0L, true) == 2);
+            assert(eco_cpu_gate_mem_slots_ex(2, 699, false, true, 0L, true) == 1);
+            // Render-thread Prime shed STILL triggers at 42.0 C while compiler workers remain at 2:
+            bool shed28 = false;
+            assert(eco_cpu_shed_prime_step(41900, 3, &shed28) == false && !shed28);
+            assert(eco_cpu_shed_prime_step(42000, 3, &shed28) == true && shed28);
+            assert(eco_cpu_compile_slots_p28(2, 42000, 3, 950, &hot28) == 2 && !hot28);
+
+            // (2) <= 8 GB dedicated non-RT texture threshold lowered 64 KB -> 32 KB (32768 B):
+            assert(HEAP_TEX_DEDICATED_MIN_BYTES_8GB_P28 == 32768);
+            assert(heap_tex_dedicated_alloc_p28(false, true, false, 16ull * KB28) == false);  // < 32 KB pooled in 1 MB VMA
+            assert(heap_tex_dedicated_alloc_p28(false, true, false, 32767ull) == false);      // 32 KB - 1 pooled
+            assert(heap_tex_dedicated_alloc_p28(false, true, false, 32768ull) == true);       // exact 32 KB dedicated
+            assert(heap_tex_dedicated_alloc_p28(false, true, false, 44748ull) == true);       // 43.7 KB 512x512 BC1 skip=1 dedicated!
+            assert(heap_tex_dedicated_alloc_p28(false, true, false, 63ull * KB28) == true);   // 32-63 KB dedicated!
+            assert(heap_tex_dedicated_alloc_p28(false, true, false, 87ull * KB28) == true);
+            assert(heap_tex_dedicated_alloc_p28(true, true, false, 32767ull) == false);
+            assert(heap_tex_dedicated_alloc_p28(true, true, false, 32768ull) == true);
+            // RTs unchanged (> 2 MB dedicated, <= 2 MB pooled):
+            assert(heap_tex_dedicated_alloc_p28(false, true, true, 64ull * KB28) == false);
+            assert(heap_tex_dedicated_alloc_p28(false, true, true, 2ull * MB28) == false);
+            assert(heap_tex_dedicated_alloc_p28(false, true, true, 2ull * MB28 + 1ull) == true);
+            // Non-8GB low-RAM stays at 256 KB non-RT and > 2 MB RT:
+            assert(heap_tex_dedicated_alloc_p28(true, false, false, 32768ull) == false);
+            assert(heap_tex_dedicated_alloc_p28(true, false, false, 65536ull) == false);
+            assert(heap_tex_dedicated_alloc_p28(true, false, false, 262143ull) == false);
+            assert(heap_tex_dedicated_alloc_p28(true, false, false, 262144ull) == true);
+            assert(heap_tex_dedicated_alloc_p28(true, false, true, 2ull * MB28) == false);
+            assert(heap_tex_dedicated_alloc_p28(true, false, true, 4ull * MB28) == true);
+            // 12 GB+ stays suballocated:
+            assert(heap_tex_dedicated_alloc_p28(false, false, false, 8ull * MB28) == false);
+            assert(heap_tex_dedicated_alloc_p28(false, false, true, 8ull * MB28) == false);
+
+            // (3) Both base and sticky <= 8 GB vcache caps raised 48 MB -> 56 MB:
+            assert(HEAP_VC_BUDGET_TIGHT_8GB_MB_P28 == 56);
+            assert(HEAP_STICKY_VC_BUDGET_MB_P28 == 56);
+            uint64_t vc_base_8gb_placed = heap_vc_budget_bytes_p28(true, false, false, 7220ull * MB28, 0L);
+            uint64_t vc_base_8gb_copy = heap_vc_budget_bytes_p28(false, false, false, 7220ull * MB28, 0L);
+            assert(vc_base_8gb_placed == 56ull * MB28);
+            assert(vc_base_8gb_copy == 56ull * MB28);
+            // Sticky does NOT clamp base 56 MB back down to 48 MB:
+            assert(heap_sticky_vc_budget_bytes_p28(vc_base_8gb_placed, true, false) == 56ull * MB28);
+            assert(heap_sticky_vc_budget_bytes_p28(vc_base_8gb_placed, true, true) == 56ull * MB28);
+            assert(heap_sticky_vc_budget_bytes_p28(768ull * MB28, true, true) == 56ull * MB28);
+            assert(heap_sticky_vc_budget_bytes_p28(32ull * MB28, true, true) == 32ull * MB28);
+            assert(heap_sticky_vc_budget_bytes_p28(768ull * MB28, false, true) == 768ull * MB28);
+            // Env override, low-RAM total/12 floor, host_import, and 12 GB+ defaults intact:
+            assert(heap_vc_budget_bytes_p28(true, false, false, 7220ull * MB28, 96L) == 96ull * MB28);
+            assert(heap_vc_budget_bytes_p28(true, false, false, 11500ull * MB28, 0L) == 768ull * MB28);
+            assert(heap_vc_budget_bytes_p28(false, true, false, 7220ull * MB28, 0L) == 512ull * MB28);
+            assert(heap_vc_budget_bytes_p28(true, false, true, 960ull * MB28, 0L) == 56ull * MB28);
+            assert(heap_vc_budget_bytes_p28(true, false, true, 480ull * MB28, 0L) == 40ull * MB28);
+
+            // (4) Overflow texture-eviction low-yield backoff lengthened 15f -> 45f (~1.5 s);
+            //     non-overflow high-pressure stays 30f, emergency stays 90f:
+            assert(HEAP_TEX_OVERFLOW_LOW_YIELD_BACKOFF_FRAMES_P28 == 45);
+            assert(heap_tex_hard_cap_backoff_frames_p28(true, 0u) == 0ull);
+            assert(heap_tex_hard_cap_backoff_frames_p28(true, 1u) == 45ull);
+            assert(heap_tex_hard_cap_backoff_frames_p28(true, 3u) == 45ull);
+            assert(heap_tex_hard_cap_backoff_frames_p28(false, 1u) == 30ull);
+            assert(heap_tex_evict_cooldown_frames_ex(true, 1u) == 90ull);  // emergency low-yield backoff unchanged (90f)
+            uint64_t b220_28 = 220ull * MB28;
+            bool p28_ov = false, p28_hc = false, p28_em = false, p28_cont = false;
+            // Overflow low-yield backoff blocks frames 501..544 (< 45f) and resumes at frame 545 (== 45f):
+            assert(!heap_tex_budget_should_evict_slice_p28(325ull * MB28, b220_28, 470ull * MB28, HEAP_MEM_PRESSURE_NONE, true,
+                                                           180ull * MB28, 515ull, 500ull, 514ull, 0ull, 2u, 500ull, 1u,
+                                                           true, false, &p28_ov, &p28_hc, &p28_em, &p28_cont));
+            assert(!heap_tex_budget_should_evict_slice_p28(325ull * MB28, b220_28, 470ull * MB28, HEAP_MEM_PRESSURE_NONE, true,
+                                                           180ull * MB28, 544ull, 500ull, 543ull, 0ull, 2u, 500ull, 1u,
+                                                           true, false, &p28_ov, &p28_hc, &p28_em, &p28_cont));
+            assert(heap_tex_budget_should_evict_slice_p28(325ull * MB28, b220_28, 470ull * MB28, HEAP_MEM_PRESSURE_NONE, true,
+                                                          180ull * MB28, 545ull, 500ull, 544ull, 0ull, 2u, 500ull, 1u,
+                                                          true, false, &p28_ov, &p28_hc, &p28_em, &p28_cont) &&
+                   p28_ov && p28_hc && p28_em);
+            // Escalation from non-overflow high-pressure -> overflow still bypasses backoff immediately:
+            assert(heap_tex_budget_should_evict_slice_p28(325ull * MB28, b220_28, 470ull * MB28, HEAP_MEM_PRESSURE_NONE, true,
+                                                          180ull * MB28, 507ull, 500ull, 506ull, 0ull, 2u, 500ull, 1u,
+                                                          false, false, &p28_ov, &p28_hc, &p28_em, &p28_cont) && p28_ov);
+            // Prealloc overflow low-yield also enforces 45f backoff (blocked at 544, fires at 545):
+            assert(!heap_tex_prealloc_should_evict_p28(319ull * MB28, b220_28, 465ull * MB28, HEAP_MEM_PRESSURE_NONE, true,
+                                                       2ull * MB28, 544ull, 500ull, 543ull, 2u, 500ull, 1u, true,
+                                                       &p28_ov, &p28_hc, &p28_em));
+            assert(heap_tex_prealloc_should_evict_p28(319ull * MB28, b220_28, 465ull * MB28, HEAP_MEM_PRESSURE_NONE, true,
+                                                      2ull * MB28, 545ull, 500ull, 544ull, 2u, 500ull, 1u, true,
+                                                      &p28_ov, &p28_hc, &p28_em) && p28_ov && p28_hc && p28_em);
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_42.0c_t4 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma1mb_8gb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m + p22_nrm128_romfs32m2s_sticky_1150_700_24m_220m_460m_250t_rt30f + p23_vc40m_vma1mb_tex256k_progevict3s64_45s_ovfps2s_24_60f + p24_pipeprobe_vc48m_pipeburst30f_progevict60s_prime42c_t4_pcache_bg_sticky_defer + p25_skip2_1024diffuse_prog_60s45s_pipeprobe5ms + p26_areaload96m_400p_250prog_ring8m24m_sticky850_550_5sburst_bc5skip2_clkcaplog + p27_sticky1050_no5sburst_prog700_15sly_texded64k, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_42.0c_t4 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma1mb_8gb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m + p22_nrm128_romfs32m2s_sticky_1150_700_24m_220m_460m_250t_rt30f + p23_vc40m_vma1mb_tex256k_progevict3s64_45s_ovfps2s_24_60f + p24_pipeprobe_vc48m_pipeburst30f_progevict60s_prime42c_t4_pcache_bg_sticky_defer + p25_skip2_1024diffuse_prog_60s45s_pipeprobe5ms + p26_areaload96m_400p_250prog_ring8m24m_sticky850_550_5sburst_bc5skip2_clkcaplog + p27_sticky1050_no5sburst_prog700_15sly_texded64k + p28_comp43c_texded32k_vc56m_ovly45f, snap_large)\n");
     return 0;
 }

@@ -1188,7 +1188,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     if (__atomic_load_n(&g_tex_dead_bytes, __ATOMIC_RELAXED) >= (uint64_t)HEAP_TEX_DEAD_COLLECT_THRESH_BYTES)
         vk_collect_dead();
     vk_textures_evict_prealloc(est_bytes);
-    bool dedicated = heap_tex_dedicated_alloc_p27(vk_low_ram(), vk_tight_ram_8gb(), is_rt, est_bytes);
+    bool dedicated = heap_tex_dedicated_alloc_p28(vk_low_ram(), vk_tight_ram_8gb(), is_rt, est_bytes);
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                   .flags = dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
     VmaAllocationInfo alloc_info = {0};
@@ -1224,7 +1224,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 #endif
             est_bytes = tex_est_image_bytes(t, tw, th, depth, layers, levels, samples, vf);
             vk_textures_evict_prealloc(est_bytes);
-            ai.flags = heap_tex_dedicated_alloc_p27(vk_low_ram(), vk_tight_ram_8gb(), is_rt, est_bytes)
+            ai.flags = heap_tex_dedicated_alloc_p28(vk_low_ram(), vk_tight_ram_8gb(), is_rt, est_bytes)
                            ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
             depthfmt = false;
         }
@@ -2091,9 +2091,14 @@ static void tex_evict_to_target(uint64_t budget, uint64_t target, uint64_t idle,
         if (g_tex_evict_drain_count) {
             static int nlog;
             if (nlog++ < 32 || !(nlog % 10)) {
+                char backoff_buf[32] = "";
                 const char *backoff_tag = "";
                 if (hard_cap) {
-                    if (hc_low_y) backoff_tag = overflow_cap ? " [low-yield 15f backoff]" : " [low-yield 30f backoff]";
+                    if (hc_low_y) {
+                        uint64_t bo = heap_tex_hard_cap_backoff_frames_p28(overflow_cap, g_tex_hard_cap_low_yield_streak);
+                        snprintf(backoff_buf, sizeof backoff_buf, " [low-yield %lluf backoff]", (unsigned long long)bo);
+                        backoff_tag = backoff_buf;
+                    }
                 } else if (g_tex_evict_low_yield) {
                     backoff_tag = g_tex_evict_low_yield_streak >= 3u ? " [low-yield 300f backoff]"
                                 : g_tex_evict_low_yield_streak == 2u ? " [low-yield 180f backoff]"
@@ -2167,7 +2172,7 @@ void vk_textures_evict_prealloc(uint64_t req_bytes) {
     uint64_t gpu_mem = vk_gpu_mem_bytes_cached();
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), vk_tight_ram_8gb(), vk_low_ram());
     bool overflow_cap = false, hard_cap = false, emerg = false;
-    if (!heap_tex_prealloc_should_evict_p22(tex_effective_live_bytes(), budget, gpu_mem, mem_p, sticky, req_bytes,
+    if (!heap_tex_prealloc_should_evict_p28(tex_effective_live_bytes(), budget, gpu_mem, mem_p, sticky, req_bytes,
                                             vk_frame_counter(), g_tex_evict_last_frame, g_tex_evict_slice_frame,
                                             g_tex_evict_low_yield_streak, g_tex_hard_cap_last_frame,
                                             g_tex_hard_cap_low_yield_streak, g_tex_hard_cap_was_overflow,
@@ -2582,7 +2587,7 @@ void vk_textures_evict(void) {
     uint64_t gpu_mem = vk_gpu_mem_bytes_cached();
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight, vk_low_ram());
     uint64_t menu_exit = __atomic_load_n(&g_tex_menu_exit_frame, __ATOMIC_ACQUIRE);
-    if (heap_tex_budget_should_evict_slice_p22(eff_live, budget, gpu_mem, mem_p, sticky, target, now,
+    if (heap_tex_budget_should_evict_slice_p28(eff_live, budget, gpu_mem, mem_p, sticky, target, now,
                                                g_tex_evict_last_frame, g_tex_evict_slice_frame, menu_exit,
                                                g_tex_evict_low_yield_streak, g_tex_hard_cap_last_frame,
                                                g_tex_hard_cap_low_yield_streak, g_tex_hard_cap_was_overflow,

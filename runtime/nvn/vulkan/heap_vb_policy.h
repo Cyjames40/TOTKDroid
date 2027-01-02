@@ -5893,3 +5893,142 @@ static inline bool heap_tex_dedicated_alloc_p27(bool low_ram, bool tight_ram_8gb
     if (tight_ram_8gb) return est_bytes >= (uint64_t)HEAP_TEX_DEDICATED_MIN_BYTES_8GB_P27;
     return est_bytes >= (uint64_t)HEAP_TEX_DEDICATED_MIN_BYTES;
 }
+
+// ================================================================== p28: Smoothness & VMA-slack polish pass for 8 GB
+// Galaxy S22 (7220 MB, API 36, GPU-Mem-On, 0.75X SGSR 1, RAM Plus Off) targeting Lookout Landing, Central Square, and
+// Hyrule Castle micro-stutters exposed in p27 logs:
+//   (1) Keep 2 background compiler workers through 42.1-42.9 C / thermal 3 (eco_cpu.h: ECO_CPU_COMP_THERM_DROP_MC_P28
+//       = 43000; render-thread Prime shed stays strictly at >= 42.0 C / thermal >= 4).
+//   (2) Lower <= 8 GB dedicated non-RT texture threshold 64 KB -> 32 KB (32768 B) so evicted 43.7 KB (512x512 BC1
+//       skip=1) and 32-63 KB textures return physical pages to KGSL/Android immediately instead of pinning 50-61 MB of
+//       dead 1 MB VMA slabs (keeping < 32 KB pooled, RTs > 2 MB dedicated, non-8GB low-RAM at 256 KB, 12 GB+ pooled).
+//   (3) Raise BOTH base and sticky <= 8 GB vcache cap 48 MB -> 56 MB (eliminates Lookout Landing / Central Square
+//       21-37 MB/2s transient ring overflow spikes when active vertex working set reaches ~52-54 MB).
+//   (4) Lengthen overflow texture-eviction low-yield backoff 15f -> 45f (~1.5 s) so futile 2 Hz full-table scans stop
+//       when active textures are pinned on screen (keeping emergency 90f and onTrimMemory eviction unchanged).
+enum {
+    HEAP_TEX_DEDICATED_MIN_BYTES_8GB_P28 = 32768,        // >= 32 KB non-RT textures get dedicated VkDeviceMemory on <= 8 GB
+    HEAP_VC_BUDGET_TIGHT_8GB_MB_P28 = 56,                // raised from 48 MB to hold Lookout Landing / Central Square working set
+    HEAP_STICKY_VC_BUDGET_MB_P28 = 56,                   // raised from 48 MB so sticky never clamps base 56 MB back down
+    HEAP_TEX_OVERFLOW_LOW_YIELD_BACKOFF_FRAMES_P28 = 45, // raised from 15f (~0.5 s) -> 45f (~1.5 s) under overflow low-yield
+};
+
+// (2) Dedicated VkDeviceMemory allocation rule for textures on <= 8 GB tight RAM vs non-8GB low-RAM:
+//     - 12 GB+ (!low_ram && !tight_ram_8gb): suballocated in VMA blocks (false).
+//     - Render targets (is_rt): unchanged (> 2 MB dedicated; <= 2 MB UI/blur RTs stay in VMA blocks).
+//     - <= 8 GB tight RAM non-RT: >= 32 KB dedicated (reclaims evicted 43.7 KB & 32-63 KB slabs immediately; < 32 KB pooled).
+//     - Non-8GB low-RAM non-RT: unchanged (>= 256 KB dedicated).
+static inline bool heap_tex_dedicated_alloc_p28(bool low_ram, bool tight_ram_8gb, bool is_rt, uint64_t est_bytes) {
+    if (!(low_ram || tight_ram_8gb)) return false;
+    if (is_rt) return est_bytes > (uint64_t)HEAP_RT_DEDICATED_MIN_BYTES;
+    if (tight_ram_8gb) return est_bytes >= (uint64_t)HEAP_TEX_DEDICATED_MIN_BYTES_8GB_P28;
+    return est_bytes >= (uint64_t)HEAP_TEX_DEDICATED_MIN_BYTES;
+}
+
+// (3) Base & sticky <= 8 GB vcache budget raised 48 MB -> 56 MB (LARECOMP_VC_BUDGET_MB override & non-8GB/12 GB+ intact):
+static inline uint64_t heap_vc_budget_bytes_p28(bool gmem_placed, bool host_import, bool low_ram,
+                                                uint64_t total_ram_bytes, long env_budget_mb) {
+    (void)gmem_placed;
+    if (env_budget_mb > 0) return (uint64_t)env_budget_mb << 20;
+    uint64_t b = host_import ? ((uint64_t)HEAP_VC_BUDGET_IMPORT_MB << 20)
+                             : ((uint64_t)HEAP_VC_BUDGET_DEFAULT_MB << 20);
+    if (!host_import && heap_tight_ram_8gb(total_ram_bytes)) {
+        uint64_t cap = (uint64_t)HEAP_VC_BUDGET_TIGHT_8GB_MB_P28 << 20;
+        if (cap < b) b = cap;
+    }
+    if (low_ram && total_ram_bytes > 0 && total_ram_bytes / 12 < b) {
+        b = total_ram_bytes / 12;
+    }
+    return b;
+}
+
+static inline uint64_t heap_sticky_vc_budget_bytes_p28(uint64_t base_budget, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || !base_budget) return base_budget;
+    uint64_t cap = (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P28 << 20;
+    return base_budget > cap ? cap : base_budget;
+}
+
+// (4) Overflow texture-eviction low-yield backoff lengthened 15f -> 45f (~1.5 s); non-overflow high-pressure stays 30f:
+static inline uint64_t heap_tex_hard_cap_backoff_frames_p28(bool overflow_cap, uint32_t hard_cap_low_yield_streak) {
+    if (hard_cap_low_yield_streak == 0u) return 0ull;
+    return overflow_cap ? (uint64_t)HEAP_TEX_OVERFLOW_LOW_YIELD_BACKOFF_FRAMES_P28
+                        : (uint64_t)HEAP_TEX_HARD_CAP_BACKOFF_FRAMES_P19;
+}
+
+static inline bool heap_tex_budget_should_evict_slice_p28(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                          uint64_t gpu_mem_bytes, int mem_pressure, bool sticky,
+                                                          uint64_t target_bytes,
+                                                          uint64_t now_frame, uint64_t last_evict_frame,
+                                                          uint64_t last_slice_frame, uint64_t menu_exit_frame,
+                                                          uint32_t low_yield_streak, uint64_t last_hard_cap_frame,
+                                                          uint32_t hard_cap_low_yield_streak, bool prev_was_overflow,
+                                                          bool draining,
+                                                          bool *out_overflow_cap, bool *out_hard_cap,
+                                                          bool *out_emergency, bool *out_continue_drain) {
+    if (out_overflow_cap) *out_overflow_cap = false;
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (out_continue_drain) *out_continue_drain = false;
+    if (!budget_bytes) return false;
+    if (last_slice_frame && now_frame == last_slice_frame) return false;
+    bool overflow = heap_tex_overflow_active_p22(eff_live_bytes, budget_bytes, gpu_mem_bytes, mem_pressure, sticky);
+    uint64_t hp_tgt = heap_tex_high_pressure_target_bytes_p22(budget_bytes, sticky);
+    bool high_p = overflow ||
+                  (heap_tex_high_pressure_active_p22(eff_live_bytes, budget_bytes, gpu_mem_bytes, mem_pressure, sticky) &&
+                   eff_live_bytes > hp_tgt);
+    if (high_p) {
+        if (!draining) {
+            bool escalated = overflow && !prev_was_overflow;
+            if (!escalated) {
+                uint64_t hc_cd = heap_tex_hard_cap_backoff_frames_p28(overflow, hard_cap_low_yield_streak);
+                if (hc_cd > 0ull && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+                    now_frame - last_hard_cap_frame < hc_cd)
+                    return false;
+            }
+        }
+        if (out_overflow_cap) *out_overflow_cap = overflow;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        if (out_continue_drain) *out_continue_drain = draining;
+        return true;
+    }
+    return heap_tex_budget_should_evict_slice_v2(eff_live_bytes, budget_bytes, target_bytes, now_frame,
+                                                 last_evict_frame, last_slice_frame, menu_exit_frame,
+                                                 low_yield_streak, draining, out_emergency, out_continue_drain);
+}
+
+static inline bool heap_tex_prealloc_should_evict_p28(uint64_t eff_live_bytes, uint64_t budget_bytes,
+                                                      uint64_t gpu_mem_bytes, int mem_pressure, bool sticky,
+                                                      uint64_t req_bytes,
+                                                      uint64_t now_frame, uint64_t last_evict_frame,
+                                                      uint64_t last_slice_frame, uint32_t low_yield_streak,
+                                                      uint64_t last_hard_cap_frame, uint32_t hard_cap_low_yield_streak,
+                                                      bool prev_was_overflow,
+                                                      bool *out_overflow_cap, bool *out_hard_cap, bool *out_emergency) {
+    if (out_overflow_cap) *out_overflow_cap = false;
+    if (out_hard_cap) *out_hard_cap = false;
+    if (out_emergency) *out_emergency = false;
+    if (!budget_bytes || !req_bytes) return false;
+    uint64_t projected = (UINT64_MAX - eff_live_bytes < req_bytes) ? UINT64_MAX : (eff_live_bytes + req_bytes);
+    bool overflow = heap_tex_overflow_active_p22(projected, budget_bytes, gpu_mem_bytes, mem_pressure, sticky);
+    uint64_t hp_tgt = heap_tex_high_pressure_target_bytes_p22(budget_bytes, sticky);
+    bool high_p = overflow ||
+                  (heap_tex_high_pressure_active_p22(projected, budget_bytes, gpu_mem_bytes, mem_pressure, sticky) &&
+                   projected > hp_tgt);
+    if (req_bytes >= (uint64_t)HEAP_TEX_PREALLOC_HARD_MIN_BYTES_P19 && high_p) {
+        if (last_slice_frame && now_frame == last_slice_frame) return false;
+        bool escalated = overflow && !prev_was_overflow;
+        if (!escalated) {
+            uint64_t hc_cd = heap_tex_hard_cap_backoff_frames_p28(overflow, hard_cap_low_yield_streak);
+            if (hc_cd > 0ull && last_hard_cap_frame && now_frame >= last_hard_cap_frame &&
+                now_frame - last_hard_cap_frame < hc_cd)
+                return false;
+        }
+        if (out_overflow_cap) *out_overflow_cap = overflow;
+        if (out_hard_cap) *out_hard_cap = true;
+        if (out_emergency) *out_emergency = true;
+        return true;
+    }
+    return heap_tex_prealloc_should_evict_v3(eff_live_bytes, budget_bytes, req_bytes, now_frame,
+                                             last_evict_frame, last_slice_frame, low_yield_streak, out_emergency);
+}

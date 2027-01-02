@@ -1805,7 +1805,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                                                                 g_exec_s, &sticky_reason);
             atomic_store_explicit(&g_os_trim_sticky, g_sticky_state.active, memory_order_release);
             if (sticky_entered) {
-                LOG("[vk] sticky <=8GB survival caps engaged (reason=%s, MemAvailable=%llu MB): pipes<=1050, progs<=700, vcache<=48MB, tex<=220MB/460MB, rt30f, ring<=24MB\n",
+                LOG("[vk] sticky <=8GB survival caps engaged (reason=%s, MemAvailable=%llu MB): pipes<=1050, progs<=700, vcache<=56MB, tex<=220MB/460MB, rt30f, ring<=24MB\n",
                     sticky_reason ? sticky_reason : "MemAvailable<1050MB", (unsigned long long)avail_mb_hk);
                 if (!mem_trim_sev) {
                     uint64_t done_s = vk_completed_seq();
@@ -1814,7 +1814,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                     ring_trim_idle(done_s, now_s + 1000000ull);
                     vk_snaps_trim_pressure(done_s, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
                     vc_trim_idle(done_s, now_s, (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
-                                 (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P24 << 20);
+                                 (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P28 << 20);
                     pipe_trim_target_override = (int)HEAP_STICKY_PIPE_KEEP_P27;
 #ifdef __ANDROID__
                     extern void fs_romfs_drop_page_cache(void);
@@ -1882,7 +1882,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
             } else if (vk_os_trim_sticky()) {
                 vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
                 vc_trim_idle(done_hk, renderer_present_count(), (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
-                             (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P24 << 20);
+                             (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P28 << 20);
             } else if (vk_snaps_bytes() > (uint64_t)HEAP_SNAP_BYTES_PRESSURE_CAP) {
                 vk_snaps_trim_pressure(done_hk, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
             } else {
@@ -3434,7 +3434,7 @@ static void gate_refresh(void) {
         temp_mc = plat_batt_temp_mc();
         tstat = plat_thermal_status();
         hroom = plat_thermal_headroom_milli();
-        n = eco_cpu_compile_slots(n, temp_mc, tstat, hroom, &eco_therm_hot);
+        n = eco_cpu_compile_slots_p28(n, temp_mc, tstat, hroom, &eco_therm_hot);
     }
     if (n < 1) n = 1;
     atomic_store(&g_gate_maps_tight, maps_tight);
@@ -3648,7 +3648,7 @@ static void start_workers(void) {
     const char *gate = getenv("LARECOMP_COMPILE_GATE");  // (=0: off; an explicit worker count wins too)
     g_gate_off = n < 2 || workers || (gate && atoi(gate) == 0);
     if (eco_cpu)
-        LOG("[vk] eco-cpu: %d background compiler worker%s (nice +10, non-prime affinity, thermal drop to 1 at >= 42.0 C / thermal >= 4 / MemAvailable < 700 MB)\n",
+        LOG("[vk] eco-cpu: %d background compiler worker%s (nice +10, non-prime affinity, thermal drop to 1 at >= 43.0 C / thermal >= 4 / MemAvailable < 700 MB)\n",
             n, n == 1 ? "" : "s");
 #endif
     for (int i = 0; i < n; i++) { pthread_t t; if (pthread_create(&t, NULL, worker, NULL) == 0) pthread_detach(t); }
@@ -12332,12 +12332,12 @@ static uint64_t vc_budget(void) {
 #else
         bool placed = false;
 #endif
-        vc_budget_val = heap_vc_budget_bytes(placed, g_vk.host_import, vk_low_ram(),
-                                             total_kb > 0 ? (uint64_t)total_kb * 1024ull : 0ull,
-                                             e ? atol(e) : 0L);
+        vc_budget_val = heap_vc_budget_bytes_p28(placed, g_vk.host_import, vk_low_ram(),
+                                                 total_kb > 0 ? (uint64_t)total_kb * 1024ull : 0ull,
+                                                 e ? atol(e) : 0L);
         LOG("[vk] buffer cache: up to %llu MB on the GPU\n", (unsigned long long)(vc_budget_val >> 20));
     }
-    return heap_sticky_vc_budget_bytes_p24(vc_budget_val, vk_tight_ram_8gb(), vk_os_trim_sticky());
+    return heap_sticky_vc_budget_bytes_p28(vc_budget_val, vk_tight_ram_8gb(), vk_os_trim_sticky());
 }
 #define VC_BUDGET vc_budget()
 // (frame: the presented frame it was last drawn from. An entry drawn from in this frame or the last isn't evicted: with
