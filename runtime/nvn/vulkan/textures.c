@@ -1188,7 +1188,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     if (__atomic_load_n(&g_tex_dead_bytes, __ATOMIC_RELAXED) >= (uint64_t)HEAP_TEX_DEAD_COLLECT_THRESH_BYTES)
         vk_collect_dead();
     vk_textures_evict_prealloc(est_bytes);
-    bool dedicated = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_tight_ram_8gb(), is_rt, est_bytes);
+    bool dedicated = heap_tex_dedicated_alloc_p27(vk_low_ram(), vk_tight_ram_8gb(), is_rt, est_bytes);
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                   .flags = dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
     VmaAllocationInfo alloc_info = {0};
@@ -1224,7 +1224,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 #endif
             est_bytes = tex_est_image_bytes(t, tw, th, depth, layers, levels, samples, vf);
             vk_textures_evict_prealloc(est_bytes);
-            ai.flags = heap_tex_dedicated_alloc_ex(vk_low_ram(), vk_tight_ram_8gb(), is_rt, est_bytes)
+            ai.flags = heap_tex_dedicated_alloc_p27(vk_low_ram(), vk_tight_ram_8gb(), is_rt, est_bytes)
                            ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
             depthfmt = false;
         }

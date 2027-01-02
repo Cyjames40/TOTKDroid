@@ -1776,7 +1776,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                      mem_trim_sev >= 2 ? (uint64_t)HEAP_VC_TRIM_CRIT_TARGET_BYTES : (vc_budget() / 2ull));
         if (mem_trim_sev >= 2) {
             if (vk_tight_ram_8gb()) atomic_store_explicit(&g_os_trim_sticky, true, memory_order_release);
-            pipe_trim_target_override = vk_tight_ram_8gb() ? (int)HEAP_STICKY_PIPE_KEEP_P26 : (int)HEAP_PIPE_TRIM_TARGET_P20;
+            pipe_trim_target_override = vk_tight_ram_8gb() ? (int)HEAP_STICKY_PIPE_KEEP_P27 : (int)HEAP_PIPE_TRIM_TARGET_P20;
         }
         bool more_mt = vk_textures_mem_trim(mem_trim_sev);
         atomic_store_explicit(&g_mem_trim_tex_active, more_mt, memory_order_release);
@@ -1805,7 +1805,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                                                                 g_exec_s, &sticky_reason);
             atomic_store_explicit(&g_os_trim_sticky, g_sticky_state.active, memory_order_release);
             if (sticky_entered) {
-                LOG("[vk] sticky <=8GB survival caps engaged (reason=%s, MemAvailable=%llu MB): pipes<=850, progs<=550, vcache<=48MB, tex<=220MB/460MB, rt30f, ring<=24MB\n",
+                LOG("[vk] sticky <=8GB survival caps engaged (reason=%s, MemAvailable=%llu MB): pipes<=1050, progs<=700, vcache<=48MB, tex<=220MB/460MB, rt30f, ring<=24MB\n",
                     sticky_reason ? sticky_reason : "MemAvailable<1050MB", (unsigned long long)avail_mb_hk);
                 if (!mem_trim_sev) {
                     uint64_t done_s = vk_completed_seq();
@@ -1815,7 +1815,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
                     vk_snaps_trim_pressure(done_s, (uint64_t)HEAP_SNAP_TRIM_IDLE_WARN_FRAMES);
                     vc_trim_idle(done_s, now_s, (uint64_t)HEAP_VC_TRIM_IDLE_WARN_FRAMES,
                                  (uint64_t)HEAP_STICKY_VC_BUDGET_MB_P24 << 20);
-                    pipe_trim_target_override = (int)HEAP_STICKY_PIPE_KEEP_P26;
+                    pipe_trim_target_override = (int)HEAP_STICKY_PIPE_KEEP_P27;
 #ifdef __ANDROID__
                     extern void fs_romfs_drop_page_cache(void);
                     fs_romfs_drop_page_cache();
@@ -7031,12 +7031,12 @@ static void pipe_evict(void) {
     bool tight8 = vk_tight_ram_8gb();
     bool sticky = vk_os_trim_sticky();
     int keep = pipe_keep();
-    keep = heap_sticky_pipe_keep_p26(keep, tight8, sticky);
+    keep = heap_sticky_pipe_keep_p27(keep, tight8, sticky);
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight8, vk_low_ram());
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     bool mem_trim_pipe = false;
     if (pipe_trim_target_override > 0 && keep > 0) {
-        int t = heap_pipe_mem_trim_target_p26(keep, 2, tight8);
+        int t = heap_pipe_mem_trim_target_p27(keep, 2, tight8);
         if (t <= keep) { keep = t; mem_trim_pipe = true; }
     }
     bool oom = atomic_exchange(&pipe_oom, 0) != 0;  // (out of memory: now, uncapped, down to 3/4 of live)
@@ -7101,19 +7101,14 @@ static void pipe_evict(void) {
     int slice_cap = heap_pipe_evict_slice_cap_p21(oom, tight8, live, keep);
     int gone = 0;
     // Oldest first: 180 s -> 60 s during normal pruning; 30 s -> 15 s while above keep during bursts;
-    // p26: final 5 s burst pass ONLY when tight8 && sticky && live > keep + 128 (clears 10 s shrine/field overhang
-    // while NEVER evicting < 5 s active/in-flight pipelines). Non-OOM pruning NEVER runs age == 0.
-    bool severe_5s = heap_pipe_severe_burst_5s_allow_p26(oom, tight8, sticky, live, keep);
-    int npasses = heap_pipe_evict_pass_count_p26(oom, severe_5s);
+    // p27: gameplay pipe_evict() stays strictly on the 4-pass non-OOM ladder (180 s -> 60 s -> 30 s -> 15 s)
+    // so active 5-14 s road/town pipelines are NEVER evicted and rebuilt (the 5 s / 400-pipeline prune lives
+    // ONLY in area_load_trim_pipes_slice() on true loading screens). Non-OOM pruning NEVER runs age == 0.
+    int npasses = heap_pipe_evict_pass_count(oom);
     for (int pass = 0; pass < npasses && live > target && (!slice_cap || gone < slice_cap); pass++) {
         if (pass >= 2 && !oom && live <= keep) break;  // (below cap already: keep <60 s pipelines warm)
-        if (pass == HEAP_PIPE_EVICT_NON_OOM_PASSES && !oom &&
-            !heap_pipe_severe_burst_5s_allow_p26(false, tight8, sticky, live, keep))
-            break;
-        uint32_t age = heap_pipe_evict_pass_age_s_p26(pass, oom, severe_5s);
-        int pass_stop = (pass == HEAP_PIPE_EVICT_NON_OOM_PASSES && !oom)
-                            ? (keep + (int)HEAP_PIPE_SEVERE_BURST_SLACK_P26)
-                            : ((pass >= 2 && !oom) ? keep : target);
+        uint32_t age = heap_pipe_evict_pass_age_s(pass);
+        int pass_stop = (pass >= 2 && !oom) ? keep : target;
         for (size_t i = 0; i < pipe_cache.capacity && live > pass_stop && (!slice_cap || gone < slice_cap); i++) {
             Pipe *p = pipe_cache.entries[i].object;
             if (!p || p->evicted || p == last_pipeline || atomic_load(&p->state) != 1) continue;
@@ -7321,12 +7316,14 @@ static int prog_keep(void) {
     return prog_keep_val;
 }
 
+static uint32_t prog_evict_last_s;
+static uint32_t prog_evict_next_s;
+
 static void prog_evict(void) {
-    static uint32_t last_s;
     bool tight8 = vk_tight_ram_8gb();
     bool sticky = vk_os_trim_sticky();
     int keep = prog_keep(), live = atomic_load(&live_programs);
-    keep = heap_sticky_prog_keep_p26(keep, tight8, sticky);
+    keep = heap_sticky_prog_keep_p27(keep, tight8, sticky);
     int mem_p = heap_mem_pressure_level(vk_mem_avail_cached_mb(), tight8, vk_low_ram());
     if (keep > 0 && mem_p >= HEAP_MEM_PRESSURE_CRIT) keep = (keep * 85) / 100;
     uint32_t interval_s = 10u, min_age_s = 120u;
@@ -7334,8 +7331,9 @@ static void prog_evict(void) {
     bool sticky_burst = heap_prog_evict_policy_p25(live, keep, tight8, sticky, mem_p,
                                                    &interval_s, &max_free, &min_age_s);
     if (keep <= 0 || live <= keep) return;
-    if (last_s && g_exec_s >= last_s && g_exec_s - last_s < interval_s) return;
-    last_s = g_exec_s ? g_exec_s : 1u;
+    if (prog_evict_next_s && g_exec_s >= prog_evict_last_s) {
+        if (g_exec_s - prog_evict_last_s < interval_s || g_exec_s < prog_evict_next_s) return;
+    }
     uint64_t done = vk_completed_seq();
     int target = heap_prog_evict_target_count(keep), freed = 0, fpipes = 0;
     int prog_slice_budget = max_free;  // p23/p25: 64 during sticky burst (>keep+32), 32 normal
@@ -7390,6 +7388,9 @@ static void prog_evict(void) {
         cache_drop(&prog_cache, prog_gone);
         freed += marked, live -= marked;
     }
+    uint32_t next_iv = heap_prog_evict_low_yield_interval_p27(sticky_burst, interval_s, freed);
+    prog_evict_last_s = g_exec_s;
+    prog_evict_next_s = g_exec_s + next_iv;
     if (freed >= (int)HEAP_PROG_PURGE_SCUDO_MIN_FREED_P23) vk_purge_scudo("prog-evict", false);
     static int nlog;
     if (freed && nlog++ < 20) LOG("[vk] programs: %d unused ones freed with %d pipeline keys, %d kept\n", freed, fpipes, live);
@@ -13051,6 +13052,8 @@ void vk_exec_reset(void) {
     pipe_evict_drain_max_slice = 0;
     pipe_evict_slice_frame = 0;
     pipe_evict_burst_backoff_until = 0;
+    prog_evict_last_s = 0;
+    prog_evict_next_s = 0;
     memset(g_evicted_prog_ring, 0, sizeof g_evicted_prog_ring);
     g_evicted_prog_wr = 0;
     pthread_mutex_lock(&gcopy_wb_lock);

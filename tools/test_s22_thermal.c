@@ -4100,8 +4100,99 @@ int main(void) {
             assert(!eco_cpu_clock_cap_should_log_p26(2400000, 2900000, 2496000, 2995200, 50, 20 * S26, 10 * S26));
             assert(eco_cpu_clock_cap_should_log_p26(2200000, 2995200, 2496000, 2995200, 50, 20 * S26, 10 * S26));
         }
+
+        // ---- p27 pass: (1) Sticky <=8 GB pipeline cap raised 850 -> 1050 + 4-pass non-OOM gameplay ladder (no 5 s
+        //                    gameplay burst pass; area-load trim still prunes to 400 pipes >=5 s / 250 progs >=10 s),
+        //                (2) Sticky <=8 GB program cap restored 550 -> 700 + 15 s low-yield backoff when sticky burst
+        //                    frees < 8 programs,
+        //                (3) <=8 GB dedicated non-RT texture threshold lowered 256 KB -> 64 KB (reclaims evicted
+        //                    87 KB / 174 KB slabs while keeping < 64 KB pooled, RTs > 2 MB, and non-8GB at 256 KB) ----
+        {
+            const uint64_t KB27 = 1024ull;
+            const uint64_t MB27 = 1ull << 20;
+
+            // (1) Sticky <=8 GB pipeline cap = 1050; gameplay pipe_evict stays on 4-pass 180/60/30/15 s ladder:
+            assert(HEAP_STICKY_PIPE_KEEP_P27 == 1050);
+            assert(heap_sticky_pipe_keep_p27(1800, true, false) == 1800);
+            assert(heap_sticky_pipe_keep_p27(1800, true, true) == 1050);
+            assert(heap_sticky_pipe_keep_p27(900, true, true) == 900);
+            assert(heap_sticky_pipe_keep_p27(0, true, true) == 0);
+            assert(heap_sticky_pipe_keep_p27(1800, false, true) == 1800);
+            assert(heap_pipe_mem_trim_target_p27(1800, 2, true) == 1050);
+            assert(heap_pipe_mem_trim_target_p27(1800, 2, false) == 1400);
+            assert(heap_pipe_mem_trim_target_p27(1800, 1, true) == 1800);
+            // Non-OOM gameplay ladder has strictly 4 passes (180 -> 60 -> 30 -> 15 s, never 5 s or 0 s):
+            assert(heap_pipe_evict_pass_count(false) == 4);
+            assert(heap_pipe_evict_pass_age_s(0) == 180u);
+            assert(heap_pipe_evict_pass_age_s(1) == 60u);
+            assert(heap_pipe_evict_pass_age_s(2) == 30u);
+            assert(heap_pipe_evict_pass_age_s(3) == 15u);
+            assert(heap_pipe_evict_pass_count(true) == 5);
+            assert(heap_pipe_evict_pass_age_s(4) == 0u);
+            // Area-load trim on true loading screens STILL keeps 400 pipes (>= 5 s) & 250 progs (>= 10 s):
+            assert(heap_area_load_pipe_keep_p26(1800, true) == 400);
+            assert(HEAP_AREA_LOAD_PIPE_MIN_AGE_S_P26 == 5u);
+            assert(heap_area_load_prog_keep_p26(1000, true) == 250);
+            assert(HEAP_AREA_LOAD_PROG_MIN_AGE_S_P26 == 10u);
+
+            // (2) Sticky <=8 GB program cap = 700 + 15 s low-yield backoff when sticky burst frees < 8 programs:
+            assert(HEAP_STICKY_PROG_KEEP_P27 == 700);
+            assert(HEAP_PROG_EVICT_LOW_YIELD_MIN_FREED_P27 == 8);
+            assert(HEAP_PROG_EVICT_LOW_YIELD_INTERVAL_S_P27 == 15u);
+            assert(heap_sticky_prog_keep_p27(1000, true, false) == 1000);
+            assert(heap_sticky_prog_keep_p27(1000, true, true) == 700);
+            assert(heap_sticky_prog_keep_p27(600, true, true) == 600);
+            assert(heap_sticky_prog_keep_p27(0, true, true) == 0);
+            assert(heap_sticky_prog_keep_p27(1000, false, true) == 1000);
+            // Two-tier sticky prog_evict at keep=700 (60 s for 733..800, 45 s for > 800):
+            uint32_t p27_int = 0u, p27_age = 0u;
+            int p27_max = 0;
+            assert(!heap_prog_evict_policy_p25(732, 700, true, true, HEAP_MEM_PRESSURE_NONE, &p27_int, &p27_max, &p27_age));
+            assert(heap_prog_evict_policy_p25(733, 700, true, true, HEAP_MEM_PRESSURE_NONE, &p27_int, &p27_max, &p27_age) &&
+                   p27_int == 3u && p27_max == 64 && p27_age == 60u);
+            assert(heap_prog_evict_policy_p25(801, 700, true, true, HEAP_MEM_PRESSURE_NONE, &p27_int, &p27_max, &p27_age) &&
+                   p27_int == 3u && p27_max == 64 && p27_age == 45u);
+            // Low-yield backoff: sticky burst with freed < 8 -> 15 s; freed >= 8 -> keeps 3 s; non-burst -> base interval:
+            assert(heap_prog_evict_low_yield_interval_p27(true, 3u, 0) == 15u);
+            assert(heap_prog_evict_low_yield_interval_p27(true, 3u, 1) == 15u);
+            assert(heap_prog_evict_low_yield_interval_p27(true, 3u, 2) == 15u);
+            assert(heap_prog_evict_low_yield_interval_p27(true, 3u, 7) == 15u);
+            assert(heap_prog_evict_low_yield_interval_p27(true, 3u, 8) == 3u);
+            assert(heap_prog_evict_low_yield_interval_p27(true, 3u, 64) == 3u);
+            assert(heap_prog_evict_low_yield_interval_p27(false, 10u, 0) == 10u);
+            assert(heap_prog_evict_low_yield_interval_p27(false, 5u, 2) == 5u);
+            assert(heap_prog_evict_low_yield_interval_p27(true, 20u, 0) == 20u);
+
+            // (3) <=8 GB dedicated non-RT texture threshold lowered 256 KB -> 64 KB (keeps < 64 KB pooled & non-8GB at 256 KB):
+            assert(HEAP_TEX_DEDICATED_MIN_BYTES_8GB_P27 == 65536);
+            // <=8 GB tight RAM, non-RT: < 64 KB stays pooled in 1 MB VMA blocks; >= 64 KB (incl. 87 KB & 174 KB) is dedicated:
+            assert(heap_tex_dedicated_alloc_p27(false, true, false, 16ull * KB27) == false);
+            assert(heap_tex_dedicated_alloc_p27(false, true, false, 65535ull) == false);
+            assert(heap_tex_dedicated_alloc_p27(false, true, false, 65536ull) == true);
+            assert(heap_tex_dedicated_alloc_p27(false, true, false, 87ull * KB27) == true);
+            assert(heap_tex_dedicated_alloc_p27(false, true, false, 174ull * KB27) == true);
+            assert(heap_tex_dedicated_alloc_p27(false, true, false, 256ull * KB27) == true);
+            assert(heap_tex_dedicated_alloc_p27(true, true, false, 65535ull) == false);
+            assert(heap_tex_dedicated_alloc_p27(true, true, false, 65536ull) == true);
+            // <=8 GB tight RAM, RT: keeps existing > 2 MB dedicated / <= 2 MB pooled rule intact:
+            assert(heap_tex_dedicated_alloc_p27(false, true, true, 128ull * KB27) == false);
+            assert(heap_tex_dedicated_alloc_p27(false, true, true, 1ull * MB27) == false);
+            assert(heap_tex_dedicated_alloc_p27(false, true, true, 2ull * MB27) == false);
+            assert(heap_tex_dedicated_alloc_p27(false, true, true, 2ull * MB27 + 1ull) == true);
+            assert(heap_tex_dedicated_alloc_p27(false, true, true, 4ull * MB27) == true);
+            // Non-8GB low-RAM (!tight_ram_8gb && low_ram): keeps 256 KB non-RT and > 2 MB RT thresholds intact:
+            assert(heap_tex_dedicated_alloc_p27(true, false, false, 65536ull) == false);
+            assert(heap_tex_dedicated_alloc_p27(true, false, false, 87ull * KB27) == false);
+            assert(heap_tex_dedicated_alloc_p27(true, false, false, 262143ull) == false);
+            assert(heap_tex_dedicated_alloc_p27(true, false, false, 262144ull) == true);
+            assert(heap_tex_dedicated_alloc_p27(true, false, true, 2ull * MB27) == false);
+            assert(heap_tex_dedicated_alloc_p27(true, false, true, 4ull * MB27) == true);
+            // 12 GB+ (!low_ram && !tight_ram_8gb): always suballocated:
+            assert(heap_tex_dedicated_alloc_p27(false, false, false, 8ull * MB27) == false);
+            assert(heap_tex_dedicated_alloc_p27(false, false, true, 8ull * MB27) == false);
+        }
     }
 
-    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_42.0c_t4 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma1mb_8gb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m + p22_nrm128_romfs32m2s_sticky_1150_700_24m_220m_460m_250t_rt30f + p23_vc40m_vma1mb_tex256k_progevict3s64_45s_ovfps2s_24_60f + p24_pipeprobe_vc48m_pipeburst30f_progevict60s_prime42c_t4_pcache_bg_sticky_defer + p25_skip2_1024diffuse_prog_60s45s_pipeprobe5ms + p26_areaload96m_400p_250prog_ring8m24m_sticky850_550_5sburst_bc5skip2_clkcaplog, snap_large)\n");
+    printf("PASS: test_s22_thermal (vc_coalesce, gpufloor_10_5_t3_41.8C_headroom_fix + p18_sust_gw15_t3_41.2c + p18_thermal_clamp_os_clamp_285mhz_20s_beat10ms, eco_cpu_prime_42.0c_t4 + guest_workers + p16_boot_only_1w + p16_thermal_drs_off, heap_vb_policy 48/285/1800/1000 + vma1mb_8gb + wb256_48_24_8_19.5mb + scudo_rss_event_purge_all_api34 + font_neon_allrow_per_frame_ui + async_present_sync + half_tex_256_nrm512 + sgsr1_perceptual_near1x + s2nfg_640px_38ms_30fps + cmd_state_filter + input_latch_500ms + launcher_display_scale + huge_bands + rt_cpu_throughput + ubo_l0_xsub_stream2k + ds_cache_valid + stage_dirty + pipe_mru + low_yield_prog_backoff + pipe_evict_sync_rebuild + tex_dyn_calm_progressive + p13_evict_slice_and_chunk_split + p14_pcache_160mb_scudo_purge + p15_ring45f_descpool_nonpot + p16_smeta_recover_no_shmod_no_rtpool_pool_drain_rs_readback + p17_texfin_wb_gob_bounds_4tier19.5mb_xsub_snap_16ms_vb_fast_t3_42c + p18_hf_oom_scudo_cold12_highpress_inpass_localread_os_clamp + p19_a16_gamehub_hooks_sf30fps_hf90f_365_320_16tex_30f_ring3x16_45f_unified_48_1800_1000_scudo_rss + p20_areaload_2.5s_75f_160mb_overflow_385_570_60f_32tex_15f_trimmem_260mb_1400pipe_wb19.5mb_adpf_eopnotsupp + p21_sticky_1050mb_1400_850_32m_255m_520m_base540m_pipeburst64_loading75f_120d_16p_ring60f_48m + p22_nrm128_romfs32m2s_sticky_1150_700_24m_220m_460m_250t_rt30f + p23_vc40m_vma1mb_tex256k_progevict3s64_45s_ovfps2s_24_60f + p24_pipeprobe_vc48m_pipeburst30f_progevict60s_prime42c_t4_pcache_bg_sticky_defer + p25_skip2_1024diffuse_prog_60s45s_pipeprobe5ms + p26_areaload96m_400p_250prog_ring8m24m_sticky850_550_5sburst_bc5skip2_clkcaplog + p27_sticky1050_no5sburst_prog700_15sly_texded64k, snap_large)\n");
     return 0;
 }

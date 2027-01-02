@@ -5833,3 +5833,63 @@ static inline uint8_t heap_tex_half_skip_levels_p26(bool half_enabled, bool tigh
     }
     return 1u;
 }
+
+// ================================================================== p27: Targeted cleanup pass fixing the 3 exact
+// regressions/traps exposed in the p26 Lookout Landing log (S22 SM-S901E, 7220 MB, API 36, GPU-Mem-On, 0.75X SGSR 1,
+// RAM Plus Off):
+//   (1) Stop road/town pipeline-rebuild stutter: raise sticky <= 8 GB graphics pipeline cap 850 -> 1050 (matching
+//       Hyrule Field + Lookout Landing's ~980-1050 active working set) and disable the 5 s gameplay burst pass in
+//       pipe_evict() (stays on the safe 180 s -> 60 s -> 30 s -> 15 s 4-pass non-OOM ladder; 5 s / 400-pipe prune
+//       remains ONLY in area_load_trim_pipes_slice() on true loading screens).
+//   (2) Stop futile 3-second prog_evict() scans: restore sticky <= 8 GB program cap 550 -> 700 (area-load trim still
+//       prunes to 250 on shrine exits) and back off 15 s whenever a sticky burst scan frees < 8 programs.
+//   (3) Reclaim ~60 MB of trapped VMA slab slack: lower <= 8 GB dedicated non-RT texture threshold 256 KB -> 64 KB
+//       so evicted 87 KB (1024 px skip=2 & 512 px skip=1) and 174 KB textures return physical pages to KGSL/Android
+//       immediately instead of pinning 76 MB of dead 1 MB VMA slabs (keeping < 64 KB pooled, RTs > 2 MB dedicated,
+//       and non-8GB low-RAM at 256 KB).
+enum {
+    HEAP_STICKY_PIPE_KEEP_P27 = 1050,                    // raised from 850 to hold road/town active working set
+    HEAP_STICKY_PROG_KEEP_P27 = 700,                     // restored from 550 (p25 sweet spot; area-load still trims -> 250)
+    HEAP_PROG_EVICT_LOW_YIELD_MIN_FREED_P27 = 8,         // sticky burst scan freeing < 8 programs triggers 15 s backoff
+    HEAP_PROG_EVICT_LOW_YIELD_INTERVAL_S_P27 = 15u,      // 15 s backoff after low-yield sticky prog_evict() scan
+    HEAP_TEX_DEDICATED_MIN_BYTES_8GB_P27 = 65536,        // >= 64 KB non-RT textures get dedicated VkDeviceMemory on <= 8 GB
+};
+
+// (1) Sticky <= 8 GB graphics pipeline cap (1050) and onTrimMemory(severity >= 2) target:
+static inline int heap_sticky_pipe_keep_p27(int base_keep, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || base_keep <= 0) return base_keep;
+    return base_keep > (int)HEAP_STICKY_PIPE_KEEP_P27 ? (int)HEAP_STICKY_PIPE_KEEP_P27 : base_keep;
+}
+
+static inline int heap_pipe_mem_trim_target_p27(int keep, int severity, bool tight_ram_8gb) {
+    if (keep <= 0 || severity < 2) return keep;
+    int cap = tight_ram_8gb ? (int)HEAP_STICKY_PIPE_KEEP_P27 : (int)HEAP_PIPE_TRIM_TARGET_P20;
+    return keep > cap ? cap : keep;
+}
+
+// (2) Sticky <= 8 GB program cap (700) and 15 s low-yield backoff for futile sticky burst scans (< 8 freed):
+static inline int heap_sticky_prog_keep_p27(int base_keep, bool tight_ram_8gb, bool sticky) {
+    if (!tight_ram_8gb || !sticky || base_keep <= 0) return base_keep;
+    return base_keep > (int)HEAP_STICKY_PROG_KEEP_P27 ? (int)HEAP_STICKY_PROG_KEEP_P27 : base_keep;
+}
+
+static inline uint32_t heap_prog_evict_low_yield_interval_p27(bool sticky_burst, uint32_t base_interval_s,
+                                                              int freed) {
+    if (sticky_burst && freed < (int)HEAP_PROG_EVICT_LOW_YIELD_MIN_FREED_P27)
+        return base_interval_s > (uint32_t)HEAP_PROG_EVICT_LOW_YIELD_INTERVAL_S_P27
+                   ? base_interval_s
+                   : (uint32_t)HEAP_PROG_EVICT_LOW_YIELD_INTERVAL_S_P27;
+    return base_interval_s;
+}
+
+// (3) Dedicated VkDeviceMemory allocation rule for textures on <= 8 GB tight RAM vs non-8GB low-RAM:
+//     - 12 GB+ (!low_ram && !tight_ram_8gb): suballocated in VMA blocks (false).
+//     - Render targets (is_rt): unchanged (> 2 MB dedicated; <= 2 MB UI/blur RTs stay in VMA blocks).
+//     - <= 8 GB tight RAM non-RT: >= 64 KB dedicated (reclaims evicted 87 KB / 174 KB slabs immediately; < 64 KB pooled).
+//     - Non-8GB low-RAM non-RT: unchanged (>= 256 KB dedicated).
+static inline bool heap_tex_dedicated_alloc_p27(bool low_ram, bool tight_ram_8gb, bool is_rt, uint64_t est_bytes) {
+    if (!(low_ram || tight_ram_8gb)) return false;
+    if (is_rt) return est_bytes > (uint64_t)HEAP_RT_DEDICATED_MIN_BYTES;
+    if (tight_ram_8gb) return est_bytes >= (uint64_t)HEAP_TEX_DEDICATED_MIN_BYTES_8GB_P27;
+    return est_bytes >= (uint64_t)HEAP_TEX_DEDICATED_MIN_BYTES;
+}
